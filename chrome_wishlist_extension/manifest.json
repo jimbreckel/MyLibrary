@@ -111,6 +111,7 @@
         "site_adapters.js",
         "content_book_sites.js"
       ],
+      "all_frames": true,
       "run_at": "document_idle"
     },
     {

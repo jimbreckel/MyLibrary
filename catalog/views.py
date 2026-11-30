@@ -173,13 +173,17 @@ def _get_scanner_cycle_metrics(
                     r'out of (\d+) eligible:\s*(\d+) new/changed,\s*(\d+) backfill;\s*'
                     r'skipped (\d+) previously processed,\s*(\d+) complete/DRM/invalid'
                 )
-                elig_matches = list(re.finditer(elig_pattern, tail_text))
+                elig_matches_raw = list(re.finditer(elig_pattern, tail_text))
+                # Filter out any anomalous startup match where PostgreSQL wasn't ready yet (skipped_previously_processed < 50000)
+                elig_matches = [m for m in elig_matches_raw if int(m.group(4)) >= 50000]
+                if not elig_matches and elig_matches_raw:
+                    elig_matches = []
                 # If the eligibility header scrolled past the 512 KB tail and hasn't been persisted yet,
                 # scan up to the last 8 MB of scanner.log once to recover and persist it.
-                if (not elig_matches and (skipped_complete_bookdb <= 300000 or eligible_to_enrich_initial <= 0) or persisted_dirs_walked <= 0) and fsize > 512 * 1024:
+                if (not elig_matches and (skipped_complete_bookdb <= 300000 or eligible_to_enrich_initial <= 0 or eligible_to_enrich_initial > 300000) or persisted_dirs_walked <= 0) and fsize > 512 * 1024:
                     lf.seek(max(0, fsize - 8 * 1024 * 1024), os.SEEK_SET)
                     wider_text = lf.read().decode('utf-8', errors='replace')
-                    elig_matches_wide = list(re.finditer(elig_pattern, wider_text))
+                    elig_matches_wide = [m for m in re.finditer(elig_pattern, wider_text) if int(m.group(4)) >= 50000]
                     if elig_matches_wide:
                         m_w = elig_matches_wide[-1]
                         eligible_to_enrich_initial = int(m_w.group(1))
@@ -218,10 +222,11 @@ def _get_scanner_cycle_metrics(
                 new_inspected = int(m_pr.group(1))
                 new_elig_pr = int(m_pr.group(2))
                 new_net = int(m_pr.group(3))
-                if abs(new_inspected - cycle_inspected) >= 20 or new_elig_pr != eligible_to_enrich_initial:
+                if abs(new_inspected - cycle_inspected) >= 20 or (new_elig_pr != eligible_to_enrich_initial and new_elig_pr < 300000):
                     header_dirty = True
                 cycle_inspected = new_inspected
-                eligible_to_enrich_initial = new_elig_pr
+                if new_elig_pr < 300000 or eligible_to_enrich_initial <= 0:
+                    eligible_to_enrich_initial = new_elig_pr
                 cycle_net_used = new_net
                 if m_pr.group(4).isdigit() and is_scanning:
                     logged_cap = int(m_pr.group(4))
@@ -522,6 +527,7 @@ class _PrecomputedCountPaginator(Paginator):
         self._fast_exclude_cache_key = getattr(object_list, '_fast_exclude_cache_key', None)
 
     def _fill_fast_exclude_window(self, min_needed: int = 48) -> tuple[list, dict, int, str, bool]:
+        import time as _time
         excl_set = self._fast_exclude_ids_set or set()
         cache_key = self._fast_exclude_cache_key or 'default'
         win = _load_fast_exclude_window(cache_key)
@@ -540,9 +546,14 @@ class _PrecomputedCountPaginator(Paginator):
         target_fill = max(min_needed + 24, 96)
         batch_sz = max(min_needed + 200, 800)
         window_dirty = len(matched_ids) != len(win.get('candidate_ids') or ())
+        scan_deadline = _time.monotonic() + 8.0
 
         for pass_idx in range(2):
             while len(matched_ids) < target_fill:
+                if len(matched_ids) >= min_needed and _time.monotonic() >= scan_deadline:
+                    break
+                if _time.monotonic() >= scan_deadline + 6.0:
+                    break
                 if use_title_keyset:
                     scan_qs = self.object_list.filter(title__gt=last_title) if last_title else self.object_list
                     cand_rows = list(scan_qs.values_list('id', 'title')[:batch_sz])
@@ -630,6 +641,19 @@ class _PrecomputedCountPaginator(Paginator):
                     stale_ids.add(pid)
                     continue
                 f_list = list(it.files.all())
+                if it.item_type == 'MAGAZINE' or (
+                    f_list
+                    and all(
+                        str(f.file_path or '').startswith(('/periodicals/', '/toMags/', '/xAdult/', '/xtoAdult/'))
+                        for f in f_list
+                    )
+                ):
+                    if it.item_type == 'BOOK':
+                        it.item_type = 'MAGAZINE'
+                        CatalogItem.objects.filter(id=it.id).update(item_type='MAGAZINE')
+                    stale_ids.add(pid)
+                    excl_set.add(pid)
+                    continue
                 already_done = any(
                     f.file_path and (is_file_enriched(f.file_path) or get_file_enrich_diagnostic(f.file_path) is not None)
                     for f in f_list
@@ -648,6 +672,42 @@ class _PrecomputedCountPaginator(Paginator):
                 win['next_cursor'] = cursor
                 win['last_title'] = last_title
                 _save_fast_exclude_window(cache_key, win)
+                try:
+                    self.__dict__['count'] = len(matched_ids[:1200])
+                except Exception:
+                    pass
+                if len(page_items) < need_cnt and len(matched_ids) >= bottom + need_cnt:
+                    refill_slice = [cid for cid in matched_ids[bottom:top + 24] if cid not in items_by_id]
+                    if refill_slice:
+                        for it_extra in CatalogItem.objects.filter(id__in=refill_slice).order_by().prefetch_related('files'):
+                            items_by_id[it_extra.id] = it_extra
+                        page_items = []
+                        for pid in matched_ids[bottom:top + 24]:
+                            it = items_by_id.get(pid)
+                            if not it or pid in stale_ids:
+                                continue
+                            f_list = list(it.files.all())
+                            if it.item_type == 'MAGAZINE' or (
+                                f_list
+                                and all(
+                                    str(f.file_path or '').startswith(('/periodicals/', '/toMags/', '/xAdult/', '/xtoAdult/'))
+                                    for f in f_list
+                                )
+                            ):
+                                stale_ids.add(pid)
+                                excl_set.add(pid)
+                                continue
+                            already_done = any(
+                                f.file_path and (is_file_enriched(f.file_path) or get_file_enrich_diagnostic(f.file_path) is not None)
+                                for f in f_list
+                            )
+                            if already_done:
+                                stale_ids.add(pid)
+                                excl_set.add(pid)
+                                continue
+                            page_items.append(it)
+                            if len(page_items) >= need_cnt:
+                                break
 
             return self._get_page(page_items, number, self)
         except Exception:
@@ -808,6 +868,8 @@ class DashboardView(ListView):
 
         # Extract filters
         item_types = [t for t in self.request.GET.getlist('type') if t]
+        if 'AUDIBLE' in item_types and 'AUDIOBOOK' not in item_types:
+            item_types.append('AUDIOBOOK')
         file_formats = [f for f in self.request.GET.getlist('format') if f]
 
         filters = {'vx_unlocked': vx_unlocked}
@@ -955,7 +1017,7 @@ class DashboardView(ListView):
                     | Q(pub_date__isnull=False)
                 )
                 & Q(description__isnull=False) & ~Q(description='')
-                & Q(authors__isnull=False) & ~Q(authors='Unknown Author') & ~Q(authors='')
+                & Q(authors__isnull=False) & ~Q(authors='Unknown Author') & ~Q(authors='Unknown') & ~Q(authors='')
             )
             qs = qs.exclude(complete_q)
             excl_ids = enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx['enriched_ids']
@@ -1050,6 +1112,16 @@ class DashboardView(ListView):
                     output_field=IntegerField(),
                 )
                 qs = qs.annotate(_ra_order=order_expr).order_by('_ra_order')
+        elif shelf in ('audiobooks', 'nas_audiobooks'):
+            from .opds import auto_sync_nas_audiobooks_if_changed
+            sync_res = auto_sync_nas_audiobooks_if_changed('/audiobooks')
+            if sync_res and (sync_res.get('created') or sync_res.get('pruned')):
+                _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
+            qs = CatalogItem.objects.prefetch_related('files').filter(item_type='AUDIOBOOK')
+            if query:
+                qs = qs.filter(Q(title__icontains=query) | Q(authors__icontains=query) | Q(description__icontains=query))
+            if not sort_by:
+                qs = qs.order_by('title')
 
         # Apply Enrichment Status filter (Needs Enriching / Enriched / Needs Review / Moved to toMags / Missing Cover)
         if enrich_status in ('tomags', 'to_mags'):
@@ -1104,7 +1176,7 @@ class DashboardView(ListView):
                         | Q(pub_date__isnull=False)
                     )
                     & Q(description__isnull=False) & ~Q(description='')
-                    & Q(authors__isnull=False) & ~Q(authors='Unknown Author') & ~Q(authors='')
+                    & Q(authors__isnull=False) & ~Q(authors='Unknown Author') & ~Q(authors='Unknown') & ~Q(authors='')
                 )
                 qs = qs.exclude(complete_q)
                 excl_ids = enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx['enriched_ids']
@@ -1260,11 +1332,16 @@ class DashboardView(ListView):
                 stats, _ = _get_cached_dashboard_meta()
                 enr_idx = get_enriched_item_ids_index()
                 excl_cnt = len(enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx.get('enriched_ids') or [])
+                actual_remaining_books = max(0, (stats.get('books_count') or 0) - excl_cnt)
                 cyc = _get_scanner_cycle_metrics(
                     fallback_total_files=stats.get('total_files') or 0,
                     fallback_total_processed=excl_cnt,
                 )
-                precomputed_count = int(cyc.get('remaining_to_enrich') or max(0, (stats.get('books_count') or 0) - excl_cnt))
+                cyc_rem = int(cyc.get('remaining_to_enrich') or 0)
+                if actual_remaining_books > 0 and (cyc_rem <= 0 or cyc_rem > actual_remaining_books):
+                    precomputed_count = actual_remaining_books
+                else:
+                    precomputed_count = cyc_rem or actual_remaining_books
             elif shelf in ('removed_protection', 'nodrm') and not item_types and not enrich_status:
                 precomputed_count = len(get_removed_protection_item_ids())
             elif shelf in ('packt', 'packt_books') and not item_types and not enrich_status:
@@ -1286,6 +1363,8 @@ class DashboardView(ListView):
                 precomputed_count = len(get_interesting_item_ids())
             elif shelf == 'bad_metadata' and not item_types and not enrich_status:
                 precomputed_count = len(get_bad_metadata_item_ids())
+            elif shelf in ('audiobooks', 'nas_audiobooks') and not enrich_status:
+                precomputed_count = CatalogItem.objects.filter(item_type='AUDIOBOOK').count()
             elif (shelf in ('tomags', 'to_mags') or (not shelf and enrich_status in ('tomags', 'to_mags'))) and not item_types:
                 precomputed_count = len(get_tomags_item_ids(sync_disk=True))
             elif (shelf in ('missing_cover', 'missing_covers', 'needs_cover') or (not shelf and enrich_status in ('missing_cover', 'missing_covers', 'needs_cover'))) and not item_types:
@@ -1447,11 +1526,16 @@ class DashboardView(ListView):
         no_match_cnt = len(enr_idx.get('no_match_ids') or [])
         no_isbn_rev_cnt = no_match_cnt or max(0, rev_cnt - strict_rev_cnt)
         excl_cnt = len(enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx.get('enriched_ids') or [])
+        actual_remaining_books = max(0, (stats.get('books_count') or 0) - excl_cnt)
         cyc_metrics = _get_scanner_cycle_metrics(
             fallback_total_files=stats.get('total_files') or 0,
             fallback_total_processed=excl_cnt,
         )
-        needs_enr_cnt = int(cyc_metrics.get('remaining_to_enrich') or max(0, (stats.get('books_count') or 0) - excl_cnt))
+        cyc_rem = int(cyc_metrics.get('remaining_to_enrich') or 0)
+        if actual_remaining_books > 0 and (cyc_rem <= 0 or cyc_rem > actual_remaining_books):
+            needs_enr_cnt = actual_remaining_books
+        else:
+            needs_enr_cnt = cyc_rem or actual_remaining_books
         context['removed_protection_count'] = len(get_removed_protection_item_ids())
         context['packt_books_count'] = len(get_packt_books_shelf_ids())
         context['strict_in_review_count'] = strict_rev_cnt
@@ -1529,8 +1613,14 @@ class DashboardView(ListView):
                         pass
 
         # Attach Moon+ reading progress badge, Amazon ownership/bookmark info, Interesting flag, and Enrichment flags
-        from .opds import get_user_selected_cover_item_ids
+        from .opds import (
+            format_duration_hms,
+            get_all_audiobook_bookmarks_map,
+            get_user_selected_cover_item_ids,
+            is_conference_or_paper_collection_book,
+        )
         user_custom_cover_ids = get_user_selected_cover_item_ids([it.id for it in page_items]) if page_items else set()
+        audiobook_bm_map = get_all_audiobook_bookmarks_map() if page_items else {}
         enr_excl_set = enr_idx.get('excluded_from_needs_enriching_ids_set') or set()
         for it in page_items:
             it.is_interesting = str(it.id) in interesting_ids_set
@@ -1543,6 +1633,33 @@ class DashboardView(ListView):
             pub_info = lookup_publisher_owned_info_for_item(it)
             it.publisher_ownership_info = pub_info if pub_info else None
             f_list = list(it.files.all())
+            it.is_audiobook = (
+                it.item_type == 'AUDIOBOOK'
+                or any(
+                    str(f.file_path or '').startswith('/audiobooks/')
+                    or (f.file_format or '').upper().lstrip('.') in ('M4B', 'MP3', 'M4A', 'OPUS', 'OGG', 'FLAC', 'WAV', 'AAC')
+                    for f in f_list
+                )
+            )
+            ab_bm = audiobook_bm_map.get(str(it.id))
+            if ab_bm and (float(ab_bm.get('progress_pct') or 0.0) > 0 or (ab_bm.get('bookmarks') or [])):
+                ab_bm = dict(ab_bm)
+                ab_bm['chapter_number'] = int(ab_bm.get('chapter_index') or 0) + 1
+                ab_bm['formatted_position'] = format_duration_hms(float(ab_bm.get('position_sec') or 0.0))
+                it.audiobook_bookmark = ab_bm
+            else:
+                it.audiobook_bookmark = None
+            it.is_toc_eligible = (
+                it.item_type == 'MAGAZINE'
+                or 'Table of Contents:' in (it.description or '')
+                or is_conference_or_paper_collection_book(
+                    title=it.title or '',
+                    authors=it.authors or '',
+                    publisher=it.publisher or '',
+                    description=it.description or '',
+                    file_path=(f_list[0].file_path if f_list else '') or '',
+                )
+            )
             if (
                 it.item_type == 'BOOK'
                 and f_list
@@ -1554,7 +1671,14 @@ class DashboardView(ListView):
                 it.item_type = 'MAGAZINE'
                 CatalogItem.objects.filter(id=it.id).update(item_type='MAGAZINE')
             it.has_tomags_file = any(str(f.file_path or '').startswith('/toMags/') for f in f_list)
-            it.is_enriched = any(is_file_enriched(f.file_path) for f in f_list if f.file_path)
+            it.is_enriched = (
+                any(is_file_enriched(f.file_path) for f in f_list if f.file_path)
+                or (
+                    it.item_type == 'MAGAZINE'
+                    and bool(f_list)
+                    and all(str(f.file_path or '').startswith(('/periodicals/', '/xAdult/')) for f in f_list)
+                )
+            )
             it.cover_issue = nc_issue_map.get(str(it.id), '')
             if it.is_enriched and not it.cover_issue and str(it.id) not in (nc_shelf.get('dismissed_set') or set()):
                 if not it.cover_thumbnail and not it.cover_image_url:
@@ -1681,6 +1805,15 @@ class DashboardView(ListView):
         elif vx_unlocked and 'Archive-X' in selected_folders:
             series_sublist = get_periodical_series_summary('Archive-X', vx_unlocked=True)
         context['periodical_series_list'] = series_sublist
+        try:
+            from .opds import get_periodical_toc_counts
+            active_per_folder = 'Archive-X' if (vx_unlocked and 'Archive-X' in selected_folders) else ('Periodicals' if 'Periodicals' in selected_folders else '')
+            context['periodical_toc_counts'] = get_periodical_toc_counts(
+                folder_filter=active_per_folder,
+                series_filter=context.get('selected_series') or '',
+            )
+        except Exception:
+            context['periodical_toc_counts'] = {'items_with_toc': 0, 'total_articles': 0}
 
         return context
 
@@ -1878,8 +2011,9 @@ def _strip_html(text: str | None) -> str:
         return ''
     import re as _re
     import html as _html
-    cleaned = _re.sub(r'<[^>]+>', ' ', str(text))
-    cleaned = _html.unescape(cleaned)
+    cleaned = str(text).replace('\x00', '')
+    cleaned = _re.sub(r'<[^>]+>', ' ', cleaned)
+    cleaned = _html.unescape(cleaned).replace('\x00', '')
     return _re.sub(r'\s+', ' ', cleaned).strip()
 
 
@@ -3005,13 +3139,106 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
     audio_id_cnt = int(catalog_agg.get('audio_with_id') or audio_items_cnt)
     audio_desc_cnt = int(catalog_agg.get('audio_with_desc') or 0)
 
+    # 6. Table of Contents (catalog_periodical_toc) & New Feature Counts
+    toc_book_entries = 0
+    toc_book_items = 0
+    toc_mag_entries = 0
+    toc_mag_items = 0
+    toc_vx_entries = 0
+    toc_vx_items = 0
+    toc_distinct_authors = 0
+    toc_distinct_series = 0
+    try:
+        from django.db import connection as _dj_conn
+        with _dj_conn.cursor() as _cur:
+            _cur.execute(
+                """
+                SELECT
+                    COUNT(CASE WHEN file_path LIKE '/books/%%' OR (file_path NOT LIKE '/periodicals/%%' AND file_path NOT LIKE '/xAdult/%%') THEN 1 END),
+                    COUNT(DISTINCT CASE WHEN file_path LIKE '/books/%%' OR (file_path NOT LIKE '/periodicals/%%' AND file_path NOT LIKE '/xAdult/%%') THEN catalog_item_id END),
+                    COUNT(CASE WHEN file_path LIKE '/periodicals/%%' THEN 1 END),
+                    COUNT(DISTINCT CASE WHEN file_path LIKE '/periodicals/%%' THEN catalog_item_id END),
+                    COUNT(CASE WHEN file_path LIKE '/xAdult/%%' THEN 1 END),
+                    COUNT(DISTINCT CASE WHEN file_path LIKE '/xAdult/%%' THEN catalog_item_id END),
+                    COUNT(DISTINCT CASE WHEN TRIM(COALESCE(article_authors, '')) <> '' THEN TRIM(article_authors) END),
+                    COUNT(DISTINCT CASE WHEN TRIM(COALESCE(series_title, '')) <> '' THEN TRIM(series_title) END)
+                FROM catalog_periodical_toc
+                """
+            )
+            _trow = _cur.fetchone()
+            if _trow:
+                toc_book_entries = int(_trow[0] or 0)
+                toc_book_items = int(_trow[1] or 0)
+                toc_mag_entries = int(_trow[2] or 0)
+                toc_mag_items = int(_trow[3] or 0)
+                toc_vx_entries = int(_trow[4] or 0)
+                toc_vx_items = int(_trow[5] or 0)
+                toc_distinct_authors = int(_trow[6] or 0)
+                toc_distinct_series = int(_trow[7] or 0)
+    except Exception:
+        pass
+
+    toc_total_entries = toc_book_entries + toc_mag_entries + (toc_vx_entries if vx_unlocked else 0)
+    toc_total_items = toc_book_items + toc_mag_items + (toc_vx_items if vx_unlocked else 0)
+
+    feat_missing_covers = 0
+    feat_removed_drm = 0
+    feat_interesting = 0
+    feat_bad_metadata = 0
+    feat_packt_books = 0
+    feat_tomags = 0
+    feat_bookmarked = 0
+    feat_highlights = 0
+    try:
+        from .opds import (
+            get_bad_metadata_item_ids,
+            get_dynamic_bookmarked_shelf,
+            get_interesting_item_ids,
+            get_needs_cover_enriched_shelf,
+            get_packt_books_shelf_ids,
+            get_removed_protection_item_ids,
+            get_tomags_item_ids,
+        )
+        feat_missing_covers = len((get_needs_cover_enriched_shelf() or {}).get('item_ids') or ())
+        feat_removed_drm = len(get_removed_protection_item_ids() or ())
+        feat_interesting = len(get_interesting_item_ids() or ())
+        feat_bad_metadata = len(get_bad_metadata_item_ids() or ())
+        feat_packt_books = len(get_packt_books_shelf_ids() or ())
+        feat_tomags = len(get_tomags_item_ids(sync_disk=False) or ())
+        _bm_d = get_dynamic_bookmarked_shelf() or {}
+        feat_bookmarked = len(_bm_d.get('item_ids') or ())
+        feat_highlights = len(_bm_d.get('highlight_item_ids') or ())
+    except Exception:
+        pass
+
+    features_summary = {
+        'toc_total_entries': toc_total_entries,
+        'toc_total_items': toc_total_items,
+        'toc_book_entries': toc_book_entries,
+        'toc_book_items': toc_book_items,
+        'toc_mag_entries': toc_mag_entries,
+        'toc_mag_items': toc_mag_items,
+        'toc_vx_entries': toc_vx_entries if vx_unlocked else 0,
+        'toc_vx_items': toc_vx_items if vx_unlocked else 0,
+        'toc_distinct_authors': toc_distinct_authors,
+        'toc_distinct_series': toc_distinct_series,
+        'missing_covers_count': feat_missing_covers,
+        'removed_protection_count': feat_removed_drm,
+        'interesting_count': feat_interesting,
+        'bad_metadata_count': feat_bad_metadata,
+        'packt_books_count': feat_packt_books,
+        'tomags_count': feat_tomags,
+        'bookmarked_count': feat_bookmarked,
+        'highlights_count': feat_highlights,
+    }
+
     enrichment_by_type = [
         {
             'item_type': 'BOOK',
             'label': 'Books',
             'icon': 'fa-book',
             'accent': 'purple',
-            'pipeline': 'epubmeta + ISBN / Cover / AI',
+            'pipeline': 'epubmeta + ISBN / Cover / AI + Proceedings TOC',
             'total_items': books_items_cnt,
             'total_files': books_files_cnt,
             'enriched_items': books_enr_cnt,
@@ -3025,6 +3252,8 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'with_id_pct': _pct(books_id_cnt, books_items_cnt),
             'with_description': books_desc_cnt,
             'with_description_pct': _pct(books_desc_cnt, books_items_cnt),
+            'toc_items': toc_book_items,
+            'toc_entries': toc_book_entries,
             'in_review': books_review_cnt,
             'no_match': books_no_isbn_cnt,
             'quarantined_or_drm': books_quar_drm_cnt,
@@ -3038,7 +3267,7 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'label': 'Periodicals / Magazines',
             'icon': 'fa-newspaper',
             'accent': 'cyan',
-            'pipeline': 'OrgPeriodicals + Page-1 Cover',
+            'pipeline': 'OrgPeriodicals + Page-1 Cover + AI TOC',
             'total_items': pure_mags_items,
             'total_files': periodicals_files_cnt,
             'enriched_items': pure_mags_cover,
@@ -3052,6 +3281,8 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'with_id_pct': _pct(int(catalog_agg.get('mags_with_id') or 0), pure_mags_items),
             'with_description': pure_mags_desc,
             'with_description_pct': _pct(pure_mags_desc, pure_mags_items),
+            'toc_items': toc_mag_items,
+            'toc_entries': toc_mag_entries,
             'in_review': 0,
             'no_match': max(0, pure_mags_items - pure_mags_org),
             'quarantined_or_drm': 0,
@@ -3067,7 +3298,7 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'label': 'Archive-X Periodicals',
             'icon': 'fa-box-archive',
             'accent': 'pink',
-            'pipeline': 'OrgPeriodicals (Archive-X)',
+            'pipeline': 'OrgPeriodicals (Archive-X) + AI TOC',
             'total_items': vx_items_cnt,
             'total_files': vx_files_cnt,
             'enriched_items': vx_cov_cnt,
@@ -3081,6 +3312,8 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'with_id_pct': 0.0,
             'with_description': vx_dsc_cnt,
             'with_description_pct': _pct(vx_dsc_cnt, vx_items_cnt),
+            'toc_items': toc_vx_items,
+            'toc_entries': toc_vx_entries,
             'in_review': 0,
             'no_match': 0,
             'quarantined_or_drm': 0,
@@ -3109,6 +3342,8 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'with_id_pct': _pct(kindle_id_cnt, kindle_items_cnt),
             'with_description': kindle_desc_cnt,
             'with_description_pct': _pct(kindle_desc_cnt, kindle_items_cnt),
+            'toc_items': 0,
+            'toc_entries': 0,
             'in_review': 0,
             'no_match': 0,
             'quarantined_or_drm': 0,
@@ -3136,6 +3371,8 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'with_id_pct': _pct(audio_id_cnt, audio_items_cnt),
             'with_description': audio_desc_cnt,
             'with_description_pct': _pct(audio_desc_cnt, audio_items_cnt),
+            'toc_items': 0,
+            'toc_entries': 0,
             'in_review': 0,
             'no_match': 0,
             'quarantined_or_drm': 0,
@@ -3149,6 +3386,7 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
     return {
         'generated_at': now_dt.strftime('%Y-%m-%d %H:%M:%S %Z'),
         'vx_unlocked': bool(vx_unlocked),
+        'features': features_summary,
         'scanner': {
             'is_scanning': is_scanning,
             'daemon_active': daemon_active,
@@ -4393,6 +4631,48 @@ class OnDemandEnrichAPIView(APIView):
             sw_lim = int(body.get('limit') or request.GET.get('limit') or 0)
             sw_likely = str(body.get('only_likely', request.GET.get('only_likely', 'false'))).lower() in ('1', 'true', 'yes')
             return Response(start_or_get_switched_no_match_batch(action=sub_act, dry_run=sw_dry, limit=sw_lim, only_likely=sw_likely))
+        if action in ('batch_ai_nomatch', 'ai_nomatch_status', 'stop_ai_nomatch'):
+            from .opds import start_or_get_ai_expand_no_match_batch
+            sub_act = 'stop' if action == 'stop_ai_nomatch' else ('status' if action == 'ai_nomatch_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            ai_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            ai_mark_enr = str(body.get('mark_enriched', request.GET.get('mark_enriched', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_only_missing = str(body.get('only_missing_desc', request.GET.get('only_missing_desc', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_scope = str(body.get('target_scope') or request.GET.get('target_scope') or 'all').strip().lower()
+            return Response(start_or_get_ai_expand_no_match_batch(action=sub_act, limit=ai_lim, mark_enriched=ai_mark_enr, only_missing_desc=ai_only_missing, target_scope=ai_scope))
+        if action in ('batch_magazine_toc', 'magazine_toc_status', 'stop_magazine_toc'):
+            from .opds import start_or_get_magazine_toc_batch
+            sub_act = 'stop' if action == 'stop_magazine_toc' else ('status' if action == 'magazine_toc_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            toc_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            toc_folder = str(body.get('folder') or request.GET.get('folder') or 'Periodicals').strip()
+            toc_series = str(body.get('series') or request.GET.get('series') or '').strip()
+            toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
+            toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
+            toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            vx_unl = bool(request.session.get('vx_unlocked', False))
+            return Response(
+                start_or_get_magazine_toc_batch(
+                    action=sub_act,
+                    limit=toc_lim,
+                    folder_filter=toc_folder,
+                    series_filter=toc_series,
+                    search_query=toc_q,
+                    only_missing_toc=toc_only_missing,
+                    use_batch_api=toc_use_batch_api,
+                    vx_unlocked=vx_unl,
+                )
+            )
+        if action == 'extract_magazine_toc':
+            from .opds import extract_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            t_force = str(body.get('force_refresh', request.GET.get('force_refresh', 'true'))).lower() in ('1', 'true', 'yes')
+            return Response(extract_periodical_toc_for_item(t_item_id, use_ai=True, force_refresh=t_force))
+        if action == 'get_magazine_toc':
+            from .opds import get_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            entries = get_periodical_toc_for_item(t_item_id)
+            return Response({'ok': True, 'item_id': t_item_id, 'toc_entries': entries, 'toc_count': len(entries)})
         item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
         file_id = str(body.get('file_id') or request.GET.get('file_id') or '').strip()
         file_path = (body.get('file_path') or request.GET.get('file_path') or '').strip()
@@ -4404,6 +4684,7 @@ class OnDemandEnrichAPIView(APIView):
         force_ai_vision = str(body.get('force_ai_vision', request.GET.get('force_ai_vision', 'false'))).lower() in ('1', 'true', 'yes')
         review_only = str(body.get('review_only', request.GET.get('review_only', 'false'))).lower() in ('1', 'true', 'yes')
         ai_describe_no_match = str(body.get('ai_describe_no_match', request.GET.get('ai_describe_no_match', 'false'))).lower() in ('1', 'true', 'yes')
+        extract_toc_ai = str(body.get('extract_toc_ai', request.GET.get('extract_toc_ai', 'false'))).lower() in ('1', 'true', 'yes')
         raw_ai_imgs = body.get('ai_image_data_uris') or body.get('ai_image_data_uri') or []
         if isinstance(raw_ai_imgs, str):
             ai_image_data_uris = [raw_ai_imgs.strip()] if raw_ai_imgs.strip() else []
@@ -4427,6 +4708,7 @@ class OnDemandEnrichAPIView(APIView):
                 force_ai_vision=force_ai_vision,
                 review_only=review_only,
                 ai_describe_no_match=ai_describe_no_match,
+                extract_toc_ai=extract_toc_ai,
             )
             return Response(res, status=200)
 
@@ -4449,6 +4731,7 @@ class OnDemandEnrichAPIView(APIView):
                     force_ai_vision=force_ai_vision,
                     review_only=review_only,
                     ai_describe_no_match=ai_describe_no_match,
+                    extract_toc_ai=extract_toc_ai,
                 )
                 return Response(res, status=200)
 
@@ -4463,7 +4746,20 @@ class OnDemandEnrichAPIView(APIView):
                 authors=(body.get('authors') or '').strip() or hint_authors,
             )
             if not item:
-                return Response({'ok': False, 'error': f'CatalogItem not found: {item_id}'}, status=404)
+                # If this CatalogItem was already merged/deduplicated into a sibling enriched item during batch enrichment,
+                # return a clean already_enriched SUCCESS response so the duplicate card does not turn red 'Failed'.
+                return Response(
+                    {
+                        'ok': True,
+                        'status': 'SUCCESS',
+                        'already_enriched': True,
+                        'merged_away': True,
+                        'item_id': item_id,
+                        'requested_item_id': item_id,
+                        'message': 'Merged into duplicate enriched item.',
+                    },
+                    status=200,
+                )
             res = enrich_catalog_item_on_demand(
                 item,
                 force=force,
@@ -4475,6 +4771,7 @@ class OnDemandEnrichAPIView(APIView):
                 force_ai_vision=force_ai_vision,
                 review_only=review_only,
                 ai_describe_no_match=ai_describe_no_match,
+                extract_toc_ai=extract_toc_ai,
             )
             res['requested_item_id'] = item_id
             return Response(res, status=200)
@@ -4508,6 +4805,48 @@ class RevertEnrichAPIView(APIView):
             sw_lim = int(body.get('limit') or request.GET.get('limit') or 0)
             sw_likely = str(body.get('only_likely', request.GET.get('only_likely', 'false'))).lower() in ('1', 'true', 'yes')
             return Response(start_or_get_switched_no_match_batch(action=sub_act, dry_run=sw_dry, limit=sw_lim, only_likely=sw_likely))
+        if action in ('batch_ai_nomatch', 'ai_nomatch_status', 'stop_ai_nomatch'):
+            from .opds import start_or_get_ai_expand_no_match_batch
+            sub_act = 'stop' if action == 'stop_ai_nomatch' else ('status' if action == 'ai_nomatch_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            ai_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            ai_mark_enr = str(body.get('mark_enriched', request.GET.get('mark_enriched', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_only_missing = str(body.get('only_missing_desc', request.GET.get('only_missing_desc', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_scope = str(body.get('target_scope') or request.GET.get('target_scope') or 'all').strip().lower()
+            return Response(start_or_get_ai_expand_no_match_batch(action=sub_act, limit=ai_lim, mark_enriched=ai_mark_enr, only_missing_desc=ai_only_missing, target_scope=ai_scope))
+        if action in ('batch_magazine_toc', 'magazine_toc_status', 'stop_magazine_toc'):
+            from .opds import start_or_get_magazine_toc_batch
+            sub_act = 'stop' if action == 'stop_magazine_toc' else ('status' if action == 'magazine_toc_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            toc_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            toc_folder = str(body.get('folder') or request.GET.get('folder') or 'Periodicals').strip()
+            toc_series = str(body.get('series') or request.GET.get('series') or '').strip()
+            toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
+            toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
+            toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            vx_unl = bool(request.session.get('vx_unlocked', False))
+            return Response(
+                start_or_get_magazine_toc_batch(
+                    action=sub_act,
+                    limit=toc_lim,
+                    folder_filter=toc_folder,
+                    series_filter=toc_series,
+                    search_query=toc_q,
+                    only_missing_toc=toc_only_missing,
+                    use_batch_api=toc_use_batch_api,
+                    vx_unlocked=vx_unl,
+                )
+            )
+        if action == 'extract_magazine_toc':
+            from .opds import extract_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            t_force = str(body.get('force_refresh', request.GET.get('force_refresh', 'true'))).lower() in ('1', 'true', 'yes')
+            return Response(extract_periodical_toc_for_item(t_item_id, use_ai=True, force_refresh=t_force))
+        if action == 'get_magazine_toc':
+            from .opds import get_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            entries = get_periodical_toc_for_item(t_item_id)
+            return Response({'ok': True, 'item_id': t_item_id, 'toc_entries': entries, 'toc_count': len(entries)})
         item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
         file_id = str(body.get('file_id') or request.GET.get('file_id') or '').strip()
         file_path = (body.get('file_path') or request.GET.get('file_path') or '').strip()
@@ -4558,6 +4897,48 @@ class MoveToMagAPIView(APIView):
             sw_lim = int(body.get('limit') or request.GET.get('limit') or 0)
             sw_likely = str(body.get('only_likely', request.GET.get('only_likely', 'false'))).lower() in ('1', 'true', 'yes')
             return Response(start_or_get_switched_no_match_batch(action=sub_act, dry_run=sw_dry, limit=sw_lim, only_likely=sw_likely))
+        if action in ('batch_ai_nomatch', 'ai_nomatch_status', 'stop_ai_nomatch'):
+            from .opds import start_or_get_ai_expand_no_match_batch
+            sub_act = 'stop' if action == 'stop_ai_nomatch' else ('status' if action == 'ai_nomatch_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            ai_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            ai_mark_enr = str(body.get('mark_enriched', request.GET.get('mark_enriched', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_only_missing = str(body.get('only_missing_desc', request.GET.get('only_missing_desc', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_scope = str(body.get('target_scope') or request.GET.get('target_scope') or 'all').strip().lower()
+            return Response(start_or_get_ai_expand_no_match_batch(action=sub_act, limit=ai_lim, mark_enriched=ai_mark_enr, only_missing_desc=ai_only_missing, target_scope=ai_scope))
+        if action in ('batch_magazine_toc', 'magazine_toc_status', 'stop_magazine_toc'):
+            from .opds import start_or_get_magazine_toc_batch
+            sub_act = 'stop' if action == 'stop_magazine_toc' else ('status' if action == 'magazine_toc_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            toc_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            toc_folder = str(body.get('folder') or request.GET.get('folder') or 'Periodicals').strip()
+            toc_series = str(body.get('series') or request.GET.get('series') or '').strip()
+            toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
+            toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
+            toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            vx_unl = bool(request.session.get('vx_unlocked', False))
+            return Response(
+                start_or_get_magazine_toc_batch(
+                    action=sub_act,
+                    limit=toc_lim,
+                    folder_filter=toc_folder,
+                    series_filter=toc_series,
+                    search_query=toc_q,
+                    only_missing_toc=toc_only_missing,
+                    use_batch_api=toc_use_batch_api,
+                    vx_unlocked=vx_unl,
+                )
+            )
+        if action == 'extract_magazine_toc':
+            from .opds import extract_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            t_force = str(body.get('force_refresh', request.GET.get('force_refresh', 'true'))).lower() in ('1', 'true', 'yes')
+            return Response(extract_periodical_toc_for_item(t_item_id, use_ai=True, force_refresh=t_force))
+        if action == 'get_magazine_toc':
+            from .opds import get_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            entries = get_periodical_toc_for_item(t_item_id)
+            return Response({'ok': True, 'item_id': t_item_id, 'toc_entries': entries, 'toc_count': len(entries)})
         item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
         file_id = str(body.get('file_id') or request.GET.get('file_id') or '').strip()
         target_bucket = str(body.get('target_bucket') or request.GET.get('target_bucket') or '').strip()
@@ -4618,6 +4999,48 @@ class MoveToBookAPIView(APIView):
             sw_lim = int(body.get('limit') or request.GET.get('limit') or 0)
             sw_likely = str(body.get('only_likely', request.GET.get('only_likely', 'false'))).lower() in ('1', 'true', 'yes')
             return Response(start_or_get_switched_no_match_batch(action=sub_act, dry_run=sw_dry, limit=sw_lim, only_likely=sw_likely))
+        if action in ('batch_ai_nomatch', 'ai_nomatch_status', 'stop_ai_nomatch'):
+            from .opds import start_or_get_ai_expand_no_match_batch
+            sub_act = 'stop' if action == 'stop_ai_nomatch' else ('status' if action == 'ai_nomatch_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            ai_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            ai_mark_enr = str(body.get('mark_enriched', request.GET.get('mark_enriched', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_only_missing = str(body.get('only_missing_desc', request.GET.get('only_missing_desc', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_scope = str(body.get('target_scope') or request.GET.get('target_scope') or 'all').strip().lower()
+            return Response(start_or_get_ai_expand_no_match_batch(action=sub_act, limit=ai_lim, mark_enriched=ai_mark_enr, only_missing_desc=ai_only_missing, target_scope=ai_scope))
+        if action in ('batch_magazine_toc', 'magazine_toc_status', 'stop_magazine_toc'):
+            from .opds import start_or_get_magazine_toc_batch
+            sub_act = 'stop' if action == 'stop_magazine_toc' else ('status' if action == 'magazine_toc_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            toc_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            toc_folder = str(body.get('folder') or request.GET.get('folder') or 'Periodicals').strip()
+            toc_series = str(body.get('series') or request.GET.get('series') or '').strip()
+            toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
+            toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
+            toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            vx_unl = bool(request.session.get('vx_unlocked', False))
+            return Response(
+                start_or_get_magazine_toc_batch(
+                    action=sub_act,
+                    limit=toc_lim,
+                    folder_filter=toc_folder,
+                    series_filter=toc_series,
+                    search_query=toc_q,
+                    only_missing_toc=toc_only_missing,
+                    use_batch_api=toc_use_batch_api,
+                    vx_unlocked=vx_unl,
+                )
+            )
+        if action == 'extract_magazine_toc':
+            from .opds import extract_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            t_force = str(body.get('force_refresh', request.GET.get('force_refresh', 'true'))).lower() in ('1', 'true', 'yes')
+            return Response(extract_periodical_toc_for_item(t_item_id, use_ai=True, force_refresh=t_force))
+        if action == 'get_magazine_toc':
+            from .opds import get_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            entries = get_periodical_toc_for_item(t_item_id)
+            return Response({'ok': True, 'item_id': t_item_id, 'toc_entries': entries, 'toc_count': len(entries)})
         item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
         file_id = str(body.get('file_id') or request.GET.get('file_id') or '').strip()
         target_folder = (body.get('target_folder') or request.GET.get('target_folder') or '').strip() or None
@@ -4665,6 +5088,48 @@ class UndoMoveToMagAPIView(APIView):
             sw_lim = int(body.get('limit') or request.GET.get('limit') or 0)
             sw_likely = str(body.get('only_likely', request.GET.get('only_likely', 'false'))).lower() in ('1', 'true', 'yes')
             return Response(start_or_get_switched_no_match_batch(action=sub_act, dry_run=sw_dry, limit=sw_lim, only_likely=sw_likely))
+        if action in ('batch_ai_nomatch', 'ai_nomatch_status', 'stop_ai_nomatch'):
+            from .opds import start_or_get_ai_expand_no_match_batch
+            sub_act = 'stop' if action == 'stop_ai_nomatch' else ('status' if action == 'ai_nomatch_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            ai_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            ai_mark_enr = str(body.get('mark_enriched', request.GET.get('mark_enriched', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_only_missing = str(body.get('only_missing_desc', request.GET.get('only_missing_desc', 'true'))).lower() not in ('0', 'false', 'no')
+            ai_scope = str(body.get('target_scope') or request.GET.get('target_scope') or 'all').strip().lower()
+            return Response(start_or_get_ai_expand_no_match_batch(action=sub_act, limit=ai_lim, mark_enriched=ai_mark_enr, only_missing_desc=ai_only_missing, target_scope=ai_scope))
+        if action in ('batch_magazine_toc', 'magazine_toc_status', 'stop_magazine_toc'):
+            from .opds import start_or_get_magazine_toc_batch
+            sub_act = 'stop' if action == 'stop_magazine_toc' else ('status' if action == 'magazine_toc_status' else str(body.get('sub_action') or 'start'))
+            raw_lim = body.get('limit') if body.get('limit') is not None else request.GET.get('limit')
+            toc_lim = int(raw_lim) if raw_lim is not None and str(raw_lim).strip() != '' else 100
+            toc_folder = str(body.get('folder') or request.GET.get('folder') or 'Periodicals').strip()
+            toc_series = str(body.get('series') or request.GET.get('series') or '').strip()
+            toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
+            toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
+            toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            vx_unl = bool(request.session.get('vx_unlocked', False))
+            return Response(
+                start_or_get_magazine_toc_batch(
+                    action=sub_act,
+                    limit=toc_lim,
+                    folder_filter=toc_folder,
+                    series_filter=toc_series,
+                    search_query=toc_q,
+                    only_missing_toc=toc_only_missing,
+                    use_batch_api=toc_use_batch_api,
+                    vx_unlocked=vx_unl,
+                )
+            )
+        if action == 'extract_magazine_toc':
+            from .opds import extract_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            t_force = str(body.get('force_refresh', request.GET.get('force_refresh', 'true'))).lower() in ('1', 'true', 'yes')
+            return Response(extract_periodical_toc_for_item(t_item_id, use_ai=True, force_refresh=t_force))
+        if action == 'get_magazine_toc':
+            from .opds import get_periodical_toc_for_item
+            t_item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
+            entries = get_periodical_toc_for_item(t_item_id)
+            return Response({'ok': True, 'item_id': t_item_id, 'toc_entries': entries, 'toc_count': len(entries)})
         item_id = str(body.get('item_id') or request.GET.get('item_id') or '').strip()
         file_id = str(body.get('file_id') or request.GET.get('file_id') or '').strip()
         moved_files = body.get('moved_files')
@@ -6331,6 +6796,240 @@ class QuarantinedMissingShelfAPIView(APIView):
         data = get_quarantined_missing_shelf(vx_unlocked=vx_unlocked, force_refresh=True)
         res['counts'] = data.get('counts', {})
         return Response(res)
+
+
+class AudiobookPlayerAPIView(APIView):
+    """
+    REST API endpoint (`/mylibrary/api/audiobook/`) for the built-in Audiobook Server & Player:
+      - `GET ?item_id=<uuid>`: Returns full audiobook metadata, sorted chapters list with durations
+        and byte-range stream URLs, companion PDFs, current saved listening position, and bookmark pins.
+      - `POST`:
+          * `action: "save_position"` — saves current chapter, position (seconds), overall elapsed,
+            playback speed, sleep timer setting, and optional auto-bookmark pin.
+          * `action: "add_bookmark"` — adds a timestamped bookmark pin at the current listening position.
+          * `action: "delete_bookmark"` — deletes a saved bookmark pin by id.
+          * `action: "sync_audiobooks"` — scans `/audiobooks` (`U:\\Media\\Audiobooks`) and imports/updates
+            all audiobooks into `BookDB`.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .opds import (
+            get_audiobook_bookmark,
+            inspect_audiobook_directory,
+            resolve_catalog_item_by_id_or_fallback,
+        )
+        item_id = (request.GET.get('item_id') or '').strip()
+        if not item_id:
+            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+        item = resolve_catalog_item_by_id_or_fallback(item_id)
+        if not item:
+            return Response({'ok': False, 'error': f'Audiobook item not found: {item_id}'}, status=404)
+
+        f_list = list(item.files.all())
+        target_path = ''
+        for fl in f_list:
+            fp = str(fl.file_path or '')
+            if fp.startswith('/audiobooks/') or (fl.file_format or '').upper().lstrip('.') in ('M4B', 'MP3', 'M4A', 'DIR', 'OPUS', 'OGG', 'FLAC'):
+                target_path = fp
+                break
+        if not target_path and f_list:
+            target_path = str(f_list[0].file_path or '')
+
+        info = inspect_audiobook_directory(target_path, include_cover=False)
+        if not info.get('ok'):
+            return Response(info, status=404)
+
+        chapters = info.get('chapters') or []
+        for ch in chapters:
+            ch['stream_url'] = f"/mylibrary/api/audiobook/stream/?item_id={item.id}&chapter={ch['index']}"
+        companion_pdfs = info.get('companion_pdfs') or []
+        for idx_p, pdf_info in enumerate(companion_pdfs):
+            pdf_info['pdf_url'] = f"/mylibrary/api/audiobook/stream/?item_id={item.id}&pdf={idx_p}"
+
+        bm_state = get_audiobook_bookmark(item.id)
+        return Response({
+            'ok': True,
+            'item_id': str(item.id),
+            'title': item.title or info.get('title') or '',
+            'authors': item.authors or info.get('authors') or '',
+            'publisher': item.publisher or info.get('publisher') or '',
+            'asin': item.asin or info.get('asin') or '',
+            'cover_url': f"/mylibrary/opds/cover/{item.id}.jpg",
+            'dir_path': info.get('dir_path') or target_path,
+            'total_size': info.get('total_size') or 0,
+            'total_duration_sec': info.get('total_duration_sec') or 0.0,
+            'formatted_duration': info.get('formatted_duration') or '0:00',
+            'chapters_count': len(chapters),
+            'chapters': chapters,
+            'companion_pdfs': companion_pdfs,
+            'bookmark_state': bm_state,
+        })
+
+    def post(self, request):
+        from .opds import (
+            delete_audiobook_bookmark_pin,
+            save_audiobook_position,
+            sync_nas_audiobooks_to_bookdb,
+        )
+        body = request.data or {}
+        action = str(body.get('action') or 'save_position').strip().lower()
+
+        if action == 'sync_audiobooks':
+            force = bool(body.get('force_refresh', False))
+            res = sync_nas_audiobooks_to_bookdb(force_refresh=force)
+            _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
+            return Response(res)
+
+        item_id = str(body.get('item_id') or '').strip()
+        if not item_id:
+            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+
+        if action == 'delete_bookmark':
+            bm_id = str(body.get('bookmark_id') or '').strip()
+            return Response(delete_audiobook_bookmark_pin(item_id, bm_id))
+
+        label = str(body.get('label') or '').strip()
+        if action == 'add_bookmark' and not label:
+            label = 'Bookmarked Position'
+
+        res = save_audiobook_position(
+            item_id=item_id,
+            chapter_index=int(body.get('chapter_index') or 0),
+            chapter_title=str(body.get('chapter_title') or ''),
+            position_sec=float(body.get('position_sec') or 0.0),
+            total_elapsed_sec=float(body.get('total_elapsed_sec') or 0.0),
+            total_duration_sec=float(body.get('total_duration_sec') or 0.0),
+            playback_rate=float(body.get('playback_rate') or 1.0),
+            sleep_timer_minutes=int(body.get('sleep_timer_minutes') or 30),
+            file_path=str(body.get('file_path') or ''),
+            auto_bookmark_label=label,
+        )
+        return Response(res)
+
+
+class AudiobookStreamView(View):
+    """
+    HTTP 206 Byte-Range streaming endpoint (`/mylibrary/api/audiobook/stream/?item_id=<uuid>&chapter=<idx>`)
+    for M4B / MP3 / M4A / OGG / FLAC audiobook chapter files and companion PDF booklets.
+    Supports instant seeking to any timestamp in HTML5 `<audio>` across desktop and mobile browsers.
+    """
+
+    def get(self, request):
+        import mimetypes
+        from django.http import Http404, HttpResponse, StreamingHttpResponse
+        from .opds import (
+            _resolve_physical_file_path,
+            inspect_audiobook_directory,
+            resolve_catalog_item_by_id_or_fallback,
+        )
+
+        item_id = (request.GET.get('item_id') or '').strip()
+        if not item_id:
+            raise Http404('item_id is required.')
+        item = resolve_catalog_item_by_id_or_fallback(item_id)
+        if not item:
+            raise Http404('Audiobook not found.')
+
+        f_list = list(item.files.all())
+        target_path = ''
+        for fl in f_list:
+            fp = str(fl.file_path or '')
+            if fp.startswith('/audiobooks/') or (fl.file_format or '').upper().lstrip('.') in ('M4B', 'MP3', 'M4A', 'DIR', 'OPUS', 'OGG', 'FLAC'):
+                target_path = fp
+                break
+        if not target_path and f_list:
+            target_path = str(f_list[0].file_path or '')
+
+        info = inspect_audiobook_directory(target_path, include_cover=False)
+        if not info.get('ok'):
+            raise Http404('Audiobook directory not found.')
+
+        pdf_idx_str = request.GET.get('pdf')
+        if pdf_idx_str is not None and str(pdf_idx_str).isdigit():
+            pdfs = info.get('companion_pdfs') or []
+            p_idx = int(pdf_idx_str)
+            if p_idx < 0 or p_idx >= len(pdfs):
+                raise Http404('Companion PDF not found.')
+            phys_file = _resolve_physical_file_path(pdfs[p_idx]['file_path'])
+            content_type = 'application/pdf'
+        else:
+            chapters = info.get('chapters') or []
+            if not chapters:
+                raise Http404('No audio chapters found.')
+            ch_idx = int(request.GET.get('chapter') or 0)
+            if ch_idx < 0 or ch_idx >= len(chapters):
+                ch_idx = 0
+            ch_entry = chapters[ch_idx]
+            phys_file = _resolve_physical_file_path(ch_entry['file_path'])
+            ext = (phys_file.suffix.lower() if phys_file else '.m4b')
+            mime_map = {
+                '.m4b': 'audio/mp4',
+                '.m4a': 'audio/mp4',
+                '.mp4': 'audio/mp4',
+                '.mp3': 'audio/mpeg',
+                '.ogg': 'audio/ogg',
+                '.opus': 'audio/ogg',
+                '.flac': 'audio/flac',
+                '.wav': 'audio/wav',
+                '.aac': 'audio/aac',
+            }
+            content_type = mime_map.get(ext) or mimetypes.guess_type(str(phys_file))[0] or 'audio/mp4'
+
+        if not phys_file or not phys_file.exists():
+            raise Http404('Audio file not found on NAS.')
+
+        file_size = phys_file.stat().st_size
+        range_header = request.META.get('HTTP_RANGE', '').strip()
+
+        def _file_chunk_iterator(path_obj: Path, offset: int, length: int, chunk_sz: int = 65536):
+            with open(str(path_obj), 'rb') as f:
+                f.seek(offset)
+                rem = length
+                while rem > 0:
+                    data = f.read(min(chunk_sz, rem))
+                    if not data:
+                        break
+                    rem -= len(data)
+                    yield data
+
+        if range_header and range_header.startswith('bytes='):
+            try:
+                range_spec = range_header.split('=', 1)[1].split(',')[0].strip()
+                start_s, end_s = range_spec.split('-', 1)
+                if start_s == '':
+                    suffix_len = int(end_s)
+                    start_b = max(0, file_size - suffix_len)
+                    end_b = file_size - 1
+                else:
+                    start_b = int(start_s)
+                    end_b = int(end_s) if end_s else (file_size - 1)
+                start_b = max(0, min(start_b, file_size - 1))
+                end_b = max(start_b, min(end_b, file_size - 1))
+                content_len = (end_b - start_b) + 1
+                resp = StreamingHttpResponse(
+                    _file_chunk_iterator(phys_file, start_b, content_len),
+                    status=206,
+                    content_type=content_type,
+                )
+                resp['Content-Length'] = str(content_len)
+                resp['Content-Range'] = f'bytes {start_b}-{end_b}/{file_size}'
+                resp['Accept-Ranges'] = 'bytes'
+                resp['Cache-Control'] = 'no-cache'
+                return resp
+            except Exception:
+                pass
+
+        resp = StreamingHttpResponse(
+            _file_chunk_iterator(phys_file, 0, file_size),
+            status=200,
+            content_type=content_type,
+        )
+        resp['Content-Length'] = str(file_size)
+        resp['Accept-Ranges'] = 'bytes'
+        return resp
+
 
 
 

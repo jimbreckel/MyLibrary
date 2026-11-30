@@ -62,6 +62,60 @@ def build_periodical_series_q_filter(series_names: List[str]) -> Q:
     )
 
 
+def build_periodical_toc_q_filter(term: str, field_scope: str = 'all') -> Q:
+    """
+    Build an indexed Q filter on `CatalogItem` matching `catalog_periodical_toc` rows
+    (article/story titles, contributor authors like in Asimov's Science Fiction, summaries, or sections).
+    Ensures `catalog_periodical_toc` exists before building the subquery.
+    """
+    clean_t = str(term or '').strip()
+    if not clean_t:
+        return Q()
+    try:
+        from .opds import _ensure_periodical_toc_table
+        _ensure_periodical_toc_table()
+    except Exception:
+        pass
+    like_pat = f"%{clean_t}%"
+    if field_scope == 'author':
+        tokens = [w.strip('.,') for w in re.split(r'\s+', clean_t) if len(w.strip('.,')) >= 2]
+        if len(tokens) >= 2:
+            where_sql = " AND ".join(["article_authors ILIKE %s"] * len(tokens))
+            params = [f"%{t}%" for t in tokens]
+            return Q(
+                id__in=RawSQL(
+                    f"SELECT catalog_item_id FROM catalog_periodical_toc WHERE {where_sql}",
+                    params,
+                )
+            )
+        return Q(
+            id__in=RawSQL(
+                "SELECT catalog_item_id FROM catalog_periodical_toc WHERE article_authors ILIKE %s",
+                [like_pat],
+            )
+        )
+    if field_scope == 'title':
+        return Q(
+            id__in=RawSQL(
+                "SELECT catalog_item_id FROM catalog_periodical_toc WHERE article_title ILIKE %s",
+                [like_pat],
+            )
+        )
+    return Q(
+        id__in=RawSQL(
+            """
+            SELECT catalog_item_id
+            FROM catalog_periodical_toc
+            WHERE article_title ILIKE %s
+               OR article_authors ILIKE %s
+               OR summary ILIKE %s
+               OR section ILIKE %s
+            """,
+            [like_pat, like_pat, like_pat, like_pat],
+        )
+    )
+
+
 # Structured reference of all supported search keywords & operators for UI hints and autocomplete
 SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
     # Field Scopes
@@ -134,6 +188,16 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'example': 'desc:cyberpunk',
         'label': 'Synopsis / Description',
         'desc': 'Search inside book synopsis / description text',
+    },
+    {
+        'keyword': 'toc:',
+        'aliases': ['article:', 'contents:', 'story:', 'paper:'],
+        'category': 'Field',
+        'insert': 'toc:',
+        'is_prefix': True,
+        'example': 'toc:"Connie Willis" or toc:"Ontology"',
+        'label': 'Table of Contents (Magazines & Proceedings)',
+        'desc': 'Search extracted Table of Contents articles, short stories, conference papers, and contributor authors across periodicals and conference/collection books',
     },
     {
         'keyword': 'cat:',
@@ -525,6 +589,10 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
         'description': 'description',
         'synopsis': 'description',
         'summary': 'description',
+        'toc': 'toc',
+        'article': 'toc',
+        'contents': 'toc',
+        'story': 'toc',
         'series': 'series',
         'file': 'file',
         'filename': 'file',
@@ -646,7 +714,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
             if k in ('is', 'has', 'missing'):
                 v_low = v.lower().replace('-', '_')
                 is_neg = negated or (k == 'missing')
-                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'desc', 'description', 'synopsis', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted'):
+                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'desc', 'description', 'synopsis', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted'):
                     if v_low in ('drm', 'encrypted'):
                         parsed['status_flags'].append(('has_drm', is_neg))
                         parsed['active_badges'].append({'raw': tok, 'label': 'No DRM' if is_neg else 'Has DRM / Encryption', 'kind': 'status'})
@@ -666,6 +734,10 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                     if v_low in ('desc', 'description', 'synopsis', 'summary'):
                         parsed['status_flags'].append(('has_desc', is_neg))
                         parsed['active_badges'].append({'raw': tok, 'label': 'Missing Synopsis' if is_neg else 'Has Synopsis', 'kind': 'meta'})
+                        continue
+                    if v_low in ('toc', 'contents', 'articles'):
+                        parsed['status_flags'].append(('has_toc', is_neg))
+                        parsed['active_badges'].append({'raw': tok, 'label': 'Missing Magazine TOC' if is_neg else 'Has Magazine TOC', 'kind': 'meta'})
                         continue
                     if v_low in ('author', 'authors'):
                         parsed['status_flags'].append(('has_author', is_neg))
@@ -771,6 +843,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                     'isbn': 'ISBN',
                     'asin': 'ASIN',
                     'description': 'Synopsis',
+                    'toc': 'Magazine TOC',
                     'series': 'Series',
                     'file': 'File',
                     'path': 'Path',
@@ -1087,7 +1160,10 @@ def perform_search(query_string, filters=None):
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
         elif canon_field == 'author':
             from .models import build_author_q_filter
-            q_cond = build_author_q_filter(val)
+            q_cond = build_author_q_filter(val) | build_periodical_toc_q_filter(val, field_scope='author')
+            queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
+        elif canon_field == 'toc':
+            q_cond = build_periodical_toc_q_filter(val, field_scope='all')
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
         elif canon_field == 'publisher':
             q_cond = Q(publisher__icontains=val)
@@ -1192,6 +1268,14 @@ def perform_search(query_string, filters=None):
         elif flag == 'has_desc':
             desc_cond = Q(description__isnull=False) & ~Q(description='')
             queryset = queryset.exclude(desc_cond) if negated else queryset.filter(desc_cond)
+        elif flag == 'has_toc':
+            try:
+                from .opds import _ensure_periodical_toc_table
+                _ensure_periodical_toc_table()
+            except Exception:
+                pass
+            toc_cond = Q(id__in=RawSQL("SELECT DISTINCT catalog_item_id FROM catalog_periodical_toc", []))
+            queryset = queryset.exclude(toc_cond) if negated else queryset.filter(toc_cond)
         elif flag == 'has_author':
             unk_cond = (
                 Q(authors__isnull=True)
@@ -1330,7 +1414,7 @@ def perform_search(query_string, filters=None):
             return _ret(queryset.filter(id__in=loc_item_ids).order_by('title'))
 
         for term in parsed['free_terms']:
-            q_term = Q(title__icontains=term) | Q(authors__icontains=term)
+            q_term = Q(title__icontains=term) | Q(authors__icontains=term) | build_periodical_toc_q_filter(term, field_scope='all')
             if any(ch.isdigit() for ch in term):
                 q_term |= Q(isbn__icontains=term) | Q(asin__icontains=term)
             queryset = queryset.filter(q_term)

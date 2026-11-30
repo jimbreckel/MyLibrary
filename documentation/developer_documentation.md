@@ -68,6 +68,8 @@ MyLibrary/
   - `id` (UUID PK), `title` (indexed), `authors` (indexed), `publisher`, `pub_date`, `isbn` (indexed), `asin` (indexed), `item_type` (`BOOK`, `MAGAZINE`, `KINDLE`, `AUDIBLE`, `AUDIOBOOK`), `description`, `cover_image_url`, `cover_thumbnail` (base64 data URI), `created_at`, `updated_at`.
 - **`catalog_filelocation` (`FileLocation`)**:
   - `id` (UUID PK), `catalog_item_id` (FK), `file_path`, `file_name`, `file_size`, `file_format` (indexed), `file_hash` (SHA-256, indexed), `is_invalid` (indexed), `has_drm` (indexed), `library_name`, `scanned_at`.
+- **`catalog_periodical_toc` (Table of Contents for Periodicals, Conference Proceedings & Paper Collection Books)**:
+  - `id` (BIGSERIAL PK), `catalog_item_id` (UUID indexed), `file_path`, `series_title` (indexed), `issue_title`, `pub_year` (indexed), `entry_order`, `section`, `article_title` (GIN `pg_trgm` indexed), `article_authors` (GIN `pg_trgm` indexed), `page_number`, `summary` (GIN `pg_trgm` indexed), `extract_method` (`proceedings_toc_parser`, `ai`, `heuristic`, `outline`), `created_at`.
 
 ### B. Unified SQLite State DB (`nas_scanner/scanner_state.db`)
 - **`file_states`**:

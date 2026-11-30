@@ -43,6 +43,8 @@ urlpatterns = [
     path('api/needs-cover/', views.ToggleNeedsCoverAPIView.as_view(), name='api_toggle_needs_cover'),
     path('api/book-preview/', views.BookPreviewAPIView.as_view(), name='api_book_preview'),
     path('api/book-preview/raw/', views.BookRawStreamView.as_view(), name='api_book_preview_raw'),
+    path('api/audiobook/', views.AudiobookPlayerAPIView.as_view(), name='api_audiobook_player'),
+    path('api/audiobook/stream/', views.AudiobookStreamView.as_view(), name='api_audiobook_stream'),
     
     # UI Autocomplete suggestions & Status Dashboard live API
     path('api/suggest/', views.SuggestAPIView.as_view(), name='api_suggest'),

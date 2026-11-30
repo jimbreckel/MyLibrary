@@ -533,6 +533,35 @@
         <div class="kpi-submetrics">
             <span><i class="fa-solid fa-barcode"></i> ISBN: <strong>{{ dashboard.catalog.with_isbn|intcomma }}</strong> ({{ dashboard.catalog.with_isbn_pct }}%)</span>
             <span><i class="fa-solid fa-image"></i> Cover: <strong>{{ dashboard.catalog.with_cover|intcomma }}</strong> ({{ dashboard.catalog.with_cover_pct }}%)</span>
+            <a href="/mylibrary/?shelf=missing_cover" style="color:#fbbf24; text-decoration:none;" title="Browse Missing / Text / Generic Covers"><i class="fa-solid fa-wand-magic-sparkles"></i> Needs Cover: <strong id="kpi-feat-missing-covers">{{ dashboard.features.missing_covers_count|default:0|intcomma }}</strong></a>
+            <a href="/mylibrary/?shelf=removed_protection" style="color:#4ade80; text-decoration:none;" title="Browse Removed DRM Protection (nodrm)"><i class="fa-solid fa-unlock"></i> Removed DRM: <strong id="kpi-feat-nodrm">{{ dashboard.features.removed_protection_count|default:0|intcomma }}</strong></a>
+        </div>
+    </div>
+
+    <!-- Card 7: Table of Contents (TOC DB) & Virtual Shelves -->
+    <div class="kpi-card">
+        <div class="kpi-card-top">
+            <div>
+                <span class="kpi-label">Table of Contents (TOC DB)</span>
+                <h2 class="kpi-value" id="kpi-toc-entries" title="Total extracted articles, papers &amp; stories in catalog_periodical_toc">{{ dashboard.features.toc_total_entries|default:0|intcomma }}</h2>
+            </div>
+            <div class="kpi-icon cyan">
+                <i class="fa-solid fa-list-ol"></i>
+            </div>
+        </div>
+        <div class="kpi-submetrics">
+            <span style="color:#38bdf8;" title="Total periodicals and conference/collection books with extracted Table of Contents"><i class="fa-solid fa-book-open"></i> Items w/ TOC: <strong id="kpi-toc-items">{{ dashboard.features.toc_total_items|default:0|intcomma }}</strong> (<span id="kpi-toc-authors">{{ dashboard.features.toc_distinct_authors|default:0|intcomma }}</span> authors)</span>
+            <a href="/mylibrary/?folder=Periodicals" style="color:#7dd3fc; text-decoration:none;" title="Magazines &amp; Periodicals with extracted Table of Contents"><i class="fa-solid fa-newspaper"></i> Mags w/ TOC: <strong id="kpi-toc-mags">{{ dashboard.features.toc_mag_items|default:0|intcomma }}</strong> (<span id="kpi-toc-mag-entries">{{ dashboard.features.toc_mag_entries|default:0|intcomma }}</span> articles)</a>
+            <a href="/mylibrary/?type=BOOK&q=International+Conference" style="color:#c084fc; text-decoration:none;" title="Conference Proceedings &amp; Paper Collection Books with extracted Table of Contents"><i class="fa-solid fa-graduation-cap"></i> Books/Conf w/ TOC: <strong id="kpi-toc-books">{{ dashboard.features.toc_book_items|default:0|intcomma }}</strong> (<span id="kpi-toc-book-entries">{{ dashboard.features.toc_book_entries|default:0|intcomma }}</span> papers)</a>
+            {% if dashboard.vx_unlocked and dashboard.features.toc_vx_items %}
+            <a href="/mylibrary/?folder=Archive-X" style="color:#fda4af; text-decoration:none;"><i class="fa-solid fa-box-archive"></i> Archive-X TOC: <strong id="kpi-toc-vx">{{ dashboard.features.toc_vx_items|default:0|intcomma }}</strong> (<span id="kpi-toc-vx-entries">{{ dashboard.features.toc_vx_entries|default:0|intcomma }}</span> articles)</a>
+            {% endif %}
+            <span style="color:#94a3b8; width:100%; font-size:0.74rem; padding-top:2px;">
+                <a href="/mylibrary/?shelf=interesting" style="color:#fde047; text-decoration:none;"><i class="fa-solid fa-star"></i> Interesting: <strong id="kpi-feat-interesting">{{ dashboard.features.interesting_count|default:0|intcomma }}</strong></a> &middot;
+                <a href="/mylibrary/?shelf=bookmarked" style="color:#f472b6; text-decoration:none;"><i class="fa-solid fa-bookmark"></i> Reading: <strong id="kpi-feat-bookmarked">{{ dashboard.features.bookmarked_count|default:0|intcomma }}</strong></a> &middot;
+                <a href="/mylibrary/?shelf=highlights" style="color:#38bdf8; text-decoration:none;"><i class="fa-solid fa-highlighter"></i> Notes: <strong id="kpi-feat-highlights">{{ dashboard.features.highlights_count|default:0|intcomma }}</strong></a> &middot;
+                <a href="/mylibrary/?shelf=packt" style="color:#fb923c; text-decoration:none;"><i class="fa-solid fa-laptop-code"></i> Packt: <strong id="kpi-feat-packt">{{ dashboard.features.packt_books_count|default:0|intcomma }}</strong></a>
+            </span>
         </div>
     </div>
 </section>
@@ -542,11 +571,12 @@
     <div class="dash-panel-header">
         <div>
             <h3><i class="fa-solid fa-layer-group purple"></i> Enrichment Breakdown by Catalog Type</h3>
-            <p>Live enrichment progress, metadata coverage, cover artwork, review queue, and remaining items across Books, Periodicals, Kindle, and Audible</p>
+            <p>Live enrichment progress, metadata coverage, cover artwork, Table of Contents (TOC), review queue, and remaining items across Books, Periodicals, Kindle, and Audible</p>
         </div>
         <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
             <span class="panel-pill"><span id="type-bd-total-items">{{ dashboard.catalog.total_items|intcomma }}</span> Catalog Items</span>
             <span class="panel-pill" style="background:rgba(56,189,248,0.14); border-color:rgba(56,189,248,0.35); color:#38bdf8;"><span id="type-bd-total-files">{{ dashboard.catalog.total_files|intcomma }}</span> Physical Files</span>
+            <span class="panel-pill" style="background:rgba(16,185,129,0.14); border-color:rgba(52,211,153,0.4); color:#6ee7b7;"><i class="fa-solid fa-list-ol"></i> <span id="type-bd-toc-items">{{ dashboard.features.toc_total_items|default:0|intcomma }}</span> TOCs (<span id="type-bd-toc-entries">{{ dashboard.features.toc_total_entries|default:0|intcomma }}</span> articles/papers)</span>
         </div>
     </div>
 
@@ -561,6 +591,7 @@
                     <th style="min-width:185px;">Cover Artwork</th>
                     <th style="text-align:right;">ISBN / ASIN</th>
                     <th style="text-align:right;">Synopsis</th>
+                    <th style="text-align:right;">Table of Contents</th>
                     <th style="text-align:right;">In Review</th>
                     <th style="text-align:right;">No Match</th>
                     <th style="text-align:right;">Remaining to Enrich</th>
@@ -610,6 +641,14 @@
                     <td class="td-mono" style="text-align:right; color:#cbd5e1;">
                         <span id="tbd-desc-{{ row.item_type }}">{{ row.with_description|intcomma }}</span>
                         <small class="text-muted">({{ row.with_description_pct }}%)</small>
+                    </td>
+                    <td class="td-mono" style="text-align:right; color:#6ee7b7;">
+                        {% if row.toc_items > 0 %}
+                            <span style="font-weight:700;" id="tbd-toc-items-{{ row.item_type }}">{{ row.toc_items|intcomma }}</span>
+                            <small style="color:#38bdf8;">(<span id="tbd-toc-entries-{{ row.item_type }}">{{ row.toc_entries|intcomma }}</span>)</small>
+                        {% else %}
+                            <span class="text-muted" id="tbd-toc-items-{{ row.item_type }}">0</span>
+                        {% endif %}
                     </td>
                     <td class="td-mono" style="text-align:right;">
                         {% if row.in_review > 0 %}
@@ -1315,9 +1354,13 @@
         <div class="conv-modal-grid">
             <div class="conv-modal-field full">
                 <label><i class="fa-solid fa-gauge-high"></i> 1. Status Dashboard, Enriched Duplicates, On-Demand Enrichment &amp; OPDS Server</label>
+                <label><i class="fa-solid fa-gauge-high"></i> 1. Status Dashboard, Table of Contents (TOC DB), Enriched Duplicates &amp; OPDS Server</label>
                 <div style="font-size:0.82rem; line-height:1.55; color:#cbd5e1;">
                     • <strong>Time-Series Charts &amp; Mix-and-Match Review:</strong> Click any number on the <strong>epubmeta Enrichments</strong> card or <strong>Local Metadata Cache</strong> to view hourly/daily charts. Click any Explorer row to cherry-pick <strong>Before vs. After</strong> fields, click <strong>✨ AI Generate Description from Content</strong> to generate a synopsis from the book's actual pages, open <strong>Preview Inside Book</strong> (with <em>AI Re-Evaluate from Image(s)</em>), or search/generate covers with <strong>Find Covers</strong>.<br>
                     • <strong>Web Catalog, Cover Self-Healing &amp; Duplicates Manager (<code>/mylibrary/</code> &amp; <code>/mylibrary/duplicates/</code>):</strong> Search with structured operators (<code>author:</code>, <code>title:</code>, <code>cat:</code>, <code>tag:</code>, <code>isbn:</code>, <code>format:</code>, <code>year:</code>, <code>is:enriched</code>, <code>is:interesting</code>, <code>missing:cover</code>), enrich books on demand (<strong>✨ Enrich Now</strong> / <strong>✨ Enrich Page</strong>), auto-heal partial top-banner or textless background PDF covers on the fly, move periodicals to <code>/toMags</code>, and clean up duplicate enriched files safely.<br>
+                    • <strong>Time-Series Charts, TOC Metrics &amp; Mix-and-Match Review:</strong> Click any number on the <strong>epubmeta Enrichments</strong>, <strong>Tracked File States (BookDB)</strong>, or <strong>Local Metadata Cache</strong> cards to view hourly/daily growth charts. The <strong>Table of Contents (TOC DB)</strong> card and table column show live counts of extracted articles, stories, conference papers, and contributor authors across periodicals and conference proceedings.<br>
+                    • <strong>Table of Contents Extraction &amp; Search (<code>toc:</code>):</strong> Search extracted Table of Contents articles, stories, conference papers, and contributor authors with <code>toc:"Connie Willis"</code> or <code>toc:Ontology</code> (or plain <code>author:</code> queries). Extract TOCs via <strong>📑 TOC</strong> on cards, <strong>Extract Table of Contents</strong> in <strong>View Details</strong> (available for all item types), <strong>AI Extract TOC</strong> on enrichment, or <strong>📑 Batch AI Extract TOCs</strong> (with <strong>∞ Auto-Loop</strong>).<br>
+                    • <strong>Web Catalog, Batch Review Tools &amp; Duplicates Manager (<code>/mylibrary/</code> &amp; <code>/mylibrary/duplicates/</code>):</strong> Search with structured operators (<code>author:</code>, <code>title:</code>, <code>toc:</code>, <code>cat:</code>, <code>tag:</code>, <code>isbn:</code>, <code>format:</code>, <code>year:</code> / <code>@2026@</code>, <code>is:enriched</code>, <code>is:interesting</code>, <code>missing:cover</code>), enrich books on demand (<strong>✨ Enrich Now</strong> / <strong>✨ Enrich Page</strong> + <strong>∞ Auto-Loop</strong>), run <strong>⇄ Check &amp; Fix Switched</strong> or <strong>✨ Batch AI Expand &amp; Synopsis</strong> on In Review / No Match items (with automatic shelf refresh upon completion), auto-heal partial top-banner or textless background PDF covers on the fly, and clean up duplicate enriched files safely.<br>
                     • <strong>OPDS 1.2 &amp; Calibre Content Server (<code>/mylibrary/opds/?v=2</code>):</strong> Add <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> in <strong>Moon+ Reader</strong>. Downloading any unenriched book automatically enriches it on the fly before streaming <code>&lt;Title&gt; - &lt;Author&gt;.epub</code> and migrating Moon+ WebDAV `.po`/`.an` bookmarks.
                 </div>
             </div>
@@ -1367,6 +1410,9 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                 <div style="font-size:0.74rem; line-height:1.55; color:#cbd5e1; font-family:monospace;">
                     POST /mylibrary/api/enrich/ (On-Demand Enrich)<br>
                     POST /mylibrary/api/ai-description/ (AI Synopsis)<br>
+                    POST /mylibrary/api/enrich/ (Enrich, TOC &amp; Batch AI)<br>
+                    POST /mylibrary/api/ai-description/ (AI Synopsis + TOC)<br>
+                    POST /mylibrary/api/ai-title-author/ (AI Title &amp; Author)<br>
                     POST /mylibrary/api/wishlist/check/ (Wishlist/Book Check)<br>
                     POST /mylibrary/api/interesting/ (☆ Interesting)<br>
                     POST /mylibrary/api/bad-metadata/ (⚑ Bad Meta)<br>
@@ -2998,6 +3044,25 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                     setNum('kpi-sub-drm', data.catalog.drm_files);
                     setNum('kpi-sub-invalid', data.catalog.invalid_files);
                 }
+                if (data.features) {
+                    setNum('kpi-toc-entries', data.features.toc_total_entries);
+                    setNum('kpi-toc-items', data.features.toc_total_items);
+                    setNum('kpi-toc-authors', data.features.toc_distinct_authors);
+                    setNum('kpi-toc-mags', data.features.toc_mag_items);
+                    setNum('kpi-toc-mag-entries', data.features.toc_mag_entries);
+                    setNum('kpi-toc-books', data.features.toc_book_items);
+                    setNum('kpi-toc-book-entries', data.features.toc_book_entries);
+                    setNum('kpi-toc-vx', data.features.toc_vx_items);
+                    setNum('kpi-toc-vx-entries', data.features.toc_vx_entries);
+                    setNum('type-bd-toc-items', data.features.toc_total_items);
+                    setNum('type-bd-toc-entries', data.features.toc_total_entries);
+                    setNum('kpi-feat-missing-covers', data.features.missing_covers_count);
+                    setNum('kpi-feat-nodrm', data.features.removed_protection_count);
+                    setNum('kpi-feat-interesting', data.features.interesting_count);
+                    setNum('kpi-feat-bookmarked', data.features.bookmarked_count);
+                    setNum('kpi-feat-highlights', data.features.highlights_count);
+                    setNum('kpi-feat-packt', data.features.packt_books_count);
+                }
                 const typeBreakdown = data.enrichment_by_type || (data.catalog && data.catalog.enrichment_by_type) || [];
                 if (Array.isArray(typeBreakdown)) {
                     typeBreakdown.forEach(row => {
@@ -3015,6 +3080,8 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                         if (covBar) covBar.style.width = `${row.with_cover_pct}%`;
                         setNum(`tbd-id-${t}`, row.with_id);
                         setNum(`tbd-desc-${t}`, row.with_description);
+                        setNum(`tbd-toc-items-${t}`, row.toc_items);
+                        setNum(`tbd-toc-entries-${t}`, row.toc_entries);
                         setNum(`tbd-rev-${t}`, row.in_review);
                         setNum(`tbd-nomatch-${t}`, row.no_match);
                         setNum(`tbd-rem-${t}`, row.remaining_to_enrich);

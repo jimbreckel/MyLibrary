@@ -30,10 +30,10 @@ def get_image_mime_type(data: bytes) -> str:
         return 'image/webp'
     return 'image/png'
 
-def analyze_cover(image_bytes: bytes, api_key: str, model_name: str = "gemini-3.6-flash") -> Tuple[Optional[str], Optional[int]]:
+def analyze_cover(image_bytes: bytes, api_key: str, model_name: str = "gemini-3.5-flash-lite") -> Tuple[Optional[str], Optional[int]]:
     """
     Calls the Gemini Multimodal API to analyze the cover image.
-    Automatically retries on 429 rate limits.
+    Automatically falls back across candidate models on 429 rate limits or 404 model name changes.
     
     Returns:
         Tuple[title, year]
@@ -44,14 +44,12 @@ def analyze_cover(image_bytes: bytes, api_key: str, model_name: str = "gemini-3.
         
     client = genai.Client(api_key=api_key)
     mime_type = get_image_mime_type(image_bytes)
-    
-    max_retries = 3
-    base_sleep = 15.0
-    
-    for attempt in range(max_retries + 1):
+    cand_models = list(dict.fromkeys([model_name, "gemini-3.5-flash-lite", "gemini-3.5-flash"]))
+
+    for cur_model in cand_models:
         try:
             response = client.models.generate_content(
-                model=model_name,
+                model=cur_model,
                 contents=[
                     types.Part.from_bytes(
                         data=image_bytes,
@@ -67,7 +65,7 @@ def analyze_cover(image_bytes: bytes, api_key: str, model_name: str = "gemini-3.
             )
             
             if not response.text:
-                return None, None
+                continue
                 
             data = json.loads(response.text)
             title = data.get("title")
@@ -88,17 +86,8 @@ def analyze_cover(image_bytes: bytes, api_key: str, model_name: str = "gemini-3.
             
         except Exception as e:
             err_msg = str(e)
-            is_rate_limit = "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg or "quota" in err_msg.lower()
-            
-            if is_rate_limit and attempt < max_retries:
-                # Try parsing recommended retry wait time (e.g. "Please retry in 12.783938001s.")
-                sleep_time = base_sleep
-                match = re.search(r"retry in (\d+(?:\.\d+)?)s", err_msg)
-                if match:
-                    sleep_time = float(match.group(1)) + 1.5  # Add 1.5s safety margin
-                
-                print(f"Rate limited (429). Retrying in {sleep_time:.2f} seconds... (Attempt {attempt + 1}/{max_retries})")
-                time.sleep(sleep_time)
-            else:
-                print(f"Error calling Gemini API: {e}")
-                return None, None
+            if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg or "404" in err_msg:
+                continue
+            return None, None
+
+    return None, None

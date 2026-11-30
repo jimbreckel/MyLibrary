@@ -312,6 +312,15 @@ class FileSyncAPIView(APIView):
             library_path=library_path
         )
 
+        if not is_invalid and item_type == 'BOOK':
+            try:
+                from .opds import _QUARANTINED_MISSING_SHELF_CACHE, get_quarantined_missing_shelf
+                _QUARANTINED_MISSING_SHELF_CACHE['expires_at'] = 0.0
+                _QUARANTINED_MISSING_SHELF_CACHE['by_vx'] = {}
+                get_quarantined_missing_shelf(force_refresh=True, allow_blocking=False)
+            except Exception:
+                pass
+
         resp_status = status.HTTP_201_CREATED if created_new_item else status.HTTP_200_OK
         return Response({
             "status": "created" if created_new_item else "linked",
@@ -1145,18 +1154,44 @@ class KindlePCControlAPIView(APIView):
                 _QUARANTINED_MISSING_SHELF_CACHE,
                 _RECENTLY_ADDED_BOOKS_CACHE,
                 get_dynamic_amazon_shelf,
+                get_quarantined_missing_shelf,
                 ingest_tobooks_now,
             )
+
+            shelf_ctx = str(body.get("shelf") or "").strip().lower()
+            is_quarantined_ctx = "quarantined" in shelf_ctx
             ing = ingest_tobooks_now(sync_db=True)
+
+            # Always invalidate Recently Added and Quarantined caches on explicit Ingest & Re-Check
+            # (even if processed_count == 0 because background auto-sync already ingested the file).
+            _RECENTLY_ADDED_BOOKS_CACHE["expires_at"] = 0.0
+            _QUARANTINED_MISSING_SHELF_CACHE["expires_at"] = 0.0
+            _QUARANTINED_MISSING_SHELF_CACHE["by_vx"] = {}
             if ing.get("processed_count"):
                 _AMAZON_SHELF_CACHE["expires_at"] = 0.0
-                _RECENTLY_ADDED_BOOKS_CACHE["expires_at"] = 0.0
-                _QUARANTINED_MISSING_SHELF_CACHE["expires_at"] = 0.0
-            amz = get_dynamic_amazon_shelf()
+
+            vx_ok = bool(getattr(request, "session", {}).get("vx_unlocked", False))
+            quar_counts = {}
+            if is_quarantined_ctx or ing.get("processed_count"):
+                quar_data = get_quarantined_missing_shelf(
+                    vx_unlocked=vx_ok,
+                    force_refresh=True,
+                    allow_blocking=True,
+                )
+                quar_counts = quar_data.get("counts") or {}
+
+            amz_counts = {}
+            if not is_quarantined_ctx:
+                amz = get_dynamic_amazon_shelf()
+                amz_counts = amz.get("counts") or {}
+            elif isinstance(_AMAZON_SHELF_CACHE.get("data"), dict):
+                amz_counts = (_AMAZON_SHELF_CACHE["data"].get("counts")) or {}
+
             return Response({
                 "ok": True,
                 "ingest": ing,
-                "counts": amz.get("counts") or {},
+                "counts": amz_counts,
+                "quarantined_counts": quar_counts,
             })
 
         return Response({"ok": False, "error": f"Unknown action: {action}"}, status=status.HTTP_400_BAD_REQUEST)

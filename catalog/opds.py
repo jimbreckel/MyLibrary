@@ -40,6 +40,7 @@ from __future__ import annotations
 import base64
 import datetime
 import html
+import io
 import json
 import os
 import re
@@ -930,12 +931,15 @@ def get_dynamic_bookmarked_shelf() -> Dict[str, Any]:
     # 2. Load enriched mapping from scanner_state.db so renamed/enriched books match seamlessly
     enr_by_norm_title: Dict[str, str] = {}
     enr_by_fname: Dict[str, str] = {}
+    moon_stem_lowers = [s['stem'].lower() for s in sorted_stems if s.get('stem')]
     db_path = _get_scanner_db_path()
-    if is_postgres_scanner_enabled() or db_path.exists():
+    if moon_stem_lowers and (is_postgres_scanner_enabled() or db_path.exists()):
         try:
             conn = connect_scanner_db(db_path, timeout=5.0)
+            ph_m = ','.join(['?'] * len(moon_stem_lowers))
             rows = conn.execute(
-                "SELECT file_path, file_name, title, orig_title FROM processed_files WHERE status = 'SUCCESS'"
+                f"SELECT file_path, file_name, title, orig_title FROM processed_files WHERE status = 'SUCCESS' AND LOWER(file_name) IN ({ph_m})",
+                moon_stem_lowers,
             ).fetchall()
             conn.close()
             for fp, fn, t, ot in rows:
@@ -1120,6 +1124,58 @@ def get_dynamic_bookmarked_shelf() -> Dict[str, Any]:
 
     # Ensure strict descending sort by most recent WebDAV file mtime first
     items_with_meta.sort(key=lambda pair: -(pair[1].get('mtime') or 0.0))
+    # Also overlay active Audiobook listening positions & bookmarks from catalog_audiobook_bookmarks
+    try:
+        ab_map = get_all_audiobook_bookmarks_map()
+        if ab_map:
+            existing_bm_ids = {it.id for it, _ in items_with_meta}
+            ab_uuids = []
+            import uuid as _uuid_ab
+            for cid_s in ab_map.keys():
+                try:
+                    ab_uuids.append(_uuid_ab.UUID(str(cid_s)))
+                except Exception:
+                    pass
+            if ab_uuids:
+                ab_items_by_id = {
+                    it.id: it
+                    for it in CatalogItem.objects.filter(id__in=ab_uuids).only('id', 'title', 'authors', 'item_type')
+                }
+                for cid_u, ab_info in list(ab_map.items()):
+                    try:
+                        u_obj = _uuid_ab.UUID(str(cid_u))
+                    except Exception:
+                        continue
+                    it_obj = ab_items_by_id.get(u_obj)
+                    if not it_obj:
+                        continue
+                    pct_v = float(ab_info.get('progress_pct') or 0.0)
+                    bms_list = ab_info.get('bookmarks') or []
+                    if pct_v <= 0.0 and not bms_list:
+                        continue
+                    ch_num = int(ab_info.get('chapter_index') or 0) + 1
+                    pos_s = int(float(ab_info.get('position_sec') or 0.0))
+                    mm, ss = divmod(pos_s, 60)
+                    hh, mm = divmod(mm, 60)
+                    pos_lbl = f"{hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm}:{ss:02d}"
+                    meta_entry = {
+                        'stem': it_obj.title,
+                        'mtime': float(ab_info.get('updated_epoch') or time.time()),
+                        'has_po': pct_v > 0.0,
+                        'has_an': len(bms_list) > 0,
+                        'pct': f"{pct_v:.1f}% (Ch.{ch_num} @ {pos_lbl})",
+                        'chapter': ch_num,
+                        'char_offset': pos_s,
+                        'pct_val': pct_v,
+                        'is_audiobook': True,
+                        'bookmarks_count': len(bms_list),
+                    }
+                    moon_meta_by_id[str(u_obj)] = meta_entry
+                    if u_obj not in existing_bm_ids:
+                        items_with_meta.append((it_obj, meta_entry))
+            items_with_meta.sort(key=lambda pair: -(pair[1].get('mtime') or 0.0))
+    except Exception:
+        pass
     item_ids = [it.id for it, _ in items_with_meta]
 
     _BOOKMARKED_SHELF_CACHE['expires_at'] = now + 1800.0
@@ -1409,6 +1465,15 @@ def _sync_incremental_enriched_changes() -> None:
         if now_m - _ENRICHED_PATHS_CACHE.get('last_sync_check_at', 0.0) < 1.0:
             return
         _ENRICHED_PATHS_CACHE['last_sync_check_at'] = now_m
+        # Check if a batch worker or sibling Gunicorn worker wrote a newer full disk cache snapshot
+        best_disk_mt = max(
+            (p.stat().st_mtime for p in _get_enriched_cache_disk_paths() if p.exists()),
+            default=0.0,
+        )
+        if best_disk_mt > _ENRICHED_PATHS_CACHE.get('disk_cache_mtime', 0.0):
+            _ENRICHED_PATHS_CACHE['disk_cache_mtime'] = best_disk_mt
+            _load_enriched_cache_from_disk(skip_sync=True)
+            return
     else:
         if not db_path.exists():
             return
@@ -1700,7 +1765,7 @@ def _sync_incremental_enriched_changes() -> None:
 
 
 def _get_enriched_cache_disk_paths() -> List[Path]:
-    paths: List[Path] = []
+    paths: List[Path] = [Path('/tmp/mylibrary_enriched_ids_cache.json')]
     for d in (Path('/books_bad'), Path('/volume1/common/Media/Books_bad'), Path(r'U:\Media\Books_bad')):
         try:
             if d.exists() and d.is_dir():
@@ -1708,7 +1773,6 @@ def _get_enriched_cache_disk_paths() -> List[Path]:
                 break
         except Exception:
             continue
-    paths.append(Path('/tmp/mylibrary_enriched_ids_cache.json'))
     return paths
 
 
@@ -1742,6 +1806,10 @@ def _flush_enriched_cache_to_disk() -> None:
                 tmp_p = p.with_suffix(f'.tmp.{os.getpid()}')
                 tmp_p.write_text(raw, encoding='utf-8')
                 tmp_p.replace(p)
+                _ENRICHED_PATHS_CACHE['disk_cache_mtime'] = max(
+                    _ENRICHED_PATHS_CACHE.get('disk_cache_mtime', 0.0),
+                    p.stat().st_mtime,
+                )
             except Exception:
                 continue
         _ENRICHED_PATHS_CACHE['last_disk_save_at'] = time.monotonic()
@@ -1758,7 +1826,7 @@ def _save_enriched_cache_to_disk(force: bool = False) -> None:
     if _ENRICHED_PATHS_CACHE.get('_disk_saving'):
         return
     now_m = time.monotonic()
-    if now_m - _ENRICHED_PATHS_CACHE.get('last_disk_save_at', 0.0) < 90.0:
+    if now_m - _ENRICHED_PATHS_CACHE.get('last_disk_save_at', 0.0) < 300.0:
         return
     _ENRICHED_PATHS_CACHE['_disk_saving'] = True
     import threading
@@ -1770,13 +1838,13 @@ def _save_enriched_cache_to_disk(force: bool = False) -> None:
     threading.Thread(target=_delayed_save, daemon=True).start()
 
 
-def _load_enriched_cache_from_disk() -> bool:
+def _load_enriched_cache_from_disk(skip_sync: bool = False) -> bool:
     import uuid as _uuid
     _ensure_filelocation_path_index()
-    for p in _get_enriched_cache_disk_paths():
+    cand_paths = [p for p in _get_enriched_cache_disk_paths() if p.exists()]
+    cand_paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in cand_paths:
         try:
-            if not p.exists():
-                continue
             if p.stat().st_size > 128 * 1024 * 1024:
                 continue
             data = json.loads(p.read_text(encoding='utf-8'))
@@ -1834,8 +1902,13 @@ def _load_enriched_cache_from_disk() -> bool:
             _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids_set'] = excl_set
             _ENRICHED_PATHS_CACHE['expires_at'] = time.monotonic() + 3600.0
             _ENRICHED_PATHS_CACHE['last_disk_save_at'] = time.monotonic()
+            _ENRICHED_PATHS_CACHE['disk_cache_mtime'] = max(
+                (cp.stat().st_mtime for cp in cand_paths),
+                default=p.stat().st_mtime,
+            )
             _ENRICHED_PATHS_CACHE['_refreshing'] = False
-            _sync_incremental_enriched_changes()
+            if not skip_sync:
+                _sync_incremental_enriched_changes()
             return True
         except Exception:
             continue
@@ -2095,6 +2168,21 @@ def _rebuild_enriched_index_cache() -> None:
             non_success_ids_set.update(c_list)
 
     excl_ids_set = enr_ids_set | non_success_ids_set
+    # Also exclude any BOOK items that have no enrichable ebook file format (e.g. Packt Video .zip archives in /videos/ or orphan 0-file items)
+    try:
+        non_ebook_cids = list(
+            CatalogItem.objects.filter(item_type='BOOK')
+            .exclude(
+                files__file_format__in=[
+                    'EPUB', 'PDF', 'MOBI', 'AZW', 'AZW3', 'DJVU', 'FB2',
+                    'CBZ', 'CBR', 'TXT', 'DOC', 'DOCX', 'RTF', 'CHM', 'HTML', 'HTM',
+                ]
+            )
+            .values_list('id', flat=True)
+        )
+        excl_ids_set.update(non_ebook_cids)
+    except Exception:
+        pass
     excl_ids = list(excl_ids_set)
 
     _ENRICHED_PATHS_CACHE['db_mtime'] = cur_mtime
@@ -2941,6 +3029,76 @@ def _apply_enriched_metadata_to_catalog_item(
 
 
 _MERGED_ITEM_ID_REDIRECTS: Dict[str, str] = {}
+_MERGED_ITEM_REDIRECTS_PATH = Path('/tmp/mylibrary_merged_item_redirects.json')
+_MERGED_ITEM_REDIRECTS_MTIME: float = 0.0
+
+
+def _record_merged_item_redirects(old_ids: List[str], new_id: str) -> None:
+    """Record merged/deleted CatalogItem UUID redirects in memory and on shared `/tmp` disk across Gunicorn workers."""
+    global _MERGED_ITEM_REDIRECTS_MTIME
+    target = str(new_id or '').strip()
+    if not target or not old_ids:
+        return
+    changed = False
+    for oid in old_ids:
+        s_oid = str(oid or '').strip()
+        if s_oid and s_oid != target:
+            _MERGED_ITEM_ID_REDIRECTS[s_oid] = target
+            changed = True
+    if not changed:
+        return
+    try:
+        disk_map: Dict[str, str] = {}
+        if _MERGED_ITEM_REDIRECTS_PATH.exists():
+            try:
+                loaded = json.loads(_MERGED_ITEM_REDIRECTS_PATH.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    disk_map.update({str(k): str(v) for k, v in loaded.items() if k and v})
+            except Exception:
+                pass
+        disk_map.update(_MERGED_ITEM_ID_REDIRECTS)
+        if len(disk_map) > 10000:
+            keys_keep = list(disk_map.keys())[-8000:]
+            disk_map = {k: disk_map[k] for k in keys_keep}
+        _MERGED_ITEM_ID_REDIRECTS.update(disk_map)
+        tmp_path = _MERGED_ITEM_REDIRECTS_PATH.with_suffix('.tmp')
+        tmp_path.write_text(json.dumps(disk_map), encoding='utf-8')
+        tmp_path.replace(_MERGED_ITEM_REDIRECTS_PATH)
+        _MERGED_ITEM_REDIRECTS_MTIME = _MERGED_ITEM_REDIRECTS_PATH.stat().st_mtime
+    except Exception:
+        pass
+
+
+def _lookup_merged_item_redirect(raw_id: str) -> Optional[CatalogItem]:
+    """Follow up to 5 hops in `_MERGED_ITEM_ID_REDIRECTS` (reloading shared `/tmp` file if needed)."""
+    global _MERGED_ITEM_REDIRECTS_MTIME
+    s_id = str(raw_id or '').strip()
+    if not s_id:
+        return None
+    if s_id not in _MERGED_ITEM_ID_REDIRECTS:
+        try:
+            if _MERGED_ITEM_REDIRECTS_PATH.exists():
+                st_m = _MERGED_ITEM_REDIRECTS_PATH.stat().st_mtime
+                if st_m > _MERGED_ITEM_REDIRECTS_MTIME or s_id not in _MERGED_ITEM_ID_REDIRECTS:
+                    loaded = json.loads(_MERGED_ITEM_REDIRECTS_PATH.read_text(encoding='utf-8'))
+                    if isinstance(loaded, dict):
+                        _MERGED_ITEM_ID_REDIRECTS.update({str(k): str(v) for k, v in loaded.items() if k and v})
+                        _MERGED_ITEM_REDIRECTS_MTIME = st_m
+        except Exception:
+            pass
+    cur_id = s_id
+    for _ in range(5):
+        nxt_id = _MERGED_ITEM_ID_REDIRECTS.get(cur_id)
+        if not nxt_id or nxt_id == cur_id:
+            break
+        cur_id = nxt_id
+        try:
+            it = CatalogItem.objects.prefetch_related('files').filter(id=cur_id).first()
+            if it:
+                return it
+        except Exception:
+            pass
+    return None
 
 
 def resolve_catalog_item_by_id_or_fallback(
@@ -2968,19 +3126,9 @@ def resolve_catalog_item_by_id_or_fallback(
                 return it
         except Exception:
             pass
-        # Follow up to 4 hops in _MERGED_ITEM_ID_REDIRECTS
-        cur_id = raw_id
-        for _ in range(4):
-            nxt_id = _MERGED_ITEM_ID_REDIRECTS.get(cur_id)
-            if not nxt_id or nxt_id == cur_id:
-                break
-            cur_id = nxt_id
-            try:
-                it = CatalogItem.objects.prefetch_related('files').filter(id=cur_id).first()
-                if it:
-                    return it
-            except Exception:
-                pass
+        redirected_it = _lookup_merged_item_redirect(raw_id)
+        if redirected_it:
+            return redirected_it
 
     fid = str(file_id or '').strip()
     if fid:
@@ -3002,6 +3150,23 @@ def resolve_catalog_item_by_id_or_fallback(
             loc = FileLocation.objects.select_related('catalog_item').filter(file_path__in=path_cands).first()
             if loc and loc.catalog_item_id:
                 return CatalogItem.objects.prefetch_related('files').filter(id=loc.catalog_item_id).first()
+            # Also check if a sibling format (.epub / .pdf / .mobi / .azw3) in the same folder was merged into a surviving CatalogItem
+            parent_dir = os.path.dirname(fpath.replace('\\', '/'))
+            if parent_dir and parent_dir.startswith('/books/'):
+                for sib_loc in (
+                    FileLocation.objects.select_related('catalog_item')
+                    .filter(file_path__startswith=parent_dir + '/')[:40]
+                ):
+                    if sib_loc.catalog_item_id and are_two_files_same_book(
+                        os.path.basename(fpath),
+                        sib_loc.file_name or os.path.basename(sib_loc.file_path or ''),
+                        isbn or '',
+                    ):
+                        sib_it = CatalogItem.objects.prefetch_related('files').filter(id=sib_loc.catalog_item_id).first()
+                        if sib_it:
+                            if raw_id:
+                                _record_merged_item_redirects([raw_id], str(sib_it.id))
+                            return sib_it
         except Exception:
             pass
 
@@ -3021,32 +3186,68 @@ def resolve_catalog_item_by_id_or_fallback(
     a_clean = str(authors or '').strip()
     if t_clean:
         try:
-            up_t = t_clean.upper()
-            up_base = t_clean.split(':', 1)[0].split(' (', 1)[0].strip().upper()
-            cands = list(
-                CatalogItem.objects.annotate(_ut=Upper('title'))
-                .filter(_ut=up_t)
-                .prefetch_related('files')
-                .order_by()[:10]
-            )
-            if not cands and up_base and len(up_base) >= 4:
+            title_variants = [t_clean]
+            parsed_auth_hint = ''
+            # Also parse unenriched filename-style titles like "Ann Warner - Counterpointe (mobi)"
+            # or "Ann Voss Peterson - [Val Ryker 02] - Burned Too Hot (retail) (azw3)"
+            try:
+                from epubmeta.filename_parser import parse_filename, clean_book_title
+                fn_info = parse_filename(t_clean)
+                fn_t = clean_book_title(fn_info.get('title') or '') or (fn_info.get('title') or '').strip()
+                if fn_t and fn_t not in title_variants:
+                    title_variants.append(fn_t)
+                fn_a_list = fn_info.get('authors') or []
+                if fn_a_list:
+                    parsed_auth_hint = ', '.join(str(x) for x in fn_a_list if x)
+            except Exception:
+                pass
+            if ' - ' in t_clean:
+                dash_segs = [seg.strip() for seg in t_clean.split(' - ') if seg.strip()]
+                if len(dash_segs) >= 2:
+                    if not parsed_auth_hint and not dash_segs[0].startswith('['):
+                        parsed_auth_hint = dash_segs[0]
+                    non_bracket = [seg for seg in dash_segs[1:] if not (seg.startswith('[') and seg.endswith(']'))]
+                    if non_bracket:
+                        cand_seg = _clean_book_stem_for_grouping(non_bracket[0]) or non_bracket[0]
+                        if cand_seg and cand_seg not in title_variants:
+                            title_variants.append(cand_seg)
+            stem_t = _clean_book_stem_for_grouping(t_clean)
+            if stem_t and stem_t not in title_variants:
+                title_variants.append(stem_t)
+
+            eff_author = a_clean if (a_clean and a_clean.lower() not in ('unknown', 'unknown author', '..')) else parsed_auth_hint
+            cands = []
+            for tv in title_variants:
+                up_t = tv.upper()
+                up_base = tv.split(':', 1)[0].split(' (', 1)[0].strip().upper()
                 cands = list(
-                    CatalogItem.objects.extra(
-                        where=["UPPER(TRIM(SPLIT_PART(SPLIT_PART(title, ':', 1), ' (', 1))) = %s"],
-                        params=[up_base],
-                    )
+                    CatalogItem.objects.annotate(_ut=Upper('title'))
+                    .filter(_ut=up_t)
                     .prefetch_related('files')
-                    .order_by()[:15]
+                    .order_by()[:10]
                 )
+                if not cands and up_base and len(up_base) >= 4:
+                    cands = list(
+                        CatalogItem.objects.extra(
+                            where=["UPPER(TRIM(SPLIT_PART(SPLIT_PART(title, ':', 1), ' (', 1))) = %s"],
+                            params=[up_base],
+                        )
+                        .prefetch_related('files')
+                        .order_by()[:15]
+                    )
+                if cands:
+                    break
             if cands:
-                if a_clean and a_clean.lower() not in ('unknown', 'unknown author', '..'):
-                    a_tokens = [tok.lower() for tok in re.split(r'[^A-Za-z0-9]+', a_clean) if len(tok) >= 3]
+                if eff_author and eff_author.lower() not in ('unknown', 'unknown author', '..'):
+                    a_tokens = [tok.lower() for tok in re.split(r'[^A-Za-z0-9]+', eff_author) if len(tok) >= 3]
                     surname = a_tokens[-1] if a_tokens else ''
                     if surname:
                         auth_matches = [c for c in cands if surname in (c.authors or '').lower()]
                         if auth_matches:
                             cands = auth_matches
                 cands.sort(key=lambda c: (bool(c.isbn), bool(c.description), bool(c.cover_thumbnail)), reverse=True)
+                if raw_id and cands[0]:
+                    _record_merged_item_redirects([raw_id], str(cands[0].id))
                 return cands[0]
         except Exception:
             pass
@@ -3513,7 +3714,7 @@ def merge_duplicate_catalog_items_for_item(
                 except Exception:
                     pass
             merged_ids.append(str(other.id))
-            _MERGED_ITEM_ID_REDIRECTS[str(other.id)] = str(item.id)
+            _record_merged_item_redirects([str(other.id)], str(item.id))
             try:
                 if str(other.id) in set(get_interesting_item_ids()):
                     set_book_interesting(str(item.id), True)
@@ -3567,6 +3768,10 @@ def merge_duplicate_catalog_items_for_item(
             try:
                 from .views import adjust_cached_books_count
                 adjust_cached_books_count(-len(merged_ids))
+            except Exception:
+                pass
+            try:
+                _save_enriched_cache_to_disk(force=True)
             except Exception:
                 pass
     except Exception:
@@ -3765,9 +3970,11 @@ def _hydrate_catalog_item_for_single_file(item: CatalogItem, f_loc: FileLocation
     """
     import sys
     base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
-    for sub in ('scanner', 'nas_scanner'):
+    for sub in ('nas_scanner', 'scanner'):
         cand_dir = str((base_dir / sub).resolve())
-        if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+        if os.path.isdir(cand_dir):
+            if cand_dir in sys.path:
+                sys.path.remove(cand_dir)
             sys.path.insert(0, cand_dir)
 
     fname = f_loc.file_name or os.path.basename(f_loc.file_path or '')
@@ -3805,7 +4012,7 @@ def _hydrate_catalog_item_for_single_file(item: CatalogItem, f_loc: FileLocation
             ph = ','.join(['?'] * len(path_variants))
             row = conn.execute(
                 f"""
-                SELECT file_path, status, title, author, isbn, updated_metadata_json, cover_thumbnail
+                SELECT file_path, status, title, author, isbn, updated_metadata_json
                 FROM processed_files
                 WHERE file_path IN ({ph}) AND status = 'SUCCESS'
                 LIMIT 1
@@ -3835,8 +4042,9 @@ def _hydrate_catalog_item_for_single_file(item: CatalogItem, f_loc: FileLocation
                         item.pub_date = datetime.date(int(m_yr.group(1)), 1, 1)
                     elif parsed_year:
                         item.pub_date = datetime.date(parsed_year, 1, 1)
-                    if row['cover_thumbnail'] and str(row['cover_thumbnail']).startswith('data:image'):
-                        item.cover_thumbnail = row['cover_thumbnail']
+                    cov_from_json = upd_m.get('cover_thumbnail')
+                    if cov_from_json and str(cov_from_json).startswith('data:image'):
+                        item.cover_thumbnail = str(cov_from_json)
                     if upd_m.get('cover_url'):
                         item.cover_image_url = str(upd_m['cover_url'])[:1024]
                     used_scanner_row = True
@@ -4658,7 +4866,12 @@ def move_file_location_to_tomags(
                         except Exception:
                             pass
                     try:
-                        enr_p_res = enrich_periodical_file_location_on_demand(file_loc, force_cover=False) or {}
+                        used_ai_org = 'gemini' in str(info.get('method') or '').lower()
+                        enr_p_res = enrich_periodical_file_location_on_demand(
+                            file_loc,
+                            force_cover=False,
+                            extract_toc_ai=used_ai_org,
+                        ) or {}
                         item.refresh_from_db()
                     except Exception:
                         pass
@@ -5694,7 +5907,13 @@ def sync_tobooks_drop_folder(run_async: bool = False) -> Dict[str, Any]:
                             pass
             if processed_count > 0:
                 _RECENTLY_ADDED_BOOKS_CACHE['expires_at'] = 0.0
+                _QUARANTINED_MISSING_SHELF_CACHE['expires_at'] = 0.0
+                _QUARANTINED_MISSING_SHELF_CACHE['by_vx'] = {}
                 invalidate_virtual_folders_cache()
+                try:
+                    get_quarantined_missing_shelf(force_refresh=True, allow_blocking=True)
+                except Exception:
+                    pass
         finally:
             _TOBOOKS_SYNC_STATE['running'] = False
         return {'ok': True, 'processed': processed_count}
@@ -6129,6 +6348,7 @@ def enrich_periodical_file_location_on_demand(
     force_cover: bool = False,
     hint_title: str = '',
     hint_authors: str = '',
+    extract_toc_ai: bool = False,
 ) -> Dict[str, Any]:
     """
     Magazine / Periodical enrichment pipeline:
@@ -6329,11 +6549,29 @@ def enrich_periodical_file_location_on_demand(
     if item and isinstance(_ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids_set'), set):
         _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids_set'].add(item.id)
 
+    toc_entries_saved: List[Dict[str, Any]] = []
+    toc_cnt = 0
+    used_ai_on_periodical = bool(
+        extract_toc_ai
+        or force_cover
+        or 'gemini' in str(info.get('method') or '').lower()
+    )
+    if item:
+        try:
+            toc_res = extract_periodical_toc_for_item(item, use_ai=used_ai_on_periodical, force_refresh=False)
+            if toc_res.get('ok'):
+                item.refresh_from_db()
+                toc_entries_saved = toc_res.get('toc_entries') or []
+                toc_cnt = int(toc_res.get('toc_count') or len(toc_entries_saved))
+        except Exception:
+            pass
+
+    msg_suffix = f" + extracted {toc_cnt} TOC articles" if toc_cnt > 0 else ""
     return {
         'ok': True,
         'status': 'SUCCESS',
         'already_enriched': False,
-        'message': f"Enriched periodical (Page-1 cover & series '{series_title}'): {item.title if item else final_title}",
+        'message': f"Enriched periodical (Page-1 cover & series '{series_title}'{msg_suffix}): {item.title if item else final_title}",
         'item_id': str(item.id) if item else '',
         'file_id': str(file_loc.id),
         'title': item.title if item else final_title,
@@ -6345,6 +6583,8 @@ def enrich_periodical_file_location_on_demand(
         'tags': tags,
         'top_folder': compute_top_folder_from_path(new_db_path),
         'periodical_series': compute_periodical_series_from_path(new_db_path),
+        'toc_count': toc_cnt,
+        'toc_entries': toc_entries_saved,
     }
 
 
@@ -6594,6 +6834,7 @@ def enrich_file_location_on_demand(
     force_ai_vision: bool = False,
     review_only: bool = False,
     ai_describe_no_match: bool = False,
+    extract_toc_ai: bool = False,
     skip_mag_check: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -6610,6 +6851,31 @@ def enrich_file_location_on_demand(
         return {'ok': False, 'status': 'NOT_FOUND', 'message': 'FileLocation not found.'}
     item = file_loc.catalog_item
     phys_path = _resolve_physical_file_path(file_loc.file_path)
+    if not phys_path or not phys_path.exists():
+        # Check if this file was already moved out of /toBooks into /books/<Category>/<Shard>/ by OrgBooks
+        if str(file_loc.file_path or '').startswith('/toBooks/'):
+            try:
+                from scanner.orgbooks.organizer import compute_splitfiles_subdir
+                books_root = _get_books_dir()
+                fname_tb = file_loc.file_name or os.path.basename(str(file_loc.file_path or ''))
+                if books_root and books_root.exists() and fname_tb:
+                    shard_tb = compute_splitfiles_subdir(Path(fname_tb).stem, leading=3)
+                    for cat_e in os.scandir(books_root):
+                        if cat_e.is_dir() and not cat_e.name.startswith('.'):
+                            p1 = Path(cat_e.path) / shard_tb / fname_tb
+                            p2 = Path(cat_e.path) / fname_tb
+                            found_phys = p1 if p1.exists() else (p2 if p2.exists() else None)
+                            if found_phys is not None:
+                                rel_p = found_phys.resolve().relative_to(books_root.resolve())
+                                new_db_p = f"/books/{str(rel_p).replace(chr(92), '/')}"
+                                file_loc.file_path = new_db_p
+                                file_loc.library_name = 'NAS Books'
+                                file_loc.library_path = '/books'
+                                file_loc.save(update_fields=['file_path', 'library_name', 'library_path'])
+                                phys_path = found_phys
+                                break
+            except Exception:
+                pass
     if not phys_path or not phys_path.exists():
         # Check if this file was already moved out of /toBooks or /toMags (or retagged) to another FileLocation on disk
         relocated_loc = None
@@ -6629,7 +6895,7 @@ def enrich_file_location_on_demand(
             try:
                 file_loc.delete()
                 if item and target_item and item.id != target_item.id and not item.files.exists():
-                    _MERGED_ITEM_ID_REDIRECTS[old_item_id] = str(target_item.id)
+                    _record_merged_item_redirects([old_item_id], str(target_item.id))
                     item.delete()
             except Exception:
                 pass
@@ -6644,6 +6910,7 @@ def enrich_file_location_on_demand(
                 force_ai_vision=force_ai_vision,
                 review_only=review_only,
                 ai_describe_no_match=ai_describe_no_match,
+                extract_toc_ai=extract_toc_ai,
                 skip_mag_check=skip_mag_check,
             )
             if old_item_id and target_item and old_item_id != str(target_item.id):
@@ -6682,6 +6949,7 @@ def enrich_file_location_on_demand(
             force_cover=force_ai_vision,
             hint_title=hint_title,
             hint_authors=hint_authors,
+            extract_toc_ai=bool(extract_toc_ai or force_ai_vision or ai_image_data_uris or ai_describe_no_match),
         )
 
     # Pre-check if this file in /books is a Magazine / Periodical BEFORE querying external book providers!
@@ -6742,12 +7010,33 @@ def enrich_file_location_on_demand(
         )
         if item_has_complete_meta:
             merged_ids = merge_duplicate_catalog_items_for_item(item)
+            toc_cnt_early = 0
+            toc_entries_early: List[Dict[str, Any]] = []
+            if extract_toc_ai or is_conference_or_paper_collection_book(
+                title=item.title,
+                authors=item.authors,
+                publisher=item.publisher or '',
+                description=item.description or '',
+                file_path=file_loc.file_path or '',
+            ):
+                try:
+                    toc_res_e = extract_periodical_toc_for_item(item, use_ai=bool(extract_toc_ai), force_refresh=False)
+                    if toc_res_e.get('ok'):
+                        item.refresh_from_db()
+                        toc_entries_early = toc_res_e.get('toc_entries') or []
+                        toc_cnt_early = int(toc_res_e.get('toc_count') or len(toc_entries_early))
+                except Exception:
+                    pass
+                try:
+                    _save_enriched_cache_to_disk(force=True)
+                except Exception:
+                    pass
             return {
                 'ok': True,
                 'status': 'SUCCESS',
-                'already_enriched': True,
-                'unchanged': True,
-                'message': f'Already enriched by epubmeta: {item.title} by {item.authors}',
+                'already_enriched': not bool(toc_cnt_early),
+                'unchanged': not bool(toc_cnt_early),
+                'message': f'Already enriched by epubmeta: {item.title} by {item.authors}' + (f' (+ {toc_cnt_early} TOC papers/articles)' if toc_cnt_early else ''),
                 'item_id': str(item.id),
                 'file_id': str(file_loc.id),
                 'title': item.title,
@@ -6761,6 +7050,8 @@ def enrich_file_location_on_demand(
                 'cover_issue': cov_issue or '',
                 'tags': get_file_tags(file_loc.file_path),
                 'merged_item_ids': merged_ids,
+                'toc_count': toc_cnt_early,
+                'toc_entries': toc_entries_early,
             }
         # If the file was already marked enriched in scanner_state.db, or only lacks a real cover (cov_issue is not None),
         # bypass processor.prepare_metadata's local cache so we fetch a real cover!
@@ -6916,6 +7207,7 @@ def enrich_file_location_on_demand(
                     pass
 
         # If AI Vision identified a Magazine / Periodical from the page image, move to /toMags immediately
+        # and extract its Table of Contents via AI so the AI pass is never wasted!
         if ai_extracted_info:
             ai_mag_pub = detect_magazine_publication(
                 title=hint_title or (item.title if item else ''),
@@ -6927,6 +7219,17 @@ def enrich_file_location_on_demand(
             if ai_mag_pub and (_get_periodicals_dir() or _get_tomags_dir()):
                 mv_res = move_file_location_to_tomags(file_loc)
                 if mv_res.get('ok'):
+                    if item:
+                        try:
+                            item.refresh_from_db()
+                            toc_res = extract_periodical_toc_for_item(item, use_ai=True, force_refresh=False)
+                            if toc_res.get('ok'):
+                                item.refresh_from_db()
+                                mv_res['toc_count'] = toc_res.get('toc_count', 0)
+                                mv_res['toc_entries'] = toc_res.get('toc_entries') or []
+                                mv_res['description'] = item.description or mv_res.get('description')
+                        except Exception:
+                            pass
                     if not mv_res.get('title'):
                         mv_res['title'] = hint_title or (item.title if item else phys_path.name)
                     if not mv_res.get('authors'):
@@ -7148,6 +7451,19 @@ def enrich_file_location_on_demand(
             except Exception:
                 pass
         _record_in_memory_diag(file_loc, phys_path, fail_status, msg)
+        if item and item.id and fail_status in ('NOT_FOUND', 'NO_ISBN', 'NEEDS_REVIEW'):
+            if isinstance(_ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids_set'), set):
+                if item.id not in _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids_set']:
+                    _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids_set'].add(item.id)
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids'), list):
+                        _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids'].append(item.id)
+            if fail_status in ('NOT_FOUND', 'NO_ISBN'):
+                if isinstance(_ENRICHED_PATHS_CACHE.get('no_match_item_ids_set'), set):
+                    if item.id not in _ENRICHED_PATHS_CACHE['no_match_item_ids_set']:
+                        _ENRICHED_PATHS_CACHE['no_match_item_ids_set'].add(item.id)
+                        if isinstance(_ENRICHED_PATHS_CACHE.get('no_match_item_ids'), list):
+                            _ENRICHED_PATHS_CACHE['no_match_item_ids'].insert(0, item.id)
+            _save_enriched_cache_to_disk()
 
         file_pruned = False
         item_deleted = False
@@ -7270,6 +7586,33 @@ def enrich_file_location_on_demand(
             except Exception:
                 pass
 
+        # If this is a conference proceedings or paper collection book (or `extract_toc_ai=True`),
+        # extract its Table of Contents even when external ISBN catalogs had no match!
+        toc_cnt_nm = 0
+        toc_entries_nm: List[Dict[str, Any]] = []
+        if item and not item_deleted and (
+            extract_toc_ai
+            or is_conference_or_paper_collection_book(
+                title=ai_title_fixed or orig_meta_payload.get('orig_title') or item.title or '',
+                authors=ai_authors_fixed or orig_meta_payload.get('orig_authors') or item.authors or '',
+                publisher=orig_meta_payload.get('orig_publisher') or item.publisher or '',
+                description=ai_gen_desc or orig_meta_payload.get('orig_description') or item.description or '',
+                file_path=str(file_loc.file_path or phys_path.name),
+            )
+        ):
+            try:
+                toc_res_nm = extract_periodical_toc_for_item(item, use_ai=bool(extract_toc_ai or use_auto_ai_desc), force_refresh=False)
+                if toc_res_nm.get('ok'):
+                    item.refresh_from_db()
+                    toc_entries_nm = toc_res_nm.get('toc_entries') or []
+                    toc_cnt_nm = int(toc_res_nm.get('toc_count') or len(toc_entries_nm))
+                    if item.description:
+                        ai_gen_desc = item.description
+                        orig_meta_payload['candidate_description'] = ai_gen_desc
+                    msg = f'{msg} (📑 Extracted {toc_cnt_nm} TOC papers/articles)'
+            except Exception:
+                pass
+
         out_no_match = {
             'ok': False,
             'status': fail_status,
@@ -7277,6 +7620,8 @@ def enrich_file_location_on_demand(
             'message': msg,
             'file_pruned': file_pruned,
             'item_deleted': item_deleted,
+            'toc_count': toc_cnt_nm,
+            'toc_entries': toc_entries_nm,
             **orig_meta_payload,
         }
         if ai_gen_desc:
@@ -7337,6 +7682,23 @@ def enrich_file_location_on_demand(
         except Exception:
             pass
         _record_in_memory_diag(file_loc, phys_path, 'NEEDS_REVIEW', msg)
+        if item and item.id:
+            if isinstance(_ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids_set'), set):
+                if item.id not in _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids_set']:
+                    _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids_set'].add(item.id)
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids'), list):
+                        _ENRICHED_PATHS_CACHE['excluded_from_needs_enriching_ids'].append(item.id)
+            if isinstance(_ENRICHED_PATHS_CACHE.get('needs_review_item_ids_set'), set):
+                if item.id not in _ENRICHED_PATHS_CACHE['needs_review_item_ids_set']:
+                    _ENRICHED_PATHS_CACHE['needs_review_item_ids_set'].add(item.id)
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('needs_review_item_ids'), list):
+                        _ENRICHED_PATHS_CACHE['needs_review_item_ids'].insert(0, item.id)
+            if isinstance(_ENRICHED_PATHS_CACHE.get('strict_in_review_ids_set'), set):
+                if item.id not in _ENRICHED_PATHS_CACHE['strict_in_review_ids_set']:
+                    _ENRICHED_PATHS_CACHE['strict_in_review_ids_set'].add(item.id)
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('strict_in_review_ids'), list):
+                        _ENRICHED_PATHS_CACHE['strict_in_review_ids'].insert(0, item.id)
+            _save_enriched_cache_to_disk()
         return {
             'ok': False,
             'status': 'NEEDS_REVIEW',
@@ -7657,9 +8019,55 @@ def enrich_file_location_on_demand(
         if mag_pub and _get_tomags_dir():
             mv_res = move_file_location_to_tomags(file_loc)
             if mv_res.get('ok'):
+                used_ai_here = bool(
+                    ai_extracted_info
+                    or getattr(target_meta, 'ai_used', False)
+                    or 'ai' in str(getattr(target_meta, 'source', '') or '').lower()
+                    or extract_toc_ai
+                    or force_ai_vision
+                )
+                try:
+                    item.refresh_from_db()
+                    toc_res = extract_periodical_toc_for_item(item, use_ai=used_ai_here, force_refresh=False)
+                    if toc_res.get('ok'):
+                        item.refresh_from_db()
+                        mv_res['toc_count'] = toc_res.get('toc_count', 0)
+                        mv_res['toc_entries'] = toc_res.get('toc_entries') or []
+                        mv_res['description'] = item.description or mv_res.get('description')
+                except Exception:
+                    pass
                 mv_res['title'] = f"[Moved to toMags] {item.title}"
                 mv_res['authors'] = mag_pub
                 return mv_res
+
+        # If this book is a conference proceedings volume or paper collection (or `extract_toc_ai=True`),
+        # extract its Table of Contents (papers, authors, sessions, pages) into `catalog_periodical_toc` and append to synopsis!
+        toc_cnt_book = 0
+        toc_entries_book: List[Dict[str, Any]] = []
+        is_proc_book = is_conference_or_paper_collection_book(
+            title=item.title,
+            authors=item.authors,
+            publisher=item.publisher or '',
+            description=item.description or '',
+            file_path=file_loc.file_path or '',
+        )
+        if is_proc_book or extract_toc_ai:
+            used_ai_book = bool(
+                extract_toc_ai
+                or ai_extracted_info
+                or getattr(target_meta, 'ai_used', False)
+                or 'ai' in str(getattr(target_meta, 'source', '') or '').lower()
+                or force_ai_vision
+            )
+            try:
+                toc_res = extract_periodical_toc_for_item(item, use_ai=used_ai_book, force_refresh=False)
+                if toc_res.get('ok'):
+                    item.refresh_from_db()
+                    toc_entries_book = toc_res.get('toc_entries') or []
+                    toc_cnt_book = int(toc_res.get('toc_count') or len(toc_entries_book))
+            except Exception:
+                pass
+
         return {
             'ok': True,
             'status': 'SUCCESS',
@@ -7667,9 +8075,12 @@ def enrich_file_location_on_demand(
             'unchanged': bool(res.get('unchanged')),
             'source': getattr(target_meta, 'source', '') or 'epubmeta',
             'confidence': match_result.percentage if match_result else 100,
-            'message': res.get('message') or f'Successfully enriched {item.title} by {item.authors}',
+            'message': (res.get('message') or f'Successfully enriched {item.title} by {item.authors}') + (f' (+ {toc_cnt_book} TOC papers/articles)' if toc_cnt_book > 0 else ''),
             'item_id': str(item.id),
             'file_id': str(file_loc.id),
+            'item_type': item.item_type or 'BOOK',
+            'top_folder': compute_top_folder_from_path(file_loc.file_path),
+            'periodical_series': compute_periodical_series_from_path(file_loc.file_path),
             'title': item.title,
             'authors': item.authors,
             'isbn': item.isbn or '',
@@ -7681,6 +8092,8 @@ def enrich_file_location_on_demand(
             'cover_issue': classify_cover_image(item.cover_thumbnail, item.cover_image_url) or '',
             'tags': [str(s).strip() for s in (getattr(target_meta, 'subjects', None) or []) if str(s).strip()],
             'merged_item_ids': merged_ids,
+            'toc_count': toc_cnt_book,
+            'toc_entries': toc_entries_book,
         }
 
     fail_msg = res.get('message') or f'Failed to enrich {phys_path.name}'
@@ -7740,6 +8153,7 @@ def enrich_catalog_item_on_demand(
     force_ai_vision: bool = False,
     review_only: bool = False,
     ai_describe_no_match: bool = False,
+    extract_toc_ai: bool = False,
 ) -> Dict[str, Any]:
     item_key = str(item.id) if item and item.id else ''
     if item_key:
@@ -7791,6 +8205,7 @@ def enrich_catalog_item_on_demand(
                     force_ai_vision=force_ai_vision,
                     review_only=review_only,
                     ai_describe_no_match=ai_describe_no_match,
+                    extract_toc_ai=extract_toc_ai,
                 )
             finally:
                 item_lock.release()
@@ -7806,6 +8221,7 @@ def enrich_catalog_item_on_demand(
         force_ai_vision=force_ai_vision,
         review_only=review_only,
         ai_describe_no_match=ai_describe_no_match,
+        extract_toc_ai=extract_toc_ai,
     )
 
 
@@ -7820,6 +8236,7 @@ def _enrich_catalog_item_on_demand_unlocked(
     force_ai_vision: bool = False,
     review_only: bool = False,
     ai_describe_no_match: bool = False,
+    extract_toc_ai: bool = False,
 ) -> Dict[str, Any]:
     """
     Perform on-demand `epubmeta` enrichment for a `CatalogItem` by enriching its
@@ -7903,6 +8320,7 @@ def _enrich_catalog_item_on_demand_unlocked(
             force_ai_vision=force_ai_vision,
             review_only=review_only,
             ai_describe_no_match=ai_describe_no_match,
+            extract_toc_ai=extract_toc_ai,
         )
         last_res = res
 
@@ -8347,7 +8765,9 @@ def extract_original_cover_for_item(
         base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
         for sub in ('scanner', 'nas_scanner'):
             cand_dir = str((base_dir / sub).resolve())
-            if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+            if os.path.isdir(cand_dir):
+                if cand_dir in sys.path:
+                    sys.path.remove(cand_dir)
                 sys.path.insert(0, cand_dir)
         from epubmeta.external_dbs import generate_cover_thumbnail
         from epubmeta.readers import get_reader
@@ -8380,6 +8800,16 @@ def extract_original_cover_for_item(
             phys = _resolve_physical_file_path(f_loc.file_path)
             if not phys or not phys.exists():
                 continue
+            if phys.is_dir() or str(f_loc.file_path or '').startswith('/audiobooks/') or phys.suffix.lower() in ('.m4b', '.m4a'):
+                try:
+                    ab_info = inspect_audiobook_directory(str(phys), include_cover=True)
+                    cov_b = ab_info.get('cover_bytes')
+                    if cov_b:
+                        thumb = _audiobook_cover_bytes_to_data_uri(cov_b)
+                        if thumb:
+                            return thumb
+                except Exception:
+                    pass
             if phys.suffix.lower() == '.pdf':
                 try:
                     import pymupdf
@@ -9210,7 +9640,9 @@ def record_cover_selection_telemetry(
             base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
             for sub in ('scanner', 'nas_scanner'):
                 cand_dir = str((base_dir / sub).resolve())
-                if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+                if os.path.isdir(cand_dir):
+                    if cand_dir in sys.path:
+                        sys.path.remove(cand_dir)
                     sys.path.insert(0, cand_dir)
             from epubmeta.matcher import score_title as _st, score_authors as _sa
             if sel_title and b_title:
@@ -9468,7 +9900,7 @@ def apply_book_cover_to_item(
     # Also persist updated cover_thumbnail in scanner_state.db if this item's files are tracked there
     try:
         db_path = _get_scanner_db_path()
-        if db_path and db_path.exists():
+        if db_path and not is_postgres_scanner_enabled() and db_path.exists():
             f_paths = [str(f.file_path) for f in item.files.all() if f.file_path]
             if f_paths:
                 conn = sqlite3.connect(str(db_path), timeout=5.0)
@@ -9619,7 +10051,9 @@ def _snapshot_original_cover_if_needed(item: Optional[CatalogItem]) -> Optional[
             base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
             for sub in ('scanner', 'nas_scanner'):
                 cand_dir = str((base_dir / sub).resolve())
-                if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+                if os.path.isdir(cand_dir):
+                    if cand_dir in sys.path:
+                        sys.path.remove(cand_dir)
                     sys.path.insert(0, cand_dir)
             from epubmeta.external_dbs import generate_cover_thumbnail
             from epubmeta.readers import get_reader
@@ -9733,7 +10167,9 @@ def revert_book_cover_to_original(
             base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
             for sub in ('scanner', 'nas_scanner'):
                 cand_dir = str((base_dir / sub).resolve())
-                if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+                if os.path.isdir(cand_dir):
+                    if cand_dir in sys.path:
+                        sys.path.remove(cand_dir)
                     sys.path.insert(0, cand_dir)
             from epubmeta.external_dbs import generate_cover_thumbnail
             from epubmeta.readers import get_reader
@@ -9758,7 +10194,7 @@ def revert_book_cover_to_original(
 
     try:
         db_path = _get_scanner_db_path()
-        if db_path and db_path.exists():
+        if db_path and not is_postgres_scanner_enabled() and db_path.exists():
             f_paths = [str(f.file_path) for f in item.files.all() if f.file_path]
             if f_paths:
                 conn = sqlite3.connect(str(db_path), timeout=5.0)
@@ -9944,7 +10380,7 @@ def _is_raw_filename_or_junk_title(t: str) -> bool:
         flags=re.I,
     ):
         return True
-    if '_' in s or re.match(r'^\d+[\-_][a-z0-9]+', s, flags=re.I):
+    if '_' in s or (re.match(r'^\d+[\-_][a-z0-9]+', s, flags=re.I) and ' ' not in s):
         return True
     if re.match(r'^(?:97[89]\d{10}|\d{9}[\dXx])\b', s):
         return True
@@ -11098,6 +11534,7 @@ def generate_ai_description_from_content(
     emb_title = ''
     emb_authors = ''
     emb_pub = ''
+    emb_subjects: List[str] = []
 
     cur_item_title = (title or (item.title if item else '') or '').strip()
     cur_item_authors = (authors or (item.authors if item else '') or '').strip()
@@ -11117,6 +11554,7 @@ def generate_ai_description_from_content(
                     emb_title = (emb.title or '').strip()
                     emb_authors = ', '.join(a.strip() for a in (emb.authors or []) if a and a.strip())
                     emb_pub = (emb.publisher or '').strip()
+                    emb_subjects = [str(s).strip() for s in (getattr(emb, 'subjects', None) or []) if str(s).strip()]
             except Exception:
                 pass
             try:
@@ -11363,29 +11801,174 @@ def generate_ai_description_from_content(
         except Exception as rest_err:
             last_ai_err = str(rest_err)
 
-    # 4a. Fallback for Title / Author / Publisher if Gemini API is unreachable: parse filename + front-matter lines
+    # 4a. Fallback for Title / Author / Publisher / Year if Gemini API is unreachable: parse filename + front-matter lines
     if not (ai_parsed.get('title') or '').strip() or _is_raw_filename_or_junk_title(str(ai_parsed.get('title') or '')):
-        try:
-            from epubmeta.filename_parser import parse_filename
-            fn_clues = parse_filename(phys_path) or {}
-            fn_t = str(fn_clues.get('title') or '').strip()
-            fn_a = str(fn_clues.get('author') or '').strip()
-            if fn_t and not _is_raw_filename_or_junk_title(fn_t):
-                ai_parsed['title'] = fn_t
-            if fn_a and not _is_placeholder_or_junk_author(fn_a) and not ai_parsed.get('authors'):
-                ai_parsed['authors'] = [fn_a]
-        except Exception:
-            pass
-        # Also extract trailing `(Publisher)` from filename stem if present, e.g. `Title Authors (World Resources Institute).pdf`
-        stem_clean = phys_path.stem.strip()
-        m_paren_pub = re.match(r'^(.+?)\s*\(([^()]{3,80})\)\s*$', stem_clean)
+        stem_work = phys_path.stem.strip()
+        # Handle Anna's Archive multi-dash filenames: "Title -- Author -- Year -- Publisher -- md5 -- Anna's Archive"
+        if ' -- ' in stem_work:
+            aa_parts = [p.strip() for p in stem_work.split(' -- ') if p.strip()]
+            aa_parts = [
+                p for p in aa_parts
+                if not re.search(r"anna['\u2019]?s\s+archive", p, re.I)
+                and not re.fullmatch(r'[0-9a-f]{24,40}', p, re.I)
+            ]
+            if aa_parts:
+                stem_work = aa_parts[0]
+                if len(aa_parts) >= 2 and not _is_placeholder_or_junk_author(aa_parts[1]) and not ai_parsed.get('authors'):
+                    ai_parsed['authors'] = [aa_parts[1].replace('_', ' ').strip()]
+                for extra_p in aa_parts[2:]:
+                    if re.fullmatch(r'1[789]\d{2}|20[0-3]\d', extra_p) and not ai_parsed.get('published_year'):
+                        ai_parsed['published_year'] = extra_p
+                    elif not ai_parsed.get('publisher') and len(extra_p) >= 3:
+                        ai_parsed['publisher'] = extra_p.replace('_', ' ').strip()
+
+        # Normalize underscores to spaces so underscore-separated titles/manuals become clean human-readable titles
+        stem_work = re.sub(r'_+', ' ', stem_work)
+        # Strip leading ISBN-10/ISBN-13 prefix like "0723229643.Royal Naval Submarines 1901-1982"
+        m_lead_isbn = re.match(r'^(97[89]\d{10}|\d{9}[\dXx])[._\-\s]+(.{3,})$', stem_work)
+        if m_lead_isbn:
+            if not ai_parsed.get('isbn'):
+                ai_parsed['isbn'] = m_lead_isbn.group(1).upper()
+            stem_work = m_lead_isbn.group(2).strip()
+        # Extract trailing parenthetical ISBN like "(9780511635502)"
+        m_trail_isbn = re.match(r'^(.+?)\s*[\(\[](97[89][\d\-]{10,14}|\d{9}[\dXx])[\)\]]\s*$', stem_work)
+        if m_trail_isbn:
+            if not ai_parsed.get('isbn'):
+                ai_parsed['isbn'] = re.sub(r'[^0-9Xx]', '', m_trail_isbn.group(2)).upper()
+            stem_work = m_trail_isbn.group(1).strip()
+        # Strip leading 2-3 letter collection prefixes like "BB - " or "TC - "
+        stem_work = re.sub(r'^(?:BB|TC)\s*-\s*', '', stem_work).strip()
+        # Strip leading 6-12 digit Scribd/archive document IDs like "22917166-Mad-Magazine-..."
+        stem_work = re.sub(r'^\d{6,12}[-_\s]+', '', stem_work).strip()
+        # Convert all-hyphenated multi-word slugs (3+ hyphens, no spaces) like "Mad-Magazine-Golden-Anniversary-Edition-2002" to spaces
+        if ' ' not in stem_work and stem_work.count('-') >= 3:
+            stem_work = stem_work.replace('-', ' ')
+        stem_work = re.sub(r'\s+', ' ', stem_work).strip()
+
+        # Pattern 0: Academic citation filename "<Author> (<Year>). <Title>. <Journal/Source>"
+        m_acad_cit = re.match(r'^([A-Z][A-Za-z.\s,\'-]{2,45}?)\s*\((1[89]\d{2}|20[0-3]\d)\)\.\s*(.+)$', stem_work)
+        if m_acad_cit:
+            if not ai_parsed.get('authors'):
+                ai_parsed['authors'] = [m_acad_cit.group(1).strip()]
+            if not ai_parsed.get('published_year'):
+                ai_parsed['published_year'] = m_acad_cit.group(2).strip()
+            rem_cit = m_acad_cit.group(3).strip()
+            if '. ' in rem_cit:
+                c_title, c_pub = rem_cit.split('. ', 1)
+                stem_work = c_title.strip()
+                if not ai_parsed.get('publisher') and len(c_pub.strip()) >= 3:
+                    ai_parsed['publisher'] = c_pub.strip()[:120]
+            else:
+                stem_work = rem_cit
+
+        # Strip trailing copy numbers "(2)", "(3)", trailing scan markers "[dCV] WW", "[2-pg sc...", "WW", "W", and format tags "(epub)", "(pdf)", "(mobi)"
+        stem_work = re.sub(r'\s*\(\d+\)\s*$', '', stem_work).strip()
+        stem_work = re.sub(r'\s*\[[^\]]*(?:dCV|scan|pg|OCR|OEF|OED)[^\]]*\]?\s*(?:WW?|W)?\s*$', '', stem_work, flags=re.I).strip()
+        stem_work = re.sub(r'\s+\b(?:WW|W)\s*$', '', stem_work).strip()
+        stem_work = re.sub(r'\s*\((?:epub|pdf|mobi|azw3|retail|uc|ita|oef|oed|rus|eng|v\d+(?:\.\d+)?)\)\s*$', '', stem_work, flags=re.I).strip()
+
+        # Extract trailing "(Publisher, YYYY)" or "(YYYY)" or "(Publisher)" (including truncated "(Humana, 20" or "(Sp") if present
+        m_paren_pub = re.match(r'^(.+?)\s*\(([^()]{2,80})\)\s*$', stem_work)
+        if not m_paren_pub:
+            m_paren_pub = re.match(r'^(.+?)\s*\(([^()]{2,80})$', stem_work)
         if m_paren_pub:
             lead_part = m_paren_pub.group(1).strip()
             paren_part = m_paren_pub.group(2).strip()
-            if not ai_parsed.get('publisher') and not re.fullmatch(r'\d{4}', paren_part):
-                ai_parsed['publisher'] = paren_part
-            if (not ai_parsed.get('title') or ai_parsed.get('title') == stem_clean) and not _is_raw_filename_or_junk_title(lead_part):
-                ai_parsed['title'] = lead_part
+            if not re.fullmatch(r'(?:epub|pdf|mobi|azw3|retail|uc|ita|oef|oed|\d+(?:st|nd|rd|th)\s+ed\.?)', paren_part, flags=re.I):
+                m_pub_yr = re.match(r'^([^,]+?)\s*,\s*(1[789]\d{2}|20[0-3]\d)\b', paren_part)
+                if m_pub_yr:
+                    if not ai_parsed.get('publisher'):
+                        ai_parsed['publisher'] = m_pub_yr.group(1).strip()
+                    if not ai_parsed.get('published_year'):
+                        ai_parsed['published_year'] = m_pub_yr.group(2).strip()
+                    stem_work = lead_part
+                elif re.match(r'^([^,]+?)\s*,\s*(?:19|20)\d{0,2}$', paren_part):
+                    if not ai_parsed.get('publisher'):
+                        ai_parsed['publisher'] = paren_part.split(',', 1)[0].strip()
+                    stem_work = lead_part
+                elif re.fullmatch(r'1[789]\d{2}|20[0-3]\d', paren_part):
+                    if not ai_parsed.get('published_year'):
+                        ai_parsed['published_year'] = paren_part
+                    stem_work = lead_part
+                elif not ai_parsed.get('publisher'):
+                    if len(paren_part) >= 4:
+                        ai_parsed['publisher'] = paren_part
+                    stem_work = lead_part
+
+        fn_t = ''
+        fn_a = ''
+        # Pattern 1: "<Title> by <Author>"
+        m_by = re.match(r'^(.{4,}?)\s+\bby\s+([A-Z][A-Za-z.\s,\'-]{2,60})$', stem_work)
+        if m_by:
+            fn_t = m_by.group(1).strip()
+            fn_a = m_by.group(2).strip()
+        elif stem_work.count(' - ') >= 2:
+            segs_hy = [s.strip() for s in stem_work.split(' - ') if s.strip()]
+            last_seg = segs_hy[-1]
+            last_clean = re.sub(r',?\s*\bet\.?\s*al\.?.*$', '', last_seg, flags=re.I).strip()
+            last_is_author = bool(
+                ',' in last_clean
+                or re.search(r'\bet\.?\s*al\.?', last_seg, re.I)
+                or re.match(r'^(?:[A-Z]\.\s*)+[A-Z][a-z]+', last_clean)
+            )
+            if last_is_author:
+                fn_a = last_clean
+                fn_t = ': '.join(segs_hy[:-1]).strip()
+            elif len(segs_hy[0].split()) in (2, 3) and not segs_hy[0].startswith('['):
+                fn_a = segs_hy[0]
+                non_brk = [s for s in segs_hy[1:] if not (s.startswith('[') and s.endswith(']'))]
+                fn_t = ': '.join(non_brk).strip() if non_brk else ': '.join(segs_hy[1:]).strip()
+            else:
+                fn_t = ': '.join(segs_hy).strip()
+        elif ' - ' in stem_work or re.search(r'\b[A-Za-z]{2,}-[A-Z][A-Za-z]{2,}', stem_work):
+            if ' - ' in stem_work:
+                parts_hy = [p.strip() for p in stem_work.split(' - ', 1)]
+            else:
+                parts_hy = [p.strip() for p in stem_work.split('-', 1)]
+            if len(parts_hy) == 2:
+                p1, p2 = parts_hy[0].strip(), parts_hy[1].strip()
+                p2_clean_auth = re.sub(r',?\s*\bet\.?\s*al\.?.*$', '', p2, flags=re.I).strip()
+                parent_code = phys_path.parent.name.upper() if phys_path.parent else ''
+                p2_looks_like_author = bool(
+                    re.search(r'\bet\.?\s*al\.?', p2, re.I)
+                    or re.match(r'^(?:[A-Z]\.\s*)+[A-Z][a-z]+', p2_clean_auth)
+                )
+                p1_looks_like_title = bool(
+                    re.match(
+                        r'^(?:An?\s+Introduction\b|Introduction\s+to\b|The\s+|Handbook\s+of\b|Principles\s+of\b|Elements\s+of\b|Lectures\s+on\b|Theory\s+of\b|Methods\s+of\b|Foundations\s+of\b|Dictionary\s+of\b|Encyclopedia\s+of\b)',
+                        p1,
+                        re.I,
+                    )
+                    or (len(p1.split()) >= 5 and len(p2_clean_auth.split()) <= 3)
+                )
+                p1_matches_author_dir = bool(
+                    len(parent_code) in (2, 3)
+                    and p1.upper().startswith(parent_code)
+                    and len(p1.split()) in (2, 3)
+                    and not p1_looks_like_title
+                )
+                if p1_matches_author_dir or (not p2_looks_like_author and not p1_looks_like_title and len(p1.split()) in (2, 3)):
+                    fn_a = p1
+                    fn_t = p2.replace('-', ': ') if (' - ' not in stem_work and '-' in p2) else p2
+                else:
+                    fn_t = p1
+                    fn_a = p2_clean_auth
+        else:
+            fn_t = stem_work
+
+        # Clean series brackets like "[Methods in Molec Bio 0134]" from title for cleaner lookup if needed
+        fn_t = re.sub(r'\s*\[[^\]]*\]\s*', ' ', fn_t).strip()
+        fn_t = re.sub(r'\s*\[\d+-pg.*$', '', fn_t, flags=re.I).strip()
+        fn_t = re.sub(r'_+', ' ', fn_t)
+        fn_t = re.sub(r'\s+', ' ', fn_t).strip()
+        if not fn_a:
+            m_corp = re.match(r'^(DEC|AMD|IBM|INTEL|MOTOROLA|SYBA|Timex-Sinclair)\b', fn_t, re.I)
+            if m_corp:
+                fn_a = m_corp.group(1).upper() if len(m_corp.group(1)) <= 5 else m_corp.group(1)
+        if fn_t and not _is_raw_filename_or_junk_title(fn_t):
+            ai_parsed['title'] = fn_t
+        if fn_a and not _is_placeholder_or_junk_author(fn_a) and not ai_parsed.get('authors'):
+            ai_parsed['authors'] = [fn_a]
 
     # 4b. Fallback for Description if Gemini API is unreachable: synthesize a clean 2-4 sentence synopsis
     #     strictly from THIS book's own extracted Preface / Introduction / opening prose.
@@ -11434,26 +12017,29 @@ def generate_ai_description_from_content(
             else:
                 ai_parsed['description'] = best_text[:650]
 
-    gen_desc = _strip_html(str(ai_parsed.get('description') or '').strip())
-    sugg_title = str(ai_parsed.get('title') or '').strip()
+    def _no_nul(val: Any) -> str:
+        return str(val or '').replace('\x00', '').strip()
+
+    gen_desc = _strip_html(_no_nul(ai_parsed.get('description')))
+    sugg_title = _no_nul(ai_parsed.get('title'))
     if _is_raw_filename_or_junk_title(sugg_title):
         sugg_title = ''
 
     raw_sugg_authors = ai_parsed.get('authors') or []
     if isinstance(raw_sugg_authors, str):
-        raw_sugg_authors = [a.strip() for a in raw_sugg_authors.split(',') if a.strip()]
-    clean_author_list = [str(a).strip() for a in raw_sugg_authors if str(a).strip() and not _is_placeholder_or_junk_author(str(a).strip())]
-    sugg_authors = (
+        raw_sugg_authors = [a.strip() for a in raw_sugg_authors.replace('\x00', '').split(',') if a.strip()]
+    clean_author_list = [_no_nul(a) for a in raw_sugg_authors if _no_nul(a) and not _is_placeholder_or_junk_author(_no_nul(a))]
+    sugg_authors = _no_nul(
         format_normalized_authors_str(clean_author_list)
         or ', '.join(clean_author_list)
-    ).strip()
+    )
     if _is_placeholder_or_junk_author(sugg_authors):
         sugg_authors = ''
 
-    sugg_pub = str(ai_parsed.get('publisher') or '').strip()
+    sugg_pub = _no_nul(ai_parsed.get('publisher'))
     if sugg_pub.lower() in ('null', 'none', 'unknown', 'n/a'):
         sugg_pub = ''
-    sugg_year_raw = str(ai_parsed.get('published_year') or '').strip()
+    sugg_year_raw = _no_nul(ai_parsed.get('published_year'))
     m_yr = re.search(r'\b(1[89]\d{2}|20\d{2})\b', sugg_year_raw)
     sugg_year = m_yr.group(1) if m_yr else ''
 
@@ -11473,7 +12059,301 @@ def generate_ai_description_from_content(
                     sugg_isbn = digits_only.upper()
                     break
 
-    sugg_subjects = [str(s).strip() for s in (ai_parsed.get('subjects') or []) if str(s).strip()][:8]
+    sugg_subjects: List[str] = []
+    seen_init_subj = set()
+    for raw_s in list(ai_parsed.get('subjects') or []) + list(emb_subjects):
+        s_val = _no_nul(raw_s)
+        if 2 <= len(s_val) <= 65 and s_val.lower() not in ('unknown', 'none', 'null', 'n/a', 'ebook', 'book', 'books') and s_val.lower() not in seen_init_subj:
+            seen_init_subj.add(s_val.lower())
+            sugg_subjects.append(s_val)
+    sugg_subjects = sugg_subjects[:8]
+
+    # 4c. Compare & Combine AI/Filename results with ISBN / Title+Author Catalog Lookup BEFORE checking gen_desc:
+    #     Even when a scanned PDF has no OCR text layer (or Gemini hits HTTP 429), if we have an ISBN or clean Title,
+    #     query the catalog providers (OpenLibrary / Google Books / Amazon) to pull the official synopsis, ISBN, and cover!
+    catalog_upgraded = False
+    catalog_comparison_note = ''
+    cover_upgraded = False
+    discovered_cover_url = ''
+    full_pub_date_obj = None
+    ai_only_desc = gen_desc
+    cat_only_desc = ''
+    prior_isbn_clean = re.sub(r'[^0-9Xx]', '', str((item.isbn if item else '') or isbn or '')).upper()
+    if len(prior_isbn_clean) not in (10, 13):
+        prior_isbn_clean = ''
+    had_prior_isbn = bool(prior_isbn_clean)
+    lookup_isbn = sugg_isbn or prior_isbn_clean
+
+    if lookup_isbn or (sugg_title and (sugg_authors or len(sugg_title.split()) >= 3)):
+        try:
+            from epubmeta.providers.aggregator import MetadataAggregator
+            from epubmeta.providers.amazon_goodreads import AmazonGoodreadsProvider
+            from epubmeta.providers.google_books import GoogleBooksProvider
+            from epubmeta.providers.open_library import OpenLibraryProvider
+            from epubmeta.matcher import score_authors as _ai_sc_authors, score_title as _ai_sc_title
+
+            g_key_cat = epubmeta_cfg.get('google_api_key') or os.environ.get('GOOGLE_BOOKS_API_KEY') or ''
+            cat_providers = [OpenLibraryProvider(raise_on_quota=False)]
+            if time.monotonic() >= _GOOGLE_BOOKS_COOLDOWN_UNTIL:
+                cat_providers.append(GoogleBooksProvider(api_key=g_key_cat, raise_on_quota=False))
+            cat_providers.append(AmazonGoodreadsProvider(raise_on_quota=False))
+            cat_agg = MetadataAggregator(providers=cat_providers)
+
+            cat_meta = None
+            if lookup_isbn:
+                try:
+                    cat_meta = cat_agg.fetch_by_isbn(lookup_isbn)
+                except Exception:
+                    cat_meta = None
+
+                # Compare ISBN catalog record against AI-extracted Title/Author to guard against wrong/series ISBNs
+                if cat_meta and not cat_meta.is_empty() and cat_meta.title and sugg_title:
+                    t_sim = _ai_sc_title(cat_meta.title, sugg_title)
+                    a_sim = _ai_sc_authors(cat_meta.authors or [], clean_author_list) if (cat_meta.authors and clean_author_list) else 0.0
+                    if t_sim < 0.38 and a_sim < 0.50:
+                        catalog_comparison_note = (
+                            f"Rejected mismatched ISBN {lookup_isbn} catalog hit ('{cat_meta.title}' vs AI '{sugg_title}')"
+                        )
+                        cat_meta = None
+
+            # Also query by Title + Author if ISBN had no hit OR if the ISBN record was missing description/cover/publisher
+            if sugg_title and (sugg_authors or len(sugg_title.split()) >= 3) and (
+                not cat_meta
+                or cat_meta.is_empty()
+                or not cat_meta.description
+                or not getattr(cat_meta, 'cover_url', None)
+                or not cat_meta.publisher
+            ):
+                try:
+                    prim_a = clean_author_list[0] if clean_author_list else (sugg_authors.split(',')[0].strip() if sugg_authors else '')
+                    # Clean abbreviation noise like "With Applns. in Physics" or "2nd ed." for cleaner search query
+                    q_title_clean = re.sub(r'\bApplns\.?\b', 'Applications', sugg_title, flags=re.I)
+                    q_title_clean = re.sub(r'\bGeom\.?\b', 'Geometry', q_title_clean, flags=re.I)
+                    q_title_clean = re.sub(r'\s+\b(?:Vol\.?\s*\d+|\d+(?:st|nd|rd|th)\s+ed\.?|\d+E)\b.*$', '', q_title_clean, flags=re.I).strip() or sugg_title
+                    q_cand = cat_agg.fetch_by_query(title=q_title_clean, author=prim_a or None)
+                    if q_cand and not q_cand.is_empty() and q_cand.title:
+                        q_tsim = max(_ai_sc_title(q_cand.title, sugg_title), _ai_sc_title(q_cand.title, q_title_clean))
+                        q_asim = _ai_sc_authors(q_cand.authors or [], clean_author_list) if (q_cand.authors and clean_author_list) else (0.75 if not clean_author_list else 0.0)
+                        min_t_req = 0.68 if clean_author_list else 0.84
+                        if q_tsim >= min_t_req and (q_asim >= 0.48 or (not clean_author_list and q_tsim >= 0.86)):
+                            if cat_meta and not cat_meta.is_empty():
+                                cat_meta = cat_meta.merge_with(q_cand, combine_lists=True)
+                            else:
+                                cat_meta = q_cand
+                except Exception:
+                    pass
+
+            if cat_meta and not cat_meta.is_empty():
+                catalog_upgraded = True
+                # 1. Combine Title (prefer the fuller title with subtitle when both refer to the same work)
+                if cat_meta.title and not _is_raw_filename_or_junk_title(cat_meta.title):
+                    ct_clean = cat_meta.title.strip()
+                    if not sugg_title:
+                        sugg_title = ct_clean
+                    else:
+                        t_sim = _ai_sc_title(ct_clean, sugg_title)
+                        if t_sim >= 0.55:
+                            # If one has a subtitle (':' or longer) and matches the base title, keep the richer title
+                            if (':' in ct_clean and ':' not in sugg_title) or len(ct_clean) > len(sugg_title) + 4:
+                                sugg_title = ct_clean
+
+                # 2. Combine Authors (union of verified catalog authors and AI authors, preferring fuller names)
+                if cat_meta.authors:
+                    cat_auth_list = [
+                        str(a).strip()
+                        for a in cat_meta.authors
+                        if str(a).strip() and not _is_placeholder_or_junk_author(str(a).strip())
+                    ]
+                    if cat_auth_list:
+                        combined_authors: List[str] = list(cat_auth_list)
+                        for ai_a in clean_author_list:
+                            ai_sur = ai_a.split()[-1].lower() if ai_a.split() else ''
+                            already_have = any(
+                                ai_a.lower() == ca.lower()
+                                or (ai_sur and len(ai_sur) >= 3 and ai_sur in ca.lower().split())
+                                for ca in combined_authors
+                            )
+                            if not already_have:
+                                combined_authors.append(ai_a)
+                        clean_author_list = combined_authors[:6]
+                        sugg_authors = (
+                            format_normalized_authors_str(clean_author_list) or ', '.join(clean_author_list)
+                        ).strip()
+
+                # 3. Combine Publisher & exact Publication Date
+                if cat_meta.publisher and not _is_placeholder_or_junk_author(cat_meta.publisher):
+                    if not sugg_pub or len(cat_meta.publisher.strip()) > len(sugg_pub):
+                        sugg_pub = cat_meta.publisher.strip()
+                if cat_meta.published_date:
+                    p_str = str(cat_meta.published_date).strip()
+                    m_full_dt = re.match(r'^(\d{4})-(\d{2})-(\d{2})', p_str)
+                    if m_full_dt:
+                        try:
+                            full_pub_date_obj = _dt.date(int(m_full_dt.group(1)), int(m_full_dt.group(2)), int(m_full_dt.group(3)))
+                        except Exception:
+                            full_pub_date_obj = None
+                    m_cy = re.search(r'\b(1[89]\d{2}|20\d{2})\b', p_str)
+                    if m_cy and not sugg_year:
+                        sugg_year = m_cy.group(1)
+
+                # 4. Combine ISBN (prefer ISBN-13)
+                cat_isbn = (cat_meta.isbn13 or cat_meta.isbn10 or '').strip()
+                if cat_isbn and (not sugg_isbn or (len(cat_isbn) == 13 and len(sugg_isbn) == 10)):
+                    sugg_isbn = cat_isbn
+
+                # 5. Combine Synopsis / Description from both Catalog & AI when both offer distinct value
+                if cat_meta.description:
+                    cat_only_desc = _strip_html(cat_meta.description).strip()
+                if cat_only_desc and ai_only_desc:
+                    cat_norm_w = set(re.findall(r'[a-z0-9]{4,}', cat_only_desc.lower()))
+                    ai_norm_w = set(re.findall(r'[a-z0-9]{4,}', ai_only_desc.lower()))
+                    overlap = (len(cat_norm_w & ai_norm_w) / max(1, min(len(cat_norm_w), len(ai_norm_w)))) if (cat_norm_w and ai_norm_w) else 1.0
+                    if len(cat_only_desc) < 80 and len(ai_only_desc) >= 80:
+                        gen_desc = f"{cat_only_desc}\n\n{ai_only_desc}" if overlap < 0.55 else ai_only_desc
+                    elif overlap < 0.50 and len(cat_only_desc) <= 950 and len(ai_only_desc) >= 70:
+                        # Combine official catalog blurb with AI content synopsis
+                        gen_desc = f"{cat_only_desc}\n\nOverview: {ai_only_desc}"
+                    else:
+                        gen_desc = cat_only_desc if len(cat_only_desc) >= len(ai_only_desc) * 0.75 else ai_only_desc
+                elif cat_only_desc and len(cat_only_desc) >= 45:
+                    gen_desc = cat_only_desc
+
+                # 6. Combine Subjects / Genre Tags (deduplicated union of Catalog & AI subjects)
+                if cat_meta.subjects:
+                    seen_s_low = set()
+                    merged_subj: List[str] = []
+                    for s_raw in list(cat_meta.subjects) + list(sugg_subjects):
+                        s_cl = str(s_raw or '').strip()
+                        if s_cl and s_cl.lower() not in seen_s_low:
+                            seen_s_low.add(s_cl.lower())
+                            merged_subj.append(s_cl)
+                    sugg_subjects = merged_subj[:12]
+
+                if getattr(cat_meta, 'cover_url', None):
+                    discovered_cover_url = str(cat_meta.cover_url).strip()
+
+                catalog_comparison_note = (
+                    f"Combined AI + Catalog ({getattr(cat_meta, 'source', 'ISBN/Catalog')})"
+                )
+        except Exception:
+            pass
+
+        # If we found an ISBN (or clean title/author) and the item is missing a cover or has a text-only cover, search web covers
+        need_cover_lookup = not discovered_cover_url and (
+            (sugg_isbn and not had_prior_isbn)
+            or (item is not None and (not item.cover_thumbnail or classify_cover_image(item.cover_thumbnail, item.cover_image_url) in ('missing', 'text_only')))
+        )
+        if need_cover_lookup:
+            try:
+                from epubmeta.matcher import score_title as _cov_sc_t
+                web_covs = search_book_covers_web(
+                    title=sugg_title or eff_title,
+                    authors=sugg_authors or eff_authors,
+                    isbn=sugg_isbn or lookup_isbn,
+                    item_id=str(item.id) if item else '',
+                )
+                for wc in web_covs:
+                    cu = (wc.get('cover_url') or wc.get('fallback_url') or '').strip()
+                    wc_src = (wc.get('source') or '').strip()
+                    if cu and wc_src not in ('Original Cover', 'Web Image Search') and not cu.startswith('data:'):
+                        if 'ISBN' in wc_src or _cov_sc_t(wc.get('title') or '', sugg_title or eff_title) >= 0.68:
+                            discovered_cover_url = cu
+                            break
+            except Exception:
+                pass
+
+    # 4d. If still no description (e.g. scanned image-only PDF / magazine issue with no OCR layer and no external catalog blurb),
+    #     synthesize a clean bibliographic summary from any short extracted text lines or verified Title/Author/Publisher/Year/Folder metadata.
+    if allow_prose_fallback and norm_mode != 'title_author' and not gen_desc:
+        if combined_text.strip():
+            short_clean = [
+                re.sub(r'\s+', ' ', ln).strip()
+                for ln in combined_text.splitlines()
+                if len(ln.strip()) >= 18
+                and not re.match(r'^(?:\[Page\s+\d+\]|\[Section.*\]|page\s+\d+|https?://|www\.)', ln.strip(), re.I)
+                and sum(c.isalpha() for c in ln) >= len(ln.strip()) * 0.45
+            ]
+            if short_clean:
+                gen_desc = _no_nul(' '.join(short_clean[:8])[:750])
+        if not gen_desc and (sugg_title or (item and item.title and not _is_raw_filename_or_junk_title(item.title))):
+            b_title = sugg_title or (item.title if item else '')
+            b_auth = sugg_authors or (item.authors if item and not _is_placeholder_or_junk_author(item.authors or '') else '')
+            b_pub = sugg_pub or (item.publisher if item else '')
+            b_yr = sugg_year or (str(item.pub_date.year) if (item and item.pub_date) else '')
+            b_fmt = phys_path.suffix.lstrip('.').upper() or 'Digital'
+            parts_bib = [f"{b_title}"]
+            if b_auth:
+                parts_bib[0] += f" by {b_auth}"
+            pub_bits = [x for x in (b_pub, b_yr) if x]
+            if pub_bits:
+                parts_bib[0] += f" ({', '.join(pub_bits)})"
+            parts_bib[0] += "."
+            if sugg_subjects:
+                parts_bib.append(f"Topics: {', '.join(sugg_subjects[:6])}.")
+            elif folder_name and folder_name.lower() not in ('books', 'media', 'common', 'volume1'):
+                parts_bib.append(f"Archived in the {folder_name} library collection ({b_fmt} edition).")
+            else:
+                parts_bib.append(f"Archived {b_fmt} edition in MyLibrary.")
+            gen_desc = _no_nul(' '.join(parts_bib))
+
+    # 4e. Ensure subject/genre tags are always populated (even when Gemini was rate-limited or external catalog lacked subjects)
+    if len(sugg_subjects) < 3:
+        inferred_tag_rules = (
+            ('Mathematics', r'\b(mathematics|mathematical|algebra|calculus|geometry|topology|differential\s+equations|number\s+theory|combinatorics|trigonometry|linear\s+algebra|statistics|probability)\b'),
+            ('Physics', r'\b(physics|quantum|thermodynamics|electrodynamics|relativity|mechanics|astrophysics|optics|particle\s+physics|cosmology)\b'),
+            ('Computer Science', r'\b(computer\s+science|algorithm|data\s+structures|compiler|operating\s+system|distributed\s+systems|computational|automata)\b'),
+            ('Programming', r'\b(programming|python|java|javascript|typescript|c\+\+|c#|golang|rust|ruby|perl|php|software\s+development|software\s+engineering|coding|source\s+code)\b'),
+            ('Artificial Intelligence & Machine Learning', r'\b(artificial\s+intelligence|machine\s+learning|deep\s+learning|neural\s+network|natural\s+language\s+processing|computer\s+vision|data\s+science|llm)\b'),
+            ('Databases & Data Engineering', r'\b(database|sql|postgresql|mysql|oracle|mongodb|nosql|data\s+warehouse|data\s+mining|big\s+data)\b'),
+            ('Linux & Operating Systems', r'\b(linux|unix|ubuntu|debian|red\s+hat|centos|kernel|shell\s+scripting|bash|powershell|windows\s+server)\b'),
+            ('Networking & Cybersecurity', r'\b(networking|tcp/ip|cybersecurity|information\s+security|cryptography|penetration\s+testing|firewall|hacking|routing|wireless)\b'),
+            ('Electronics & Hardware', r'\b(electronics|circuit|schematic|microcontroller|arduino|raspberry\s+pi|fpga|semiconductor|signal\s+processing|electrical\s+engineering|hardware)\b'),
+            ('Role-Playing Games', r'\b(role[\s\-]*playing|rpg|dungeons\s*(?:&|and)\s*dragons|d&d|pathfinder|warhammer|shadowrun|gurps|call\s+of\s+cthulhu|traveller|campaign\s+setting|rulebook|gamemaster)\b'),
+            ('Game Development', r'\b(game\s+design|game\s+engine|game\s+development|game\s+programming|unity|unreal\s+engine|directx|opengl|shader)\b'),
+            ('Chess', r'\b(chess|grandmaster|endgame|checkmate|chess\s+opening|sicilian\s+defense)\b'),
+            ('Science Fiction', r'\b(science\s+fiction|sci[\s\-]*fi|space\s+opera|cyberpunk|starship|galactic|alien|extraterrestrial|time\s+travel|dystopian)\b'),
+            ('Fantasy', r'\b(fantasy|magic|wizard|sorcerer|dragon|kingdom|sword\s+and\s+sorcery|paranormal|shifter|werewolf|vampire|fae)\b'),
+            ('Mystery & Thriller', r'\b(mystery|thriller|detective|murder|crime|suspense|investigator|espionage|noir)\b'),
+            ('Romance', r'\b(romance|romantic|love\s+story|billionaire|heartbreak|passion|marriage)\b'),
+            ('Historical Fiction', r'\b(historical\s+fiction|regency|victorian|medieval|world\s+war)\b'),
+            ('History', r'\b(history|historical|ancient|civilization|empire|revolution|military\s+history|archaeology|biography|memoir)\b'),
+            ('Politics & Economics', r'\b(politics|political|government|democracy|geopolitics|foreign\s+policy|economics|capitalism|finance|investing|business|management)\b'),
+            ('Philosophy & Religion', r'\b(philosophy|philosophical|ethics|metaphysics|religion|theology|biblical|christianity|buddhism|islam|spirituality)\b'),
+            ('Cooking & Food', r'\b(cookbook|recipes|cooking|baking|culinary|cuisine|nutrition|gastronomy)\b'),
+            ('Medicine & Biology', r'\b(medicine|medical|clinical|anatomy|physiology|neuroscience|biology|genetics|biochemistry|pharmacology|health)\b'),
+            ('Engineering & Reference', r'\b(engineering|mechanical|civil\s+engineering|aerospace|maritime|deck\s+plans|technical\s+manual|handbook|user\s+guide|reference)\b'),
+        )
+        folder_to_clean_tag = {
+            'fiction': 'Fiction',
+            'science fiction': 'Science Fiction',
+            'role playing games': 'Role-Playing Games',
+            'game engine and game design': 'Game Development',
+            'computer mags & faq': 'Computers & Technology',
+            'computer hardware': 'Computer Hardware',
+            'electronic schematics': 'Electronics & Hardware',
+            'mainframe files': 'Mainframe & Enterprise Computing',
+            'chess library': 'Chess',
+            'recipes': 'Cooking & Recipes',
+            'political': 'Politics & Current Affairs',
+            'religon related texts': 'Religion & Theology',
+            'chinese-china': 'China & East Asian Studies',
+            'japan': 'Japan & Japanese Studies',
+            'memory': 'Memory & Cognitive Skills',
+            'jokes': 'Humor & Comedy',
+        }
+        seen_inf = {s.lower() for s in sugg_subjects}
+        if folder_name:
+            f_mapped = folder_to_clean_tag.get(folder_name.lower().strip())
+            if f_mapped and f_mapped.lower() not in seen_inf:
+                seen_inf.add(f_mapped.lower())
+                sugg_subjects.append(f_mapped)
+        blob_for_tags = f"{sugg_title or eff_title} {sugg_pub or eff_pub} {gen_desc} {combined_text[:2500]}"
+        for tag_label, tag_pat in inferred_tag_rules:
+            if len(sugg_subjects) >= 8:
+                break
+            if tag_label.lower() not in seen_inf and re.search(tag_pat, blob_for_tags, flags=re.I):
+                seen_inf.add(tag_label.lower())
+                sugg_subjects.append(tag_label)
 
     if norm_mode == 'title_author':
         if not sugg_title and not sugg_authors:
@@ -11493,6 +12373,7 @@ def generate_ai_description_from_content(
     title_updated = False
     authors_updated = False
     publisher_updated = False
+    isbn_updated = False
     merged_item_ids: List[str] = []
 
     if apply_immediately and item is not None:
@@ -11507,16 +12388,38 @@ def generate_ai_description_from_content(
             upd_fields.append('description')
             desc_updated = True
 
-        # Update Title when explicitly requested (`title_author` / `all`) OR when current stored title is junk (e.g. `6289_biofuels_rd5.indd`)
-        if sugg_title and (focus_title_author or _is_raw_filename_or_junk_title(item.title or '')):
-            if sugg_title[:490] != (item.title or ''):
+        # Update Title when explicitly requested (`title_author` / `all`), when current stored title is junk, or when Title/Author were switched
+        cur_t_str = (item.title or '').strip()
+        cur_a_str = (item.authors or '').strip()
+        is_switched_pair = bool(
+            sugg_title
+            and sugg_authors
+            and cur_t_str
+            and cur_a_str
+            and (cur_t_str.lower() == sugg_authors.lower() or cur_a_str.lower() == sugg_title.lower())
+        )
+        if sugg_title and (
+            focus_title_author
+            or _is_raw_filename_or_junk_title(cur_t_str)
+            or is_switched_pair
+            or (catalog_upgraded and len(sugg_title) > len(cur_t_str))
+            or '(' in cur_t_str
+            or '[' in cur_t_str
+            or '-' in cur_t_str
+        ):
+            if sugg_title[:490] != cur_t_str:
                 item.title = sugg_title[:490]
                 upd_fields.append('title')
                 title_updated = True
 
-        # Update Authors when explicitly requested (`title_author` / `all`) OR when current stored author is placeholder/junk (`Unknown Author`)
-        if sugg_authors and (focus_title_author or _is_placeholder_or_junk_author(item.authors or '')):
-            if sugg_authors[:490] != (item.authors or ''):
+        # Update Authors when explicitly requested (`title_author` / `all`), when current stored author is placeholder/junk (`Unknown Author`), or switched
+        if sugg_authors and (
+            focus_title_author
+            or _is_placeholder_or_junk_author(cur_a_str)
+            or is_switched_pair
+            or cur_a_str.lower() in (sugg_title or '').lower()
+        ):
+            if sugg_authors[:490] != cur_a_str:
                 item.authors = sugg_authors[:490]
                 upd_fields.append('authors')
                 authors_updated = True
@@ -11527,15 +12430,40 @@ def generate_ai_description_from_content(
                 upd_fields.append('publisher')
                 publisher_updated = True
 
-        if sugg_year and not item.pub_date:
+        if full_pub_date_obj and (not item.pub_date or (item.pub_date.month == 1 and item.pub_date.day == 1)):
+            item.pub_date = full_pub_date_obj
+            upd_fields.append('pub_date')
+        elif sugg_year and not item.pub_date:
             try:
                 item.pub_date = _dt.date(int(sugg_year), 1, 1)
                 upd_fields.append('pub_date')
             except Exception:
                 pass
-        if sugg_isbn and not item.isbn:
+        if sugg_isbn and (not item.isbn or (len(sugg_isbn) == 13 and len(str(item.isbn or '')) == 10)):
             item.isbn = sugg_isbn[:32]
             upd_fields.append('isbn')
+            isbn_updated = True
+
+        if discovered_cover_url:
+            try:
+                has_custom_cov = has_user_selected_cover(item.id)
+            except Exception:
+                has_custom_cov = False
+            cur_cov_issue = classify_cover_image(item.cover_thumbnail, item.cover_image_url) if item.cover_thumbnail else 'missing'
+            if not has_custom_cov and (cur_cov_issue in ('missing', 'text_only') or (sugg_isbn and not had_prior_isbn)):
+                try:
+                    import requests as _req_ai_cov
+                    from epubmeta.external_dbs import generate_cover_thumbnail
+                    r_c = _req_ai_cov.get(discovered_cover_url, timeout=7, headers={'User-Agent': 'Mozilla/5.0'})
+                    if r_c.status_code == 200 and len(r_c.content) >= 1500:
+                        new_thumb = generate_cover_thumbnail(r_c.content)
+                        if new_thumb and classify_cover_image(new_thumb, discovered_cover_url) is None:
+                            item.cover_thumbnail = new_thumb
+                            item.cover_image_url = discovered_cover_url[:990]
+                            upd_fields.extend(['cover_thumbnail', 'cover_image_url'])
+                            cover_upgraded = True
+                except Exception:
+                    pass
 
         if upd_fields:
             upd_fields.append('updated_at')
@@ -11578,41 +12506,39 @@ def generate_ai_description_from_content(
                     cur = conn.cursor()
                     placeholders = ','.join(['?'] * len(path_variants))
                     cur.execute(
-                        f"SELECT file_path, title, author, orig_title, orig_author, candidate_metadata_json, updated_metadata_json FROM processed_files WHERE file_path IN ({placeholders})",
+                        f"SELECT file_path, title, author, orig_title, orig_author, updated_metadata_json FROM processed_files WHERE file_path IN ({placeholders})",
                         tuple(path_variants),
                     )
                     rows = cur.fetchall()
                     for r in rows:
-                        cand_d = {}
                         upd_d = {}
-                        try:
-                            cand_d = json.loads(r['candidate_metadata_json'] or '{}') if r['candidate_metadata_json'] else {}
-                        except Exception:
-                            cand_d = {}
                         try:
                             upd_d = json.loads(r['updated_metadata_json'] or '{}') if r['updated_metadata_json'] else {}
                         except Exception:
                             upd_d = {}
 
-                        if sugg_title:
-                            cand_d['title'] = sugg_title
-                        if clean_author_list:
-                            cand_d['authors'] = clean_author_list
-                        if sugg_pub:
-                            cand_d['publisher'] = sugg_pub
-                        if gen_desc:
-                            cand_d['description'] = gen_desc
-                        if sugg_subjects and not cand_d.get('subjects'):
-                            cand_d['subjects'] = sugg_subjects
-
-                        if desc_updated and gen_desc:
-                            upd_d['description'] = gen_desc
-                        if title_updated and sugg_title:
+                        if sugg_title and (title_updated or not upd_d.get('title')):
                             upd_d['title'] = sugg_title
-                        if authors_updated and clean_author_list:
+                        if clean_author_list and (authors_updated or not upd_d.get('authors')):
                             upd_d['authors'] = clean_author_list
-                        if publisher_updated and sugg_pub:
+                        if sugg_pub and (publisher_updated or not upd_d.get('publisher')):
                             upd_d['publisher'] = sugg_pub
+                        if gen_desc and (desc_updated or not upd_d.get('description')):
+                            upd_d['description'] = gen_desc
+                        if sugg_subjects:
+                            existing_subjs = upd_d.get('subjects') or []
+                            if isinstance(existing_subjs, str):
+                                existing_subjs = [x.strip() for x in existing_subjs.split(',') if x.strip()]
+                            seen_u_s = set()
+                            merged_u_s = []
+                            for s_val in list(existing_subjs) + list(sugg_subjects):
+                                s_cl = str(s_val or '').strip()
+                                if 2 <= len(s_cl) <= 65 and s_cl.lower() not in seen_u_s:
+                                    seen_u_s.add(s_cl.lower())
+                                    merged_u_s.append(s_cl)
+                            upd_d['subjects'] = merged_u_s[:12]
+                        upd_d['ai_used'] = True
+                        upd_d['ai_checked_at'] = _dt.datetime.now(_dt.timezone.utc).isoformat()
 
                         new_db_title = sugg_title if title_updated else r['title']
                         new_db_author = sugg_authors if authors_updated else r['author']
@@ -11626,7 +12552,6 @@ def generate_ai_description_from_content(
                                 author = ?,
                                 orig_title = COALESCE(orig_title, ?),
                                 orig_author = COALESCE(orig_author, ?),
-                                candidate_metadata_json = ?,
                                 updated_metadata_json = ?
                             WHERE file_path = ?
                             """,
@@ -11635,7 +12560,6 @@ def generate_ai_description_from_content(
                                 new_db_author,
                                 pres_orig_title,
                                 pres_orig_author,
-                                json.dumps(cand_d, ensure_ascii=False),
                                 json.dumps(upd_d, ensure_ascii=False),
                                 r['file_path'],
                             ),
@@ -11660,6 +12584,36 @@ def generate_ai_description_from_content(
         except Exception:
             pass
 
+    # 5. If this item is a Magazine / Periodical OR a Conference Proceedings / Paper Collection book,
+    #    never waste an AI invocation without also expanding its full Table of Contents into `catalog_periodical_toc`
+    #    and updating its synopsis!
+    toc_entries_out: List[Dict[str, Any]] = []
+    toc_count_out = 0
+    fp_check_norm = str(raw_path or (resolved_loc.file_path if resolved_loc else '') or '').replace('\\', '/')
+    is_mag_or_proc_item = bool(
+        (item and item.item_type == 'MAGAZINE')
+        or fp_check_norm.startswith(('/periodicals/', '/toMags/', '/xAdult/', '/xtoAdult/'))
+        or compute_top_folder_from_path(fp_check_norm) in ('Periodicals', 'Archive-X', 'toMags')
+        or is_conference_or_paper_collection_book(
+            title=(item.title if item else (sugg_title or eff_title)),
+            authors=(item.authors if item else (sugg_authors or eff_authors)),
+            publisher=(item.publisher if item else (sugg_pub or eff_pub)),
+            file_path=fp_check_norm,
+        )
+    )
+    if is_mag_or_proc_item and item is not None:
+        try:
+            toc_res = extract_periodical_toc_for_item(item, use_ai=True, force_refresh=False)
+            if toc_res.get('ok'):
+                item.refresh_from_db()
+                toc_entries_out = toc_res.get('toc_entries') or []
+                toc_count_out = int(toc_res.get('toc_count') or len(toc_entries_out))
+                if item.description:
+                    gen_desc = item.description
+                    desc_updated = True
+        except Exception:
+            pass
+
     return {
         'ok': True,
         'mode': norm_mode,
@@ -11672,6 +12626,8 @@ def generate_ai_description_from_content(
         'pub_date': str(item.pub_date) if (item and item.pub_date) else sugg_year,
         'isbn': (item.isbn if item else (sugg_isbn or isbn)),
         'description': (item.description if (item and not gen_desc) else gen_desc),
+        'toc_count': toc_count_out,
+        'toc_entries': toc_entries_out,
         'suggested_title': sugg_title,
         'suggested_authors': sugg_authors,
         'suggested_publisher': sugg_pub,
@@ -11682,9 +12638,16 @@ def generate_ai_description_from_content(
         'title_updated': title_updated,
         'authors_updated': authors_updated,
         'publisher_updated': publisher_updated,
+        'isbn_updated': isbn_updated,
+        'catalog_upgraded': catalog_upgraded,
+        'catalog_comparison_note': catalog_comparison_note,
+        'ai_description': ai_only_desc,
+        'catalog_description': cat_only_desc,
+        'cover_upgraded': cover_upgraded,
+        'cover_url': discovered_cover_url,
         'description_updated': desc_updated,
         'merged_item_ids': [str(mid) for mid in merged_item_ids],
-        'source': 'ai-content',
+        'source': 'ai-catalog-isbn' if catalog_upgraded else 'ai-content',
     }
 
 
@@ -11850,9 +12813,11 @@ def repair_truncated_descriptions_in_bookdb(
 
     import sys
     base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
-    for sub in ('scanner', 'nas_scanner'):
+    for sub in ('nas_scanner', 'scanner'):
         cand_dir = str((base_dir / sub).resolve())
-        if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+        if os.path.isdir(cand_dir):
+            if cand_dir in sys.path:
+                sys.path.remove(cand_dir)
             sys.path.insert(0, cand_dir)
 
     for chunk_off in range(0, len(target_ids), 200):
@@ -12852,6 +13817,2555 @@ def run_switched_no_match_batch(
     return state
 
 
+_AI_NOMATCH_BATCH_STATE_FILE = Path('/tmp/mylibrary_ai_nomatch_batch_state.json')
+_AI_NOMATCH_BATCH_STOP_FILE = Path('/tmp/mylibrary_ai_nomatch_batch_stop.flag')
+
+
+def _get_ai_nomatch_checked_file() -> Path:
+    for d in (Path('/books_bad'), Path('/volume1/common/Media/Books_bad'), Path(r'U:\Media\Books_bad')):
+        try:
+            if d.exists() and d.is_dir():
+                return d / '.ai_nomatch_checked.json'
+        except Exception:
+            continue
+    return Path('/tmp/mylibrary_ai_nomatch_checked.json')
+
+
+def _load_ai_nomatch_checked_map() -> Dict[str, str]:
+    p = _get_ai_nomatch_checked_file()
+    try:
+        if p.exists():
+            data = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_ai_nomatch_checked_map(checked_map: Dict[str, str]) -> None:
+    p = _get_ai_nomatch_checked_file()
+    try:
+        p.write_text(json.dumps(checked_map, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+_AI_NOMATCH_BATCH_STATE: Dict[str, Any] = {
+    'ok': True,
+    'running': False,
+    'finished': False,
+    'stop_requested': False,
+    'mark_enriched': True,
+    'started_at': '',
+    'finished_at': '',
+    'candidates_total': 0,
+    'checked': 0,
+    'expanded_count': 0,
+    'isbn_found_count': 0,
+    'catalog_upgraded_count': 0,
+    'cover_upgraded_count': 0,
+    'skipped_count': 0,
+    'current_item': '',
+    'recent_items': [],
+    'error': '',
+}
+
+
+def _save_ai_nomatch_batch_state(st: Dict[str, Any]) -> None:
+    try:
+        _AI_NOMATCH_BATCH_STATE_FILE.write_text(json.dumps(st, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+
+
+def _load_ai_nomatch_batch_state() -> Dict[str, Any]:
+    cur = dict(_AI_NOMATCH_BATCH_STATE)
+    try:
+        if _AI_NOMATCH_BATCH_STATE_FILE.exists():
+            loaded = json.loads(_AI_NOMATCH_BATCH_STATE_FILE.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                cur.update(loaded)
+    except Exception:
+        pass
+    try:
+        idx = get_enriched_item_ids_index()
+        cur['live_no_match_count'] = len(idx.get('no_match_ids') or [])
+        cur['live_in_review_count'] = len(idx.get('strict_in_review_ids') or idx.get('needs_review_ids') or [])
+        cur['live_enriched_count'] = len(idx.get('enriched_ids') or [])
+    except Exception:
+        pass
+    return cur
+
+
+def start_or_get_ai_expand_no_match_batch(
+    action: str = 'status',
+    limit: int = 100,
+    mark_enriched: bool = True,
+    only_missing_desc: bool = True,
+    target_scope: str = 'all',
+) -> Dict[str, Any]:
+    """
+    Start, poll, or stop the background batch job that runs AI Content Expansion & Synopsis generation
+    on `No Match` (`NO_ISBN`, `NOT_FOUND`, `FAILED`) items:
+      1. Extracts front matter, TOC, preface, opening pages, and cover/title page images.
+      2. Calls Gemini AI (`gemini-3.5-flash-lite`) to extract clean Title, Author(s), Publisher, Year, ISBN,
+         Subjects, and a 2-4 sentence Synopsis grounded in the book's content.
+      3. If an ISBN (or clean Title+Author) is newly discovered, queries the catalog service (OpenLibrary /
+         Google Books / Amazon) and Web Cover Search to upgrade metadata and pull the official book cover!
+      4. Saves updated metadata to `CatalogItem`, `processed_files`, and optionally writes OPF metadata
+         into `.epub` files and marks the book `SUCCESS` (Enriched).
+    """
+    import datetime as _dt
+    import subprocess
+    import sys
+
+    act = (action or 'status').strip().lower()
+    cur_state = _load_ai_nomatch_batch_state()
+
+    if act == 'stop':
+        try:
+            _AI_NOMATCH_BATCH_STOP_FILE.write_text('1', encoding='utf-8')
+        except Exception:
+            pass
+        cur_state['stop_requested'] = True
+        _AI_NOMATCH_BATCH_STATE.update(cur_state)
+        _save_ai_nomatch_batch_state(cur_state)
+        return cur_state
+
+    if act in ('start', 'run', 'restart'):
+        if cur_state.get('running') and act != 'restart':
+            is_fresh = False
+            try:
+                if _AI_NOMATCH_BATCH_STATE_FILE.exists():
+                    age_s = time.time() - _AI_NOMATCH_BATCH_STATE_FILE.stat().st_mtime
+                    is_fresh = age_s < 60.0
+            except Exception:
+                is_fresh = False
+            if is_fresh:
+                return cur_state
+        try:
+            if _AI_NOMATCH_BATCH_STOP_FILE.exists():
+                _AI_NOMATCH_BATCH_STOP_FILE.unlink()
+        except Exception:
+            pass
+
+        norm_scope = (target_scope or 'all').strip().lower()
+        if norm_scope not in ('no_match', 'in_review', 'needs_review', 'all'):
+            norm_scope = 'all'
+        if norm_scope == 'needs_review':
+            norm_scope = 'in_review'
+
+        scope_label = 'In Review' if norm_scope == 'in_review' else ('No Match' if norm_scope == 'no_match' else 'In Review & No Match')
+        init_state: Dict[str, Any] = {
+            'ok': True,
+            'running': True,
+            'finished': False,
+            'stop_requested': False,
+            'mark_enriched': bool(mark_enriched),
+            'only_missing_desc': bool(only_missing_desc),
+            'target_scope': norm_scope,
+            'limit': int(limit or 0),
+            'started_at': _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            'finished_at': '',
+            'candidates_total': 0,
+            'checked': 0,
+            'expanded_count': 0,
+            'isbn_found_count': 0,
+            'catalog_upgraded_count': 0,
+            'cover_upgraded_count': 0,
+            'skipped_count': 0,
+            'current_item': f'Scanning {scope_label} books for AI Expansion & Synopsis...',
+            'recent_items': [],
+            'error': '',
+        }
+        _AI_NOMATCH_BATCH_STATE.update(init_state)
+        _save_ai_nomatch_batch_state(init_state)
+
+        base_dir_abs = str(Path(getattr(settings, 'BASE_DIR', '.')).resolve())
+        cmd_code = "\n".join([
+            "import os, datetime as _dt, django",
+            "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings')",
+            "django.setup()",
+            "from catalog.opds import run_ai_expand_no_match_batch, _load_ai_nomatch_batch_state, _save_ai_nomatch_batch_state",
+            "try:",
+            f"    run_ai_expand_no_match_batch(limit={int(limit or 0)!r}, mark_enriched={bool(mark_enriched)!r}, only_missing_desc={bool(only_missing_desc)!r}, target_scope={norm_scope!r})",
+            "except Exception as exc:",
+            "    st = _load_ai_nomatch_batch_state()",
+            "    st['error'] = str(exc); st['running'] = False; st['finished'] = True",
+            "    st['finished_at'] = _dt.datetime.now(_dt.timezone.utc).isoformat()",
+            "    _save_ai_nomatch_batch_state(st)",
+        ])
+        subprocess.Popen(
+            [sys.executable, '-c', cmd_code],
+            cwd=base_dir_abs,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != 'nt'),
+        )
+        return init_state
+
+    return cur_state
+
+
+def run_ai_expand_no_match_batch(
+    limit: int = 100,
+    mark_enriched: bool = True,
+    only_missing_desc: bool = True,
+    target_scope: str = 'all',
+) -> Dict[str, Any]:
+    """
+    Detached worker that iterates through `In Review` (`NEEDS_REVIEW`) and/or `No Match` (`NO_ISBN`, `NOT_FOUND`, `FAILED`) items,
+    expands their Title, Author(s), Publisher, Year, ISBN, Subjects, and Synopsis via Gemini AI + file content,
+    verifies & combines any candidate catalog match (`updated_metadata_json` on `NEEDS_REVIEW` items),
+    and queries the catalog service and Web Cover Search whenever an ISBN or clean Title+Author is discovered.
+    """
+    import datetime as _dt
+
+    norm_scope = (target_scope or 'all').strip().lower()
+    if norm_scope not in ('no_match', 'in_review', 'needs_review', 'all'):
+        norm_scope = 'all'
+    if norm_scope == 'needs_review':
+        norm_scope = 'in_review'
+
+    state = _load_ai_nomatch_batch_state()
+    state['running'] = True
+    state['finished'] = False
+    state['mark_enriched'] = bool(mark_enriched)
+    state['target_scope'] = norm_scope
+    _AI_NOMATCH_BATCH_STATE.update(state)
+    _save_ai_nomatch_batch_state(state)
+
+    if norm_scope == 'in_review':
+        status_tuple_sql = "('NEEDS_REVIEW')"
+    elif norm_scope == 'no_match':
+        status_tuple_sql = "('NO_ISBN', 'NOT_FOUND', 'FAILED')"
+    else:
+        status_tuple_sql = "('NEEDS_REVIEW', 'NO_ISBN', 'NOT_FOUND', 'FAILED')"
+
+    db_path = _get_scanner_db_path()
+    conn = connect_scanner_db(db_path, timeout=30.0)
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT file_path, file_name, file_ext, title, author, isbn, orig_title, orig_author, orig_sha256, file_sha256, status, updated_metadata_json, updated_at
+            FROM processed_files
+            WHERE status IN {status_tuple_sql}
+            ORDER BY updated_at DESC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    # Ensure the enriched/no_match cache is loaded in this worker process so we can remove items from no_match_item_ids as we expand them
+    try:
+        get_enriched_item_ids_index()
+    except Exception:
+        pass
+
+    checked_map = _load_ai_nomatch_checked_map()
+    candidates: List[Dict[str, Any]] = []
+    seen_paths = set()
+    for r in rows:
+        fp = str(r['file_path'] or '').strip()
+        if not fp or fp in seen_paths:
+            continue
+        seen_paths.add(fp)
+        candidates.append(dict(r))
+
+    if limit and limit > 0:
+        # We may skip items that already have descriptions if only_missing_desc=True, so scan until we process `limit` items
+        target_max = int(limit)
+    else:
+        target_max = len(candidates)
+
+    state['candidates_total'] = min(target_max, len(candidates))
+    _AI_NOMATCH_BATCH_STATE.update(state)
+    _save_ai_nomatch_batch_state(state)
+
+    processed_so_far = 0
+    for idx_raw, r_dict in enumerate(candidates, start=1):
+        if _AI_NOMATCH_BATCH_STOP_FILE.exists():
+            state['stop_requested'] = True
+            state['current_item'] = 'Stopped by user.'
+            break
+        if processed_so_far >= target_max:
+            break
+
+        fp = str(r_dict.get('file_path') or '').strip()
+        alt_fp = (
+            '/volume1/common/Media/Books/' + fp[len('/books/'):]
+            if fp.startswith('/books/')
+            else ('/books/' + fp[len('/volume1/common/Media/Books/'):] if fp.startswith('/volume1/common/Media/Books/') else fp)
+        )
+        shas = [s for s in (r_dict.get('file_sha256'), r_dict.get('orig_sha256')) if s]
+        fl: Optional[FileLocation] = None
+        if shas:
+            for cl in FileLocation.objects.select_related('catalog_item').filter(file_hash__in=shas)[:10]:
+                if cl.file_path in (fp, alt_fp):
+                    fl = cl
+                    break
+                if fl is None:
+                    fl = cl
+        if fl is None:
+            fl = FileLocation.objects.select_related('catalog_item').filter(file_path__in=[fp, alt_fp]).first()
+
+        cat_item = fl.catalog_item if fl else None
+        phys_p = _resolve_physical_file_path(fl.file_path if fl else fp)
+        if not cat_item or not phys_p or not phys_p.exists():
+            # Clean up dead/orphan processed_files rows (e.g. file moved to /periodicals or deleted) so they don't stay stuck in In Review / No Match
+            try:
+                conn_cl = connect_scanner_db(db_path, timeout=10.0)
+                try:
+                    if not phys_p or not phys_p.exists():
+                        conn_cl.execute("DELETE FROM processed_files WHERE file_path IN (?, ?)", (fp, alt_fp))
+                    else:
+                        conn_cl.execute("UPDATE processed_files SET status = 'IGNORED' WHERE file_path IN (?, ?)", (fp, alt_fp))
+                    conn_cl.commit()
+                finally:
+                    conn_cl.close()
+            except Exception:
+                pass
+            continue
+
+        row_status = str(r_dict.get('status') or '').strip().upper()
+        is_needs_review_row = (row_status == 'NEEDS_REVIEW')
+
+        # If a No Match item already has a real synopsis AND non-junk title, promote it out of No Match if mark_enriched=True
+        # (For NEEDS_REVIEW rows, always run the candidate verification & combiner below)
+        cur_desc = (cat_item.description or '').strip()
+        if (
+            not is_needs_review_row
+            and only_missing_desc
+            and len(cur_desc) >= 60
+            and not _is_raw_filename_or_junk_title(cat_item.title or '')
+        ):
+            if mark_enriched:
+                try:
+                    conn_pr = connect_scanner_db(db_path, timeout=15.0)
+                    try:
+                        now_iso_pr = _dt.datetime.now(_dt.timezone.utc).isoformat()
+                        all_pr_paths = list({fp, alt_fp} | {str(f.file_path) for f in cat_item.files.all() if f.file_path})
+                        for p_ex in list(all_pr_paths):
+                            if p_ex.startswith('/books/'):
+                                all_pr_paths.append('/volume1/common/Media/Books/' + p_ex[len('/books/'):])
+                            elif p_ex.startswith('/volume1/common/Media/Books/'):
+                                all_pr_paths.append('/books/' + p_ex[len('/volume1/common/Media/Books/'):])
+                        all_pr_paths = list(dict.fromkeys(all_pr_paths))
+                        ph_pr = ','.join(['?'] * len(all_pr_paths))
+                        conn_pr.execute(
+                            f"UPDATE processed_files SET status = 'SUCCESS', title = ?, author = ?, error_message = NULL, updated_at = ? WHERE file_path IN ({ph_pr})",
+                            (cat_item.title, cat_item.authors, now_iso_pr, *all_pr_paths),
+                        )
+                        conn_pr.commit()
+                    finally:
+                        conn_pr.close()
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('no_match_item_ids_set'), set):
+                        _ENRICHED_PATHS_CACHE['no_match_item_ids_set'].discard(cat_item.id)
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('no_match_item_ids'), list):
+                        try:
+                            _ENRICHED_PATHS_CACHE['no_match_item_ids'].remove(cat_item.id)
+                        except ValueError:
+                            pass
+                    state['expanded_count'] = int(state.get('expanded_count') or 0) + 1
+                except Exception:
+                    pass
+            continue
+
+        processed_so_far += 1
+        state['checked'] = processed_so_far
+        state['current_item'] = f"{cat_item.title or os.path.basename(fp)}"
+        _AI_NOMATCH_BATCH_STATE.update(state)
+        _save_ai_nomatch_batch_state(state)
+
+        # Parse candidate catalog metadata on NEEDS_REVIEW items so we can verify & combine it with file/AI extraction
+        cand_meta_dict: Dict[str, Any] = {}
+        if is_needs_review_row:
+            try:
+                cand_meta_dict = json.loads(r_dict.get('updated_metadata_json') or '{}')
+                if not isinstance(cand_meta_dict, dict):
+                    cand_meta_dict = {}
+            except Exception:
+                cand_meta_dict = {}
+
+        cand_isbn_raw = str(
+            cand_meta_dict.get('isbn13')
+            or cand_meta_dict.get('isbn10')
+            or r_dict.get('isbn')
+            or ''
+        ).strip()
+        cand_isbn_clean = re.sub(r'[^0-9Xx]', '', cand_isbn_raw).upper()
+        if len(cand_isbn_clean) not in (10, 13):
+            cand_isbn_clean = ''
+
+        had_isbn_before = bool(re.sub(r'[^0-9Xx]', '', str(cat_item.isbn or '')))
+        try:
+            res = generate_ai_description_from_content(
+                item_or_id=cat_item,
+                file_id=str(fl.id) if fl else '',
+                file_path=fl.file_path if fl else fp,
+                title=cat_item.title or '',
+                authors=cat_item.authors or '',
+                publisher=cat_item.publisher or '',
+                isbn=cat_item.isbn or '',
+                apply_immediately=True,
+                mode='all',
+                allow_prose_fallback=True,
+            )
+        except Exception as item_exc:
+            res = {'ok': False, 'error': str(item_exc)}
+
+        # If this is an In Review (NEEDS_REVIEW) item, verify whether the candidate catalog match in updated_metadata_json
+        # matches the actual book file and combine the best fields from both!
+        if is_needs_review_row and cand_meta_dict:
+            try:
+                from epubmeta.matcher import score_title as _ir_sc_title
+            except Exception:
+                _ir_sc_title = None
+
+            cand_t = str(cand_meta_dict.get('title') or r_dict.get('title') or '').replace('\x00', '').strip()
+            cand_desc = _strip_html(str(cand_meta_dict.get('description') or '').replace('\x00', '')).strip()
+            cand_pub = str(cand_meta_dict.get('publisher') or '').replace('\x00', '').strip()
+            cand_date_str = str(cand_meta_dict.get('published_date') or '').replace('\x00', '').strip()
+            cand_cov = str(cand_meta_dict.get('cover_url') or '').strip()
+            raw_cand_auths = cand_meta_dict.get('authors') or r_dict.get('author') or []
+            if isinstance(raw_cand_auths, str):
+                raw_cand_auths = [x.strip() for x in raw_cand_auths.split(',') if x.strip()]
+            dedup_cand_auths: List[str] = []
+            seen_ca_low = set()
+            for ca in raw_cand_auths:
+                ca_norm = re.sub(r'\s+', ' ', str(ca or '').replace('\x00', '')).strip()
+                if not ca_norm or _is_placeholder_or_junk_author(ca_norm):
+                    continue
+                if ca_norm.isupper() and len(ca_norm) > 4:
+                    ca_norm = ca_norm.title()
+                if ca_norm.lower() not in seen_ca_low:
+                    seen_ca_low.add(ca_norm.lower())
+                    dedup_cand_auths.append(ca_norm)
+
+            # Verify candidate against book clues (strip author names from both sides so two different books by the same author don't false-match!)
+            def _strip_author_tokens(t_val: str, auth_list: List[str]) -> str:
+                out_t = str(t_val or '').strip()
+                for a_name in auth_list:
+                    for tok in re.findall(r'[A-Za-z]{3,}', str(a_name or '')):
+                        out_t = re.sub(rf'\b{re.escape(tok)}\b\'?s?', ' ', out_t, flags=re.I)
+                if ' - ' in out_t:
+                    parts_t = [p.strip() for p in out_t.split(' - ') if p.strip()]
+                    if parts_t:
+                        out_t = max(parts_t, key=len)
+                return re.sub(r'\s+', ' ', out_t).strip()
+
+            all_known_authors = list(dedup_cand_auths) + [
+                x.strip()
+                for x in (str(res.get('suggested_authors') or '') + ',' + str(cat_item.authors or '') + ',' + str(r_dict.get('orig_author') or '')).split(',')
+                if x.strip() and not _is_placeholder_or_junk_author(x.strip())
+            ]
+            raw_title_clues = [
+                str(x or '').strip()
+                for x in (res.get('suggested_title'), r_dict.get('orig_title'), cat_item.title)
+                if str(x or '').strip() and not _is_raw_filename_or_junk_title(str(x or '').strip())
+            ]
+            stripped_cand_t = _strip_author_tokens(cand_t, all_known_authors) or cand_t
+            stripped_clues = [_strip_author_tokens(tc, all_known_authors) for tc in raw_title_clues]
+            stripped_clues = [tc for tc in stripped_clues if len(tc) >= 3]
+
+            best_t_sim = 0.0
+            if stripped_cand_t and stripped_clues and _ir_sc_title:
+                best_t_sim = max((_ir_sc_title(stripped_cand_t, tc) for tc in stripped_clues), default=0.0)
+            elif stripped_cand_t and stripped_clues:
+                best_t_sim = 1.0 if any(stripped_cand_t.lower() in tc.lower() or tc.lower() in stripped_cand_t.lower() for tc in stripped_clues) else 0.0
+
+            cand_verified = bool(
+                best_t_sim >= 0.65
+                or (cand_isbn_clean and cand_isbn_clean == str(res.get('suggested_isbn') or ''))
+                or (cand_isbn_clean and not stripped_clues)
+            )
+            if cand_verified:
+                ir_upd_fields: List[str] = []
+                # 1. Combine Title (prefer fuller title with subtitle)
+                if cand_t and not _is_raw_filename_or_junk_title(cand_t):
+                    if _is_raw_filename_or_junk_title(cat_item.title or '') or (':' in cand_t and ':' not in (cat_item.title or '')) or len(cand_t) > len(cat_item.title or '') + 3:
+                        cat_item.title = cand_t[:490]
+                        ir_upd_fields.append('title')
+                # 2. Combine & Deduplicate Authors
+                if dedup_cand_auths:
+                    cur_auths_list = [
+                        re.sub(r'\s+', ' ', a).strip()
+                        for a in (cat_item.authors or '').split(',')
+                        if a.strip() and not _is_placeholder_or_junk_author(a.strip())
+                    ]
+                    merged_auths = list(dedup_cand_auths)
+                    for ex_a in cur_auths_list:
+                        if ex_a.lower() not in {m.lower() for m in merged_auths}:
+                            merged_auths.append(ex_a)
+                    clean_auth_str = (format_normalized_authors_str(merged_auths[:6]) or ', '.join(merged_auths[:6])).strip()
+                    if clean_auth_str and clean_auth_str[:490] != (cat_item.authors or ''):
+                        cat_item.authors = clean_auth_str[:490]
+                        ir_upd_fields.append('authors')
+                # 3. Combine ISBN, Publisher, Publication Year
+                if cand_isbn_clean and (not cat_item.isbn or (len(cand_isbn_clean) == 13 and len(str(cat_item.isbn or '')) == 10)):
+                    cat_item.isbn = cand_isbn_clean
+                    ir_upd_fields.append('isbn')
+                    res['isbn'] = cand_isbn_clean
+                if cand_pub and not (cat_item.publisher or '').strip():
+                    cat_item.publisher = cand_pub[:250]
+                    ir_upd_fields.append('publisher')
+                if cand_date_str and not cat_item.pub_date:
+                    m_yr_ir = re.search(r'\b(1[789]\d{2}|20[0-3]\d)\b', cand_date_str)
+                    if m_yr_ir:
+                        try:
+                            cat_item.pub_date = _dt.date(int(m_yr_ir.group(1)), 1, 1)
+                            ir_upd_fields.append('pub_date')
+                        except Exception:
+                            pass
+                # 4. Combine Description (catalog description + content synopsis)
+                ai_d = (cat_item.description or res.get('description') or '').strip()
+                if cand_desc and len(cand_desc) >= 40:
+                    if not ai_d or len(cand_desc) >= len(ai_d) * 1.15:
+                        cat_item.description = cand_desc[:4000]
+                        ir_upd_fields.append('description')
+                    elif cand_desc[:60].lower() not in ai_d.lower() and len(cand_desc) < 280 and len(ai_d) >= 80:
+                        cat_item.description = f"{cand_desc}\n\n{ai_d}"[:4000]
+                        ir_upd_fields.append('description')
+                    res['description'] = cat_item.description
+                # 5. Combine Subjects / Tags from candidate catalog metadata and AI/file extraction
+                raw_cand_subjs = cand_meta_dict.get('subjects') or cand_meta_dict.get('tags') or cand_meta_dict.get('categories') or []
+                if isinstance(raw_cand_subjs, str):
+                    raw_cand_subjs = [s.strip() for s in raw_cand_subjs.split(',') if s.strip()]
+                merged_ir_subjs: List[str] = []
+                seen_ir_s = set()
+                for s_item in list(raw_cand_subjs) + list(res.get('subjects') or []):
+                    s_clean = str(s_item or '').replace('\x00', '').strip()
+                    if 2 <= len(s_clean) <= 65 and s_clean.lower() not in seen_ir_s:
+                        seen_ir_s.add(s_clean.lower())
+                        merged_ir_subjs.append(s_clean)
+                if merged_ir_subjs:
+                    res['subjects'] = merged_ir_subjs[:12]
+
+                # 6. Upgrade Cover if missing/text-only
+                if cand_cov and (not cat_item.cover_thumbnail or classify_cover_image(cat_item.cover_thumbnail, cat_item.cover_image_url) in ('missing', 'text_only')):
+                    try:
+                        import requests as _req_ir_cov
+                        from epubmeta.external_dbs import generate_cover_thumbnail
+                        rc_ir = _req_ir_cov.get(cand_cov, timeout=7, headers={'User-Agent': 'Mozilla/5.0'})
+                        if rc_ir.status_code == 200 and len(rc_ir.content) >= 1500:
+                            th_ir = generate_cover_thumbnail(rc_ir.content)
+                            if th_ir and classify_cover_image(th_ir, cand_cov) is None:
+                                cat_item.cover_thumbnail = th_ir
+                                cat_item.cover_image_url = cand_cov[:990]
+                                ir_upd_fields.extend(['cover_thumbnail', 'cover_image_url'])
+                                res['cover_upgraded'] = True
+                    except Exception:
+                        pass
+                if ir_upd_fields:
+                    ir_upd_fields.append('updated_at')
+                    cat_item.save(update_fields=list(dict.fromkeys(ir_upd_fields)))
+                res['ok'] = True
+                res['catalog_upgraded'] = True
+                if not res.get('description'):
+                    res['description'] = cat_item.description or cand_desc or f"{cat_item.title} by {cat_item.authors}."
+
+        if res.get('ok') and (res.get('description') or res.get('title_updated') or res.get('authors_updated')):
+            state['expanded_count'] = int(state.get('expanded_count') or 0) + 1
+            new_isbn = str(res.get('isbn') or res.get('suggested_isbn') or '').strip()
+            found_new_isbn = bool(new_isbn and not had_isbn_before)
+            if found_new_isbn:
+                state['isbn_found_count'] = int(state.get('isbn_found_count') or 0) + 1
+            if res.get('catalog_upgraded'):
+                state['catalog_upgraded_count'] = int(state.get('catalog_upgraded_count') or 0) + 1
+            if res.get('cover_upgraded'):
+                state['cover_upgraded_count'] = int(state.get('cover_upgraded_count') or 0) + 1
+
+            if mark_enriched:
+                try:
+                    conn_mk = connect_scanner_db(db_path, timeout=15.0)
+                    try:
+                        now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
+                        prior_subjs = []
+                        try:
+                            prev_u = json.loads(r_dict.get('updated_metadata_json') or '{}')
+                            if isinstance(prev_u, dict):
+                                prior_subjs = list(prev_u.get('subjects') or prev_u.get('tags') or [])
+                        except Exception:
+                            prior_subjs = []
+                        final_subjs: List[str] = []
+                        seen_fs = set()
+                        for s_raw in list(res.get('subjects') or []) + list(prior_subjs):
+                            s_cl = str(s_raw or '').replace('\x00', '').strip()
+                            if 2 <= len(s_cl) <= 65 and s_cl.lower() not in seen_fs:
+                                seen_fs.add(s_cl.lower())
+                                final_subjs.append(s_cl)
+                        upd_meta_dict = {
+                            'title': cat_item.title,
+                            'authors': [a.strip() for a in (cat_item.authors or '').split(',') if a.strip()],
+                            'publisher': cat_item.publisher or '',
+                            'published_date': str(cat_item.pub_date) if cat_item.pub_date else (res.get('suggested_year') or ''),
+                            'isbn13': new_isbn if len(new_isbn) == 13 else '',
+                            'isbn10': new_isbn if len(new_isbn) == 10 else '',
+                            'description': cat_item.description or res.get('description') or '',
+                            'subjects': final_subjs[:12],
+                            'cover_url': res.get('cover_url') or cat_item.cover_image_url or '',
+                            'source': res.get('source') or 'ai-content',
+                            'ai_used': True,
+                            'ai_checked_at': now_iso,
+                        }
+                        all_item_paths = list({fp, alt_fp} | {str(f.file_path) for f in cat_item.files.all() if f.file_path})
+                        for p_extra in list(all_item_paths):
+                            if p_extra.startswith('/books/'):
+                                all_item_paths.append('/volume1/common/Media/Books/' + p_extra[len('/books/'):])
+                            elif p_extra.startswith('/volume1/common/Media/Books/'):
+                                all_item_paths.append('/books/' + p_extra[len('/volume1/common/Media/Books/'):])
+                        all_item_paths = list(dict.fromkeys(all_item_paths))
+                        ph_mk = ','.join(['?'] * len(all_item_paths))
+                        conn_mk.execute(
+                            f"""
+                            UPDATE processed_files
+                            SET status = 'SUCCESS',
+                                title = ?,
+                                author = ?,
+                                isbn = COALESCE(NULLIF(?, ''), isbn),
+                                updated_metadata_json = ?,
+                                match_confidence = CASE WHEN ? THEN 0.95 ELSE 0.85 END,
+                                error_message = NULL,
+                                updated_at = ?
+                            WHERE file_path IN ({ph_mk})
+                            """,
+                            (
+                                cat_item.title,
+                                cat_item.authors,
+                                new_isbn,
+                                json.dumps(upd_meta_dict, ensure_ascii=False),
+                                bool(res.get('catalog_upgraded')),
+                                now_iso,
+                                *all_item_paths,
+                            ),
+                        )
+                        conn_mk.commit()
+                    finally:
+                        conn_mk.close()
+                except Exception:
+                    pass
+
+                # Update in-memory _ENRICHED_PATHS_CACHE and flush to disk periodically so No Match count drops live
+                try:
+                    s_map = _ENRICHED_PATHS_CACHE.get('status_by_path')
+                    if isinstance(s_map, dict):
+                        s_map.pop(fp, None)
+                        s_map.pop(alt_fp, None)
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('paths_set'), set):
+                        _ENRICHED_PATHS_CACHE['paths_set'].add(fp)
+                        _ENRICHED_PATHS_CACHE['paths_set'].add(alt_fp)
+                    if isinstance(_ENRICHED_PATHS_CACHE.get('enriched_item_ids_set'), set):
+                        if cat_item.id not in _ENRICHED_PATHS_CACHE['enriched_item_ids_set']:
+                            _ENRICHED_PATHS_CACHE['enriched_item_ids_set'].add(cat_item.id)
+                            if isinstance(_ENRICHED_PATHS_CACHE.get('enriched_item_ids'), list):
+                                _ENRICHED_PATHS_CACHE['enriched_item_ids'].append(cat_item.id)
+                    for set_k, list_k in (
+                        ('needs_review_item_ids_set', 'needs_review_item_ids'),
+                        ('strict_in_review_ids_set', 'strict_in_review_ids'),
+                        ('no_match_item_ids_set', 'no_match_item_ids'),
+                    ):
+                        if isinstance(_ENRICHED_PATHS_CACHE.get(set_k), set) and cat_item.id in _ENRICHED_PATHS_CACHE[set_k]:
+                            _ENRICHED_PATHS_CACHE[set_k].discard(cat_item.id)
+                            if isinstance(_ENRICHED_PATHS_CACHE.get(list_k), list):
+                                try:
+                                    _ENRICHED_PATHS_CACHE[list_k].remove(cat_item.id)
+                                except ValueError:
+                                    pass
+                except Exception:
+                    pass
+
+            recent_list = list(state.get('recent_items') or [])
+            recent_list.insert(0, {
+                'item_id': str(cat_item.id),
+                'title': cat_item.title,
+                'authors': cat_item.authors,
+                'isbn': new_isbn,
+                'isbn_found': found_new_isbn,
+                'catalog_upgraded': bool(res.get('catalog_upgraded')),
+                'cover_upgraded': bool(res.get('cover_upgraded')),
+                'synopsis_preview': (res.get('description') or '')[:140],
+            })
+            state['recent_items'] = recent_list[:30]
+            checked_map[fp] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            checked_map[alt_fp] = checked_map[fp]
+        else:
+            state['skipped_count'] = int(state.get('skipped_count') or 0) + 1
+            # Still mark as AI-checked in processed_files and checked_map so we don't pay to re-check an un-extractable file again
+            now_chk = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            checked_map[fp] = now_chk
+            checked_map[alt_fp] = now_chk
+            try:
+                conn_sk = connect_scanner_db(db_path, timeout=10.0)
+                try:
+                    c_d = {}
+                    try:
+                        c_d = json.loads(r_dict.get('updated_metadata_json') or '{}')
+                    except Exception:
+                        c_d = {}
+                    c_d['ai_used'] = True
+                    c_d['ai_checked_at'] = now_chk
+                    conn_sk.execute(
+                        "UPDATE processed_files SET updated_metadata_json = ? WHERE file_path IN (?, ?)",
+                        (json.dumps(c_d, ensure_ascii=False), fp, alt_fp),
+                    )
+                    conn_sk.commit()
+                finally:
+                    conn_sk.close()
+            except Exception:
+                pass
+
+        if processed_so_far % 5 == 0:
+            _save_ai_nomatch_checked_map(checked_map)
+        if processed_so_far % 20 == 0 and int(state.get('expanded_count') or 0) > 0:
+            try:
+                _save_enriched_cache_to_disk(force=True)
+            except Exception:
+                pass
+
+        _AI_NOMATCH_BATCH_STATE.update(state)
+        _save_ai_nomatch_batch_state(state)
+        time.sleep(0.35)
+
+    _save_ai_nomatch_checked_map(checked_map)
+
+    if int(state.get('expanded_count') or 0) > 0 or len(candidates) <= 100:
+        try:
+            _rebuild_enriched_index_cache()
+            _save_enriched_cache_to_disk(force=True)
+            from .views import _MAIN_DASHBOARD_CACHE
+            _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
+        except Exception:
+            pass
+
+    state['running'] = False
+    state['finished'] = True
+    state['finished_at'] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    if not state.get('stop_requested'):
+        state['current_item'] = (
+            f"Completed! Processed {state['checked']} No Match book(s): "
+            f"Expanded {state['expanded_count']} (Found {state['isbn_found_count']} new ISBNs, "
+            f"{state['catalog_upgraded_count']} catalog matches, {state['cover_upgraded_count']} covers)."
+        )
+    _AI_NOMATCH_BATCH_STATE.update(state)
+    _save_ai_nomatch_batch_state(state)
+    return state
+
+
+# ==============================================================================
+# Periodicals / Magazines Table of Contents (TOC) Extraction, Dedicated DB Table
+# (`catalog_periodical_toc`), and Gemini Batch API / Flash-Lite Batch Pipeline
+# ==============================================================================
+
+_PERIODICAL_TOC_TABLE_READY = False
+_MAG_TOC_BATCH_STATE_FILE = Path('/tmp/mylibrary_mag_toc_batch_state.json')
+_MAG_TOC_BATCH_STOP_FILE = Path('/tmp/mylibrary_mag_toc_batch_stop.flag')
+
+_MAG_TOC_BATCH_STATE: Dict[str, Any] = {
+    'ok': True,
+    'running': False,
+    'finished': False,
+    'stop_requested': False,
+    'use_batch_api': True,
+    'only_missing_toc': True,
+    'folder_filter': 'Periodicals',
+    'series_filter': '',
+    'limit': 100,
+    'started_at': '',
+    'finished_at': '',
+    'candidates_total': 0,
+    'checked': 0,
+    'extracted_count': 0,
+    'articles_saved_count': 0,
+    'batch_api_jobs_count': 0,
+    'skipped_count': 0,
+    'current_item': '',
+    'recent_items': [],
+    'error': '',
+}
+
+_MAG_TOC_AI_PROMPT = (
+    "You are an expert magazine and periodical archivist. "
+    "Analyze the provided magazine front-matter text (and/or rendered Table of Contents page image) "
+    "and extract the issue's complete Table of Contents (stories, novelettes, novellas, short stories, poems, "
+    "articles, features, columns, reviews, and departments) plus a concise 1-2 sentence overview of the issue.\n\n"
+    "Respond ONLY with a valid JSON object matching this exact schema:\n"
+    "{\n"
+    '  "issue_overview": "1-2 sentence summary of the main cover stories, featured authors, and themes in this magazine issue",\n'
+    '  "issue_label": "Issue date or number if printed (e.g. \'May 2024\', \'Issue 142\', \'Vol. 38 No. 4\'), else null",\n'
+    '  "toc_entries": [\n'
+    "    {\n"
+    '      "section": "Department or category heading (e.g. \'Novellas\', \'Novelettes\', \'Short Stories\', \'Poetry\', \'Features\', \'Reflections\', \'Reviews\', \'Departments\') or null",\n'
+    '      "title": "Clean story, poem, article, or feature title (do NOT leave author name attached to title)",\n'
+    '      "authors": "Story/article author name(s) in \'First Last\' order (comma-separated if multiple, e.g. \'Connie Willis\', \'Isaac Asimov, Robert Silverberg\') if listed, else null",\n'
+    '      "page": "Starting page number as string (e.g. \'14\', \'42\'), else null",\n'
+    '      "summary": "Brief 1-sentence subtitle or blurb describing the story/article if shown on the Contents page, else null"\n'
+    "    }\n"
+    "  ]\n"
+    "}\n"
+    "Important rules:\n"
+    "- Literary & fiction magazines (such as Asimov's Science Fiction, Analog, F&SF, Clarkesworld, Galaxy, Omni, etc.) list author names next to, below, or dotted-leader across from every story, novelette, novella, poem, and column. Always capture every contributor's name into `authors` and separate it cleanly from `title`!\n"
+    "- Include all stories, poems, substantive articles, features, tutorials, interviews, book reviews, editorials, and named columns listed in the Table of Contents.\n"
+    "- Skip pure advertisements, masthead production staff lists, and subscription forms.\n"
+    "- Never invent stories or articles that are not present in the provided text or image.\n"
+)
+
+
+def _ensure_periodical_toc_table() -> None:
+    """
+    Ensure the dedicated `catalog_periodical_toc` table and its B-tree + GIN trigram
+    indexes exist in PostgreSQL `BookDB` (or SQLite during local unit tests).
+    """
+    global _PERIODICAL_TOC_TABLE_READY
+    if _PERIODICAL_TOC_TABLE_READY:
+        return
+    try:
+        from django.db import connection
+        is_pg = (connection.vendor == 'postgresql')
+        id_col = "id SERIAL PRIMARY KEY" if is_pg else "id INTEGER PRIMARY KEY AUTOINCREMENT"
+        uuid_type = "UUID" if is_pg else "VARCHAR(64)"
+        ts_type = "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP" if is_pg else "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+        with connection.cursor() as cur:
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS catalog_periodical_toc (
+                    {id_col},
+                    catalog_item_id {uuid_type} NOT NULL,
+                    file_path TEXT DEFAULT '',
+                    series_title VARCHAR(256) DEFAULT '',
+                    issue_title VARCHAR(512) DEFAULT '',
+                    pub_year INTEGER NULL,
+                    entry_order INTEGER DEFAULT 0,
+                    section VARCHAR(256) DEFAULT '',
+                    article_title TEXT NOT NULL,
+                    article_authors VARCHAR(512) DEFAULT '',
+                    page_number VARCHAR(64) DEFAULT '',
+                    summary TEXT DEFAULT '',
+                    extract_method VARCHAR(64) DEFAULT 'ai',
+                    created_at {ts_type}
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_periodical_toc_item_id
+                ON catalog_periodical_toc (catalog_item_id, entry_order ASC)
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_periodical_toc_series
+                ON catalog_periodical_toc (series_title, pub_year DESC)
+                """
+            )
+            if is_pg:
+                try:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+                    cur.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_periodical_toc_title_trgm
+                        ON catalog_periodical_toc USING GIN (article_title gin_trgm_ops)
+                        """
+                    )
+                    cur.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_periodical_toc_summary_trgm
+                        ON catalog_periodical_toc USING GIN (summary gin_trgm_ops)
+                        """
+                    )
+                    cur.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_periodical_toc_authors_trgm
+                        ON catalog_periodical_toc USING GIN (article_authors gin_trgm_ops)
+                        """
+                    )
+                except Exception:
+                    pass
+        _PERIODICAL_TOC_TABLE_READY = True
+    except Exception:
+        pass
+
+
+def get_periodical_toc_for_item(item_id: Any) -> List[Dict[str, Any]]:
+    """
+    Fetch all structured Table of Contents rows for `item_id` from `catalog_periodical_toc`,
+    ordered by `entry_order ASC, id ASC`.
+    """
+    if not item_id:
+        return []
+    _ensure_periodical_toc_table()
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT section, article_title, article_authors, page_number, summary, extract_method
+                FROM catalog_periodical_toc
+                WHERE catalog_item_id = %s
+                ORDER BY entry_order ASC, id ASC
+                """,
+                [str(item_id)],
+            )
+            rows = cur.fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append({
+                'section': r[0] or '',
+                'title': r[1] or '',
+                'authors': r[2] or '',
+                'page': r[3] or '',
+                'summary': r[4] or '',
+                'extract_method': r[5] or '',
+            })
+        return out
+    except Exception:
+        return []
+
+
+def get_periodical_toc_counts(folder_filter: str = '', series_filter: str = '') -> Dict[str, int]:
+    """
+    Return `{items_with_toc: int, total_articles: int}` from `catalog_periodical_toc`,
+    optionally scoped to `series_filter`.
+    """
+    _ensure_periodical_toc_table()
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            if series_filter:
+                cur.execute(
+                    """
+                    SELECT COUNT(DISTINCT catalog_item_id), COUNT(*)
+                    FROM catalog_periodical_toc
+                    WHERE LOWER(series_title) = LOWER(%s)
+                    """,
+                    [series_filter.strip()],
+                )
+            elif folder_filter and folder_filter.strip().lower() == 'archive-x':
+                cur.execute(
+                    """
+                    SELECT COUNT(DISTINCT catalog_item_id), COUNT(*)
+                    FROM catalog_periodical_toc
+                    WHERE file_path LIKE '/xAdult/%%'
+                    """
+                )
+            elif folder_filter and folder_filter.strip().lower() == 'periodicals':
+                cur.execute(
+                    """
+                    SELECT COUNT(DISTINCT catalog_item_id), COUNT(*)
+                    FROM catalog_periodical_toc
+                    WHERE file_path NOT LIKE '/xAdult/%%'
+                    """
+                )
+            else:
+                cur.execute("SELECT COUNT(DISTINCT catalog_item_id), COUNT(*) FROM catalog_periodical_toc")
+            row = cur.fetchone()
+            return {
+                'items_with_toc': int(row[0] or 0) if row else 0,
+                'total_articles': int(row[1] or 0) if row else 0,
+            }
+    except Exception:
+        return {'items_with_toc': 0, 'total_articles': 0}
+
+
+def is_conference_or_paper_collection_book(
+    title: str = '',
+    authors: str = '',
+    publisher: str = '',
+    description: str = '',
+    file_path: str = '',
+) -> bool:
+    """
+    Return True if a BOOK appears to be a conference proceedings volume, workshop/symposium record,
+    or edited collection of academic papers / essays / short stories (e.g. Springer LNCS / LNBIP / CCIS / IFIP,
+    IEEE/ACM Proceedings, '45th International Conference, ER 2026', 'Proceedings of the...', 'Edited by...',
+    or multi-editor collections with 3+ editors).
+    """
+    blob = f"{title or ''} {publisher or ''} {os.path.basename(file_path or '')}".strip()
+    if not blob:
+        return False
+    if re.search(
+        r'\b(?:'
+        r'international\s+conference|conference\s+on|conference\s+proceedings|proceedings\s+of|'
+        r'international\s+workshop|workshop\s+on|international\s+symposium|symposium\s+on|'
+        r'annual\s+conference|european\s+conference|asian\s+conference|pacific[\s\-]+asia\s+conference|'
+        r'joint\s+conference|international\s+congress|colloquium\s+on|lecture\s+notes\s+in\s+computer\s+science|'
+        r'lecture\s+notes\s+in\s+artificial\s+intelligence|lecture\s+notes\s+in\s+business\s+information|'
+        r'communications\s+in\s+computer\s+and\s+information\s+science|lncs|lnai|lnbip|ccis|'
+        r'collected\s+papers|selected\s+papers|papers\s+from\s+the|essays\s+in\s+honor|festschrift'
+        r')\b',
+        blob,
+        re.IGNORECASE,
+    ):
+        return True
+    # Also match "<Nth> International Conference" or "<Title>, Proceedings"
+    if re.search(r'\b\d+(?:st|nd|rd|th)\s+international\s+(?:conference|workshop|symposium|congress)\b', blob, re.IGNORECASE):
+        return True
+    if re.search(r'(?:,\s*|\b)proceedings\b', title or '', re.IGNORECASE):
+        return True
+    return False
+
+
+def _parse_proceedings_toc_blocks_from_pdf(doc: Any) -> Tuple[List[Dict[str, str]], List[Tuple[int, str]]]:
+    """
+    Parse conference proceedings & edited book collection Table of Contents pages from a PyMuPDF `doc`:
+      - Handles both Springer LNCS dotted-leader block layouts:
+          `<Title> . . . . . <Page> <Author 1, Author 2, and Author 3>`
+        AND 3-line block layouts (like CoMoGIS / ER 2004):
+          `<Title>\\n<Page>\\n<Author 1, Author 2, and Author 3>`
+      - Also returns `(page_idx, clean_block_text)` for each detected Contents page so `front_text`
+        is clean and readable even when `get_text('text')` has word-per-line formatting!
+    """
+    entries: List[Dict[str, str]] = []
+    toc_page_texts: List[Tuple[int, str]] = []
+    seen_keys: set = set()
+    cur_section = ''
+
+    max_scan = min(35, len(doc))
+    in_toc_region = False
+    toc_pages_found = 0
+
+    for p_idx in range(max_scan):
+        try:
+            blocks = doc[p_idx].get_text('blocks') or []
+        except Exception:
+            continue
+        raw_text_blocks: List[Tuple[float, float, str]] = []
+        for b in blocks:
+            if len(b) >= 5 and (len(b) < 7 or b[6] == 0):
+                b_txt = str(b[4] or '').strip()
+                if b_txt:
+                    raw_text_blocks.append((float(b[1]), float(b[3]), b_txt))
+        if not raw_text_blocks:
+            continue
+
+        # Merge vertically adjacent blocks that belong to the same wrapped entry (e.g. 2-line paper title or
+        # multi-line author list where the vertical gap `y0 - prev_y1` is <= 5.5 pt, vs >= 10 pt between entries)
+        text_blocks: List[str] = []
+        cur_y0, cur_y1, cur_txt = raw_text_blocks[0]
+        for nxt_y0, nxt_y1, nxt_txt in raw_text_blocks[1:]:
+            v_gap = nxt_y0 - cur_y1
+            cur_one = re.sub(r'\s+', ' ', cur_txt).strip()
+            nxt_one = re.sub(r'\s+', ' ', nxt_txt).strip()
+            is_header_line = bool(
+                re.match(r'^(?:[ivxlcdm]+\s+)?(?:table\s+of\s+contents|contents)(?:\s+[ivxlcdm]+)?$', cur_one, re.I)
+            )
+            if (
+                not is_header_line
+                and (
+                    (-1.0 <= v_gap <= 5.5)
+                    or cur_one.endswith(',')
+                    or re.match(r'^and\s+[A-ZÀ-ÖØ-Þ]', nxt_one)
+                )
+            ):
+                cur_txt = f"{cur_txt}\n{nxt_txt}"
+                cur_y1 = max(cur_y1, nxt_y1)
+            else:
+                text_blocks.append(cur_txt)
+                cur_y0, cur_y1, cur_txt = nxt_y0, nxt_y1, nxt_txt
+        text_blocks.append(cur_txt)
+
+        joined_page_one_line = '\n'.join(re.sub(r'\s+', ' ', tb).strip() for tb in text_blocks)
+        low_page = joined_page_one_line.lower()
+        has_toc_header = bool(
+            re.search(r'(?:^|\n)\s*(?:[ivxlcdm]+\s+)?(?:table\s+of\s+contents|contents)(?:\s+[ivxlcdm]+)?\s*(?:\n|$)', low_page)
+        )
+        dot_leader_count = len(re.findall(r'(?:\.\s*){4,}\d{1,4}\b', joined_page_one_line))
+        standalone_page_num_lines = sum(
+            1 for tb in text_blocks
+            for ln in tb.splitlines()
+            if re.match(r'^\s*\d{1,4}\s*$', ln)
+        )
+
+        if has_toc_header or (in_toc_region and (dot_leader_count >= 2 or standalone_page_num_lines >= 2)):
+            in_toc_region = True
+            toc_pages_found += 1
+            toc_page_texts.append((p_idx, joined_page_one_line))
+        elif in_toc_region:
+            # Stop once we pass the Contents section into Page 1 of the first paper
+            if toc_pages_found >= 1 and dot_leader_count == 0 and standalone_page_num_lines == 0:
+                break
+            continue
+        else:
+            continue
+
+        for tb in text_blocks:
+            one_ln = re.sub(r'\s+', ' ', tb).strip()
+            if not one_ln:
+                continue
+            # Skip running headers like "Contents", "Table of Contents", "xxii Contents", "Table of Contents XIX"
+            if re.match(r'^(?:[ivxlcdm]+\s+)?(?:table\s+of\s+contents|contents)(?:\s+[ivxlcdm]+)?$', one_ln, re.I):
+                continue
+            if re.match(r'^[ivxlcdm]+$', one_ln, re.I) or one_ln.isdigit():
+                continue
+
+            # Case A: Dotted-leader block (`<Title> . . . . . <Page> <Authors>` or `<Title> . . . . . <Page>`)
+            m_dot = re.match(
+                r'^(.{4,320}?)\s*(?:\.\s*){3,}\s*(\d{1,4})(?:\s+([A-ZÀ-ÖØ-Þ].{2,280}))?$',
+                one_ln,
+            )
+            if m_dot:
+                t_raw = m_dot.group(1).strip(' .•-')
+                pg_raw = m_dot.group(2).strip()
+                a_raw = (m_dot.group(3) or '').strip(' .')
+                if t_raw.lower() in ('author index', 'subject index', 'index', 'contents', 'table of contents'):
+                    continue
+                if a_raw:
+                    a_raw = re.sub(r'\s*,\s+and\s+', ', ', a_raw)
+                    a_raw = re.sub(r'\s+and\s+', ', ', a_raw)
+                dk = (t_raw.lower(), pg_raw)
+                if dk not in seen_keys:
+                    seen_keys.add(dk)
+                    entries.append({
+                        'section': cur_section[:250],
+                        'title': t_raw[:450],
+                        'authors': a_raw[:450],
+                        'page': pg_raw,
+                        'summary': '',
+                    })
+                continue
+
+            # Case B: Multi-line block where a standalone page number line separates `<Title>` and `<Authors>`
+            # e.g.:
+            #   "Fighting the Omic Data Chaos: ...\n3\nMarcos Carrasco, Oscar Pastor..."
+            tb_lines = [re.sub(r'\s+', ' ', x).strip() for x in tb.splitlines() if x.strip()]
+            pg_line_idx = next(
+                (idx_l for idx_l, ln_val in enumerate(tb_lines) if re.match(r'^\d{1,4}$', ln_val)),
+                None,
+            )
+            if pg_line_idx is not None and pg_line_idx >= 1:
+                t_raw = ' '.join(tb_lines[:pg_line_idx]).strip(' .•-')
+                pg_raw = tb_lines[pg_line_idx].strip()
+                a_raw = ' '.join(tb_lines[pg_line_idx + 1:]).strip(' .')
+                if len(t_raw) >= 4 and t_raw.lower() not in ('author index', 'subject index', 'index'):
+                    if a_raw:
+                        a_raw = re.sub(r'\s*,\s+and\s+', ', ', a_raw)
+                        a_raw = re.sub(r'\s+and\s+', ', ', a_raw)
+                    dk = (t_raw.lower(), pg_raw)
+                    if dk not in seen_keys:
+                        seen_keys.add(dk)
+                        entries.append({
+                            'section': cur_section[:250],
+                            'title': t_raw[:450],
+                            'authors': a_raw[:450],
+                            'page': pg_raw,
+                            'summary': '',
+                        })
+                    continue
+
+            # Case C: Section / Session header block (no dots, no page number, title-case topic heading)
+            if (
+                4 <= len(one_ln) <= 130
+                and '. .' not in one_ln
+                and not re.search(r'\d{2,}\s*$', one_ln)
+                and not re.match(r'^(?:by\s+|http|www\.|isbn|copyright|springer|all rights)', one_ln, re.I)
+            ):
+                cur_section = one_ln[:250]
+
+    return entries, toc_page_texts
+
+
+def _extract_periodical_front_matter_payload(phys_path: Path) -> Dict[str, Any]:
+    """
+    Inspect the front matter of a PDF or EPUB (for both Magazines/Periodicals AND Conference Proceedings /
+    Edited Paper Collection Books) and return:
+      - `outline_entries`: Any embedded PDF/EPUB bookmark TOC entries (filtered to paper/article/chapter level)
+      - `heuristic_entries`: Deterministic parsed TOC entries (with paper/story titles, contributor authors, section headings, and page numbers)
+      - `front_text`: Combined text of the front/Contents pages
+      - `toc_images`: Up to 2 PNG page images (rendered at 130 DPI) of the most likely Contents pages when scanned/image-only
+    """
+    ext = phys_path.suffix.lower()
+    outline_entries: List[Dict[str, str]] = []
+    proc_block_entries: List[Dict[str, str]] = []
+    front_text_parts: List[str] = []
+    toc_images: List[bytes] = []
+
+    if ext == '.pdf':
+        try:
+            import pymupdf
+            doc = pymupdf.open(str(phys_path))
+            try:
+                total_pages = len(doc)
+                # 1. Check block-level Proceedings / Collection Table of Contents pages (pages 1..35)
+                try:
+                    proc_block_entries, proc_page_texts = _parse_proceedings_toc_blocks_from_pdf(doc)
+                except Exception:
+                    proc_block_entries, proc_page_texts = [], []
+
+                # 2. Check embedded PDF Outline / Bookmarks (`doc.get_toc()`)
+                #    Filter out numbered sub-sections inside papers (like "1 Introduction", "2.1 Related Work", "3.4 ...")
+                #    and track level-1 session headings when papers are at level 1 or 2.
+                try:
+                    raw_toc = doc.get_toc(simple=True) or []
+                    subsec_re = re.compile(
+                        r'^(?:\d+(?:\.\d+)*\s+|(?:abstract|introduction|related\s+work|conclusion|conclusions|references|acknowledg(?:e)?ments|appendix)\b)',
+                        re.I,
+                    )
+                    skip_front_re = re.compile(
+                        r'^(?:page\s*\d+|cover|front\s*cover|title\s*page|copyright|table\s+of\s+contents|contents|organization|author\s+index|subject\s+index|\d+|[ivxlcdm]+)$',
+                        re.I,
+                    )
+                    cur_bm_sec = ''
+                    for idx_b, entry in enumerate(raw_toc[:350]):
+                        if len(entry) < 3:
+                            continue
+                        lvl, t_str, p_num = entry[0], str(entry[1] or '').replace('\xa0', ' ').strip(), entry[2]
+                        if not t_str or len(t_str) < 3 or skip_front_re.match(t_str):
+                            continue
+                        if lvl >= 3 or subsec_re.match(t_str):
+                            continue
+                        # Check if this level-1 bookmark is a session/part header (next bookmark is on the same or next page and also level 1/2)
+                        if lvl == 1 and idx_b + 1 < len(raw_toc):
+                            nxt_lvl, nxt_t, nxt_p = raw_toc[idx_b + 1][0], str(raw_toc[idx_b + 1][1] or '').strip(), raw_toc[idx_b + 1][2]
+                            if nxt_lvl == 1 and not subsec_re.match(nxt_t) and nxt_p in (p_num, (p_num or 0) + 1):
+                                cur_bm_sec = re.sub(r'\s+', ' ', t_str)[:250]
+                                continue
+                        clean_t = re.sub(r'\s+', ' ', t_str)[:300]
+                        clean_a = ''
+                        m_by = re.match(r'^(.{3,180}?)\s+(?:by|—|–|-)\s+([A-Z][A-Za-z.\'\-\s,&]{3,80})$', clean_t)
+                        if m_by:
+                            clean_t = m_by.group(1).strip(' "“”\'')
+                            clean_a = m_by.group(2).strip()
+                        outline_entries.append({
+                            'section': cur_bm_sec,
+                            'title': clean_t,
+                            'authors': clean_a,
+                            'page': str(p_num) if p_num and int(p_num) > 0 else '',
+                            'summary': '',
+                        })
+                except Exception:
+                    pass
+
+                # 3. Extract text from front pages (up to page 28 so multi-page conference TOCs at pages 15..25 are included!)
+                if proc_page_texts:
+                    for p_idx, clean_ptxt in proc_page_texts[:10]:
+                        front_text_parts.append(f"--- PAGE {p_idx + 1} (CONTENTS) ---\n{clean_ptxt[:3500]}")
+                max_scan = min(26, total_pages)
+                page_texts: List[Tuple[int, str, int]] = []
+                total_front_chars = 0
+                already_added_pages = {p_idx for p_idx, _ in proc_page_texts[:10]}
+                for p_idx in range(max_scan):
+                    raw_t = (doc[p_idx].get_text('text') or '').strip()
+                    # Collapse word-per-line PDF extraction artifacts using block text if needed
+                    if raw_t.count('\n') > len(raw_t) / 9:
+                        try:
+                            b_list = doc[p_idx].get_text('blocks') or []
+                            raw_t = '\n'.join(re.sub(r'\s+', ' ', str(b[4] or '')).strip() for b in b_list if len(b) >= 5 and str(b[4] or '').strip())
+                        except Exception:
+                            pass
+                    total_front_chars += len(raw_t)
+                    low_t = raw_t.lower()
+                    toc_score = 0
+                    if any(kw in low_t for kw in ('contents', 'in this issue', 'table of contents', 'features', 'departments', 'columns', 'regulars')):
+                        toc_score += 5
+                    num_lines = len(re.findall(r'(?:^\s*\d{1,3}\s+[A-Z]|[A-Za-z].{6,}\s+\d{1,3}\s*$|\.\s*\.\s*\.\s*\d{1,3})', raw_t, re.M))
+                    toc_score += min(num_lines, 10)
+                    page_texts.append((p_idx, raw_t, toc_score))
+
+                sorted_pages = sorted(page_texts, key=lambda x: (-x[2], x[0]))
+                selected_indices = sorted([x[0] for x in sorted_pages[:8] if x[0] not in already_added_pages])
+                for p_idx in selected_indices:
+                    txt = page_texts[p_idx][1]
+                    if txt:
+                        front_text_parts.append(f"--- PAGE {p_idx + 1} ---\n{txt[:3500]}")
+
+                # 4. If front pages have very little text (scanned PDF) OR no page had a strong text TOC score,
+                # render pages 2, 3, 4 (or the highest-scoring pages) as PNG bytes for Gemini Vision!
+                best_text_score = max((x[2] for x in page_texts), default=0)
+                if not proc_block_entries and (total_front_chars < 600 or best_text_score < 4):
+                    cand_img_pages = [p for p in (1, 2, 3, 4) if p < total_pages]
+                    if best_text_score >= 2:
+                        top_p = [x[0] for x in sorted_pages if x[0] > 0 and x[2] > 0][:2]
+                        if top_p:
+                            cand_img_pages = top_p
+                    for p_idx in cand_img_pages[:2]:
+                        try:
+                            pix = doc[p_idx].get_pixmap(dpi=125)
+                            toc_images.append(pix.tobytes('png'))
+                        except Exception:
+                            pass
+            finally:
+                doc.close()
+        except Exception:
+            pass
+
+    elif ext == '.epub':
+        try:
+            from lxml import etree
+            with zipfile.ZipFile(phys_path, 'r') as z:
+                namelist = z.namelist()
+                # Check NCX / Nav TOC
+                for n in namelist:
+                    nl = n.lower()
+                    if nl.endswith('.ncx') or 'toc' in nl or 'nav' in nl:
+                        try:
+                            raw_b = z.read(n)
+                            if nl.endswith('.ncx'):
+                                root = etree.fromstring(raw_b, etree.XMLParser(recover=True, encoding='utf-8'))
+                                for np in root.findall('.//{*}navPoint'):
+                                    lbl_el = np.find('.//{*}text')
+                                    if lbl_el is not None and lbl_el.text:
+                                        t_clean = re.sub(r'\s+', ' ', lbl_el.text).strip()
+                                        if len(t_clean) >= 3 and t_clean.lower() not in ('cover', 'title page', 'contents', 'table of contents', 'copyright'):
+                                            clean_a = ''
+                                            m_by = re.match(r'^(.{3,180}?)\s+(?:by|—|–|-)\s+([A-Z][A-Za-z.\'\-\s,&]{3,80})$', t_clean)
+                                            if m_by:
+                                                t_clean = m_by.group(1).strip(' "“”\'')
+                                                clean_a = m_by.group(2).strip()
+                                            outline_entries.append({
+                                                'section': '',
+                                                'title': t_clean[:300],
+                                                'authors': clean_a,
+                                                'page': '',
+                                                'summary': '',
+                                            })
+                            elif nl.endswith(('.xhtml', '.html', '.htm')):
+                                txt = _strip_html(raw_b.decode('utf-8', errors='ignore'))
+                                if len(txt) >= 40:
+                                    front_text_parts.append(f"--- {os.path.basename(n)} ---\n{txt[:4000]}")
+                        except Exception:
+                            pass
+                # Also grab first 6 HTML files in archive if front_text_parts is still small
+                if sum(len(x) for x in front_text_parts) < 1500:
+                    html_files = [n for n in namelist if n.lower().endswith(('.xhtml', '.html', '.htm'))][:6]
+                    for hf in html_files:
+                        try:
+                            txt = _strip_html(z.read(hf).decode('utf-8', errors='ignore'))
+                            if len(txt) >= 50:
+                                front_text_parts.append(f"--- {os.path.basename(hf)} ---\n{txt[:3000]}")
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    else:
+        try:
+            gen_payload = _extract_book_content_for_ai_description(phys_path)
+            toc_txt = (gen_payload.get('table_of_contents') or '').strip()
+            fm_txt = (gen_payload.get('front_matter') or '').strip()
+            ch_txt = (gen_payload.get('opening_chapters') or '').strip()
+            if toc_txt:
+                front_text_parts.append(f"--- TABLE OF CONTENTS ---\n{toc_txt[:6000]}")
+                for ln in toc_txt.splitlines():
+                    ln_c = ln.strip(' •-\t')
+                    if len(ln_c) >= 3:
+                        outline_entries.append({
+                            'section': '',
+                            'title': ln_c[:300],
+                            'authors': '',
+                            'page': '',
+                            'summary': '',
+                        })
+            if fm_txt:
+                front_text_parts.append(f"--- FRONT MATTER ---\n{fm_txt[:6000]}")
+            elif ch_txt:
+                front_text_parts.append(f"--- OPENING PAGES ---\n{ch_txt[:5000]}")
+        except Exception:
+            pass
+
+    front_text = '\n\n'.join(front_text_parts)[:15000]
+    heuristic_entries = proc_block_entries if proc_block_entries else (_parse_magazine_toc_from_front_text_heuristics(front_text) if front_text else [])
+    return {
+        'outline_entries': outline_entries,
+        'heuristic_entries': heuristic_entries,
+        'front_text': front_text,
+        'toc_images': toc_images,
+    }
+
+
+_TOC_SECTION_HEADERS = {
+    'NOVELLA', 'NOVELLAS', 'NOVELETTE', 'NOVELETTES', 'SHORT STORY', 'SHORT STORIES',
+    'FICTION', 'STORIES', 'POETRY', 'POEM', 'POEMS', 'REFLECTIONS', 'DEPARTMENTS',
+    'FEATURES', 'ARTICLES', 'COLUMNS', 'REVIEWS', 'BOOK REVIEWS', 'EDITORIAL',
+    'ON BOOKS', 'NEXT ISSUE', 'SCIENCE', 'FACT', 'SERIAL', 'REGULAR FEATURES',
+}
+
+
+def _parse_magazine_toc_from_front_text_heuristics(front_text: str) -> List[Dict[str, str]]:
+    """
+    Deterministic regex parser for magazine Table of Contents pages (such as Asimov's Science Fiction,
+    Analog, F&SF, Make, PC Magazine, etc.) when dotted leaders or leading/trailing page numbers are present
+    in the PDF/EPUB front-matter text layer:
+      - Handles `<page> <Title> . . . . . <Author>` (e.g. `62 A Thousand Nights Till Morning . . . . Will McIntosh`)
+      - Handles `<Title> . . . . . <page>` or `<Title> — <Author> . . . <page>`
+      - Tracks section headings (`NOVELLAS`, `NOVELETTES`, `SHORT STORIES`, `POETRY`, `DEPARTMENTS`, `FEATURES`, etc.)
+    """
+    if not front_text:
+        return []
+    entries: List[Dict[str, str]] = []
+    seen_keys: set = set()
+    cur_section = ''
+
+    raw_lines = [ln.strip() for ln in front_text.splitlines()]
+    # Join broken 2-line dotted-leader entries (where line N has no dots/page and line N+1 starts with words + `. . .`)
+    merged_lines: List[str] = []
+    i = 0
+    while i < len(raw_lines):
+        ln = raw_lines[i]
+        if not ln or ln.startswith('--- PAGE '):
+            i += 1
+            continue
+        up_ln = ln.upper().strip(' :')
+        if up_ln in _TOC_SECTION_HEADERS:
+            merged_lines.append(ln)
+            i += 1
+            continue
+        if (
+            i + 1 < len(raw_lines)
+            and re.match(r'^\d{1,3}\s+[A-Z]', ln)
+            and '. .' not in ln
+            and '...' not in ln
+            and ('. .' in raw_lines[i + 1] or '...' in raw_lines[i + 1])
+            and not re.match(r'^\d{1,3}\s+', raw_lines[i + 1])
+        ):
+            merged_lines.append(f"{ln} {raw_lines[i + 1]}")
+            i += 2
+            continue
+        merged_lines.append(ln)
+        i += 1
+
+    for ln in merged_lines:
+        up = ln.upper().strip(' :•-')
+        if up in _TOC_SECTION_HEADERS:
+            cur_section = up.title()
+            continue
+
+        # Pattern 1: `<Page> <Title> . . . . . <Author>` (Asimov's / Analog / F&SF style)
+        m1 = re.match(
+            r'^(\d{1,3})\s+(.{2,140}?)\s*(?:\.\s*){3,}\s*([A-Z][A-Za-z.\'\-\s,&]{2,70})$',
+            ln,
+        )
+        if m1:
+            pg, t_raw, a_raw = m1.group(1), m1.group(2).strip(' .•-'), m1.group(3).strip(' .')
+            if len(t_raw) >= 2 and t_raw.lower() not in ('next issue', 'cover art'):
+                norm_a = format_normalized_authors_str(a_raw)
+                if norm_a and norm_a != 'Unknown Author':
+                    a_raw = norm_a
+                dk = (t_raw.lower(), pg)
+                if dk not in seen_keys:
+                    seen_keys.add(dk)
+                    entries.append({
+                        'section': cur_section,
+                        'title': t_raw[:300],
+                        'authors': a_raw[:250],
+                        'page': pg,
+                        'summary': '',
+                    })
+                continue
+
+        # Pattern 2: `<Title> . . . . . <Page>` (with optional `by <Author>` inside Title)
+        m2 = re.match(
+            r'^([A-Z0-9"\'“].{3,140}?)\s*(?:\.\s*){3,}\s*(\d{1,3})$',
+            ln,
+        )
+        if m2:
+            t_raw, pg = m2.group(1).strip(' .•-'), m2.group(2)
+            a_raw = ''
+            m_by = re.match(r'^(.{3,120}?)\s+(?:by|—|–)\s+([A-Z][A-Za-z.\'\-\s,&]{3,70})$', t_raw, flags=re.I)
+            if m_by:
+                t_raw = m_by.group(1).strip(' "“”\'')
+                a_raw = m_by.group(2).strip()
+            dk = (t_raw.lower(), pg)
+            if len(t_raw) >= 3 and dk not in seen_keys:
+                seen_keys.add(dk)
+                entries.append({
+                    'section': cur_section,
+                    'title': t_raw[:300],
+                    'authors': a_raw[:250],
+                    'page': pg,
+                    'summary': '',
+                })
+    return entries
+
+
+def _parse_magazine_toc_ai_json(raw_text: str) -> Dict[str, Any]:
+    """
+    Parse Gemini JSON output for `_MAG_TOC_AI_PROMPT` into:
+      `{'issue_overview': str, 'issue_label': str, 'toc_entries': List[Dict[str, str]]}`
+    """
+    if not raw_text:
+        return {'issue_overview': '', 'issue_label': '', 'toc_entries': []}
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r'^```(?:json)?\s*', '', cleaned, flags=re.I)
+    cleaned = re.sub(r'\s*```$', '', cleaned)
+    m = re.search(r'\{.*\}', cleaned, flags=re.S)
+    if m:
+        cleaned = m.group(0)
+    data = None
+    try:
+        data = json.loads(cleaned)
+    except Exception:
+        # Try repairing truncated JSON array if maxOutputTokens cut off the last entry
+        last_brace = cleaned.rfind('}')
+        if last_brace > 0 and '"toc_entries"' in cleaned:
+            for suffix in (']}', '}]}'):
+                try:
+                    data = json.loads(cleaned[:last_brace + 1] + suffix)
+                    break
+                except Exception:
+                    continue
+    if not isinstance(data, dict):
+        return {'issue_overview': '', 'issue_label': '', 'toc_entries': []}
+
+    overview = _strip_html(str(data.get('issue_overview') or '')).strip()
+    issue_lbl = _strip_html(str(data.get('issue_label') or '')).strip()
+    if issue_lbl.lower() in ('null', 'none', 'n/a'):
+        issue_lbl = ''
+    raw_entries = data.get('toc_entries') or data.get('articles') or data.get('contents') or []
+    entries: List[Dict[str, str]] = []
+    seen_keys = set()
+    if isinstance(raw_entries, list):
+        for ent in raw_entries:
+            if not isinstance(ent, dict):
+                continue
+            t_val = _strip_html(str(ent.get('title') or ent.get('article_title') or '')).strip()
+            if not t_val or len(t_val) < 2 or t_val.lower() in ('null', 'none', 'contents', 'table of contents', 'cover'):
+                continue
+            sec_val = _strip_html(str(ent.get('section') or '')).strip()
+            if sec_val.lower() in ('null', 'none'):
+                sec_val = ''
+            raw_auth = ent.get('authors') or ent.get('author') or ''
+            if isinstance(raw_auth, list):
+                auth_val = ', '.join(_strip_html(str(a)).strip() for a in raw_auth if str(a or '').strip())
+            else:
+                auth_val = _strip_html(str(raw_auth)).strip()
+            if auth_val.lower() in ('null', 'none', 'unknown', 'n/a'):
+                auth_val = ''
+            auth_val = re.sub(r'^by\s+', '', auth_val, flags=re.I).strip()
+            # If author is still empty and title ends with " by First Last", split it cleanly
+            if not auth_val:
+                m_by_t = re.match(r'^(.{3,180}?)\s+by\s+([A-Z][A-Za-z.\'\-\s,&]{3,80})$', t_val)
+                if m_by_t:
+                    t_val = m_by_t.group(1).strip(' "“”\'')
+                    auth_val = m_by_t.group(2).strip()
+            if auth_val:
+                norm_a = format_normalized_authors_str(auth_val)
+                if norm_a and norm_a != 'Unknown Author':
+                    auth_val = norm_a
+            pg_val = _strip_html(str(ent.get('page') or ent.get('page_number') or '')).strip()
+            if pg_val.lower() in ('null', 'none', 'n/a'):
+                pg_val = ''
+            sum_val = _strip_html(str(ent.get('summary') or ent.get('subtitle') or '')).strip()
+            if sum_val.lower() in ('null', 'none', 'n/a'):
+                sum_val = ''
+            dedup_k = (t_val.lower(), pg_val)
+            if dedup_k in seen_keys:
+                continue
+            seen_keys.add(dedup_k)
+            entries.append({
+                'section': sec_val[:250],
+                'title': t_val[:500],
+                'authors': auth_val[:500],
+                'page': pg_val[:60],
+                'summary': sum_val[:800],
+            })
+    return {
+        'issue_overview': overview,
+        'issue_label': issue_lbl,
+        'toc_entries': entries,
+    }
+
+
+def _format_magazine_synopsis_with_toc(
+    series_title: str,
+    issue_title: str,
+    pub_year: Optional[int],
+    issue_overview: str,
+    toc_entries: List[Dict[str, str]],
+) -> str:
+    """
+    Build a clean, searchable synopsis string for `CatalogItem.description` combining
+    the issue/book overview and bulleted Table of Contents entries (articles, papers, stories, chapters).
+    """
+    header_parts: List[str] = []
+    if issue_overview and len(issue_overview) >= 15:
+        clean_ov = issue_overview.strip()
+        if "\n\nTable of Contents:" in clean_ov:
+            clean_ov = clean_ov.split("\n\nTable of Contents:", 1)[0].strip()
+        header_parts.append(clean_ov)
+    else:
+        yr_s = f" ({pub_year})" if pub_year else ""
+        header_parts.append(f"{issue_title or series_title}{yr_s} — Table of Contents ({len(toc_entries)} papers/articles):")
+
+    bullet_lines: List[str] = []
+    for ent in toc_entries[:45]:
+        t = (ent.get('title') or '').strip()
+        if not t:
+            continue
+        sec = (ent.get('section') or '').strip()
+        auth = (ent.get('authors') or '').strip()
+        pg = (ent.get('page') or '').strip()
+        sm = (ent.get('summary') or '').strip()
+
+        line = f"• {f'[{sec}] ' if sec else ''}{t}"
+        if auth:
+            line += f" — by {auth}"
+        if pg:
+            line += f" (p. {pg})" if not pg.lower().startswith('p') else f" ({pg})"
+        if sm and sm.lower() != t.lower():
+            line += f": {sm}"
+        bullet_lines.append(line)
+
+    if bullet_lines:
+        header_parts.append("Table of Contents:\n" + "\n".join(bullet_lines))
+    return "\n\n".join(header_parts)[:4000]
+
+
+def _save_periodical_toc_to_db(
+    item: CatalogItem,
+    file_path: str,
+    series_title: str,
+    pub_year: Optional[int],
+    issue_overview: str,
+    toc_entries: List[Dict[str, str]],
+    extract_method: str = 'ai',
+) -> int:
+    """
+    Save `toc_entries` into `catalog_periodical_toc` (replacing prior rows for `item.id`)
+    AND update `item.description` (and `processed_files.updated_metadata_json`) with the formatted
+    Table of Contents synopsis so it is searchable both via `catalog_periodical_toc` and card descriptions.
+    """
+    if not item or not toc_entries:
+        return 0
+    _ensure_periodical_toc_table()
+    saved_count = 0
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute("DELETE FROM catalog_periodical_toc WHERE catalog_item_id = %s", [str(item.id)])
+            for idx, ent in enumerate(toc_entries, start=1):
+                art_title = (ent.get('title') or '').strip()
+                if not art_title:
+                    continue
+                cur.execute(
+                    """
+                    INSERT INTO catalog_periodical_toc (
+                        catalog_item_id, file_path, series_title, issue_title, pub_year,
+                        entry_order, section, article_title, article_authors, page_number,
+                        summary, extract_method
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    [
+                        str(item.id),
+                        (file_path or '')[:1000],
+                        (series_title or item.authors or '')[:250],
+                        (item.title or '')[:500],
+                        int(pub_year) if pub_year else (item.pub_date.year if item.pub_date else None),
+                        idx,
+                        (ent.get('section') or '')[:250],
+                        art_title[:1000],
+                        (ent.get('authors') or '')[:500],
+                        (ent.get('page') or '')[:60],
+                        (ent.get('summary') or '')[:2000],
+                        (extract_method or 'ai')[:60],
+                    ],
+                )
+                saved_count += 1
+    except Exception:
+        pass
+
+    new_desc = _format_magazine_synopsis_with_toc(
+        series_title=series_title or item.authors or 'Periodical',
+        issue_title=item.title or '',
+        pub_year=pub_year or (item.pub_date.year if item.pub_date else None),
+        issue_overview=issue_overview,
+        toc_entries=toc_entries,
+    )
+    if new_desc:
+        item.description = new_desc
+        item.save(update_fields=['description', 'updated_at'])
+        # Also mirror description to processed_files if present
+        try:
+            db_path = _get_scanner_db_path()
+            if file_path and (is_postgres_scanner_enabled() or db_path.exists()):
+                conn = connect_scanner_db(db_path, timeout=8.0)
+                try:
+                    row = conn.execute(
+                        "SELECT updated_metadata_json FROM processed_files WHERE file_path = ?",
+                        (file_path,),
+                    ).fetchone()
+                    if row:
+                        um = {}
+                        try:
+                            um = json.loads(row[0] or '{}')
+                        except Exception:
+                            um = {}
+                        um['description'] = new_desc
+                        um['has_toc'] = True
+                        um['toc_count'] = saved_count
+                        conn.execute(
+                            "UPDATE processed_files SET updated_metadata_json = ? WHERE file_path = ?",
+                            (json.dumps(um, ensure_ascii=False), file_path),
+                        )
+                        conn.commit()
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+    return saved_count
+
+
+def extract_periodical_toc_for_item(
+    item_or_id: Any,
+    use_ai: bool = True,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """
+    On-demand Magazine Table of Contents extraction for a single `CatalogItem` (called when the user
+    clicks `📑 AI Extract Table of Contents` inside View Details or on a magazine card):
+      1. If `catalog_periodical_toc` already has rows for this item and `force_refresh=False`, returns them immediately.
+      2. Inspects front matter (PDF outline + pages 1..14 text + rendered Contents page images for scanned PDFs).
+      3. Invokes Gemini (`gemini-3.5-flash-lite`) when `use_ai=True` to extract structured TOC entries and an issue overview.
+      4. Falls back to embedded PDF/EPUB outline bookmarks if AI is disabled or unavailable.
+      5. Saves rows to `catalog_periodical_toc` and updates `CatalogItem.description`.
+    """
+    from .models import compute_periodical_series_from_path
+
+    item = item_or_id if isinstance(item_or_id, CatalogItem) else resolve_catalog_item_by_id_or_fallback(item_or_id)
+    if not item:
+        return {'ok': False, 'error': f'CatalogItem not found: {item_or_id}'}
+
+    if not force_refresh:
+        existing_toc = get_periodical_toc_for_item(item.id)
+        if existing_toc:
+            return {
+                'ok': True,
+                'item_id': str(item.id),
+                'title': item.title,
+                'description': item.description or '',
+                'toc_entries': existing_toc,
+                'toc_count': len(existing_toc),
+                'extract_method': existing_toc[0].get('extract_method') or 'cached',
+                'cached': True,
+            }
+
+    files_list = list(item.files.all())
+    target_fl: Optional[FileLocation] = None
+    phys_path: Optional[Path] = None
+    for fl in files_list:
+        p = _resolve_physical_file_path(fl.file_path)
+        if p and p.exists() and p.suffix.lower() in ('.pdf', '.epub'):
+            target_fl = fl
+            phys_path = p
+            break
+    if not target_fl or not phys_path:
+        for fl in files_list:
+            p = _resolve_physical_file_path(fl.file_path)
+            if p and p.exists():
+                target_fl = fl
+                phys_path = p
+                break
+
+    if not target_fl or not phys_path:
+        return {
+            'ok': False,
+            'error': 'No accessible book or periodical file found on NAS for this item.',
+            'item_id': str(item.id),
+        }
+
+    series_title = compute_periodical_series_from_path(target_fl.file_path) or item.authors or item.publisher or 'Periodicals'
+    pub_year = item.pub_date.year if item.pub_date else None
+    if not pub_year:
+        m_yr = re.search(r'/(19\d\d|20\d\d)/|\b(19[5-9]\d|20[0-2]\d)\b', target_fl.file_path or target_fl.file_name or '')
+        if m_yr:
+            pub_year = int(m_yr.group(1) or m_yr.group(2))
+
+    payload = _extract_periodical_front_matter_payload(phys_path)
+    outline_entries = payload.get('outline_entries') or []
+    heuristic_entries = payload.get('heuristic_entries') or []
+    front_text = payload.get('front_text') or ''
+    toc_images = payload.get('toc_images') or []
+
+    toc_entries: List[Dict[str, str]] = []
+    issue_overview = ''
+    extract_method = ''
+
+    # If the deterministic proceedings/collection block parser already extracted a rich, complete Table of Contents
+    # (>= 6 entries with author names and page numbers), use it directly without needing an AI call (or merge if AI adds overview)!
+    has_rich_heuristic_toc = (
+        len(heuristic_entries) >= 6
+        and sum(1 for e in heuristic_entries if e.get('authors')) >= max(3, len(heuristic_entries) // 2)
+    )
+    if has_rich_heuristic_toc:
+        toc_entries = list(heuristic_entries)
+        extract_method = 'proceedings_toc_parser'
+
+    if use_ai and not has_rich_heuristic_toc and (front_text or toc_images or outline_entries or heuristic_entries):
+        try:
+            import sys
+            base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
+            for sub in ('scanner', 'nas_scanner'):
+                cand_dir = str((base_dir / sub).resolve())
+                if os.path.isdir(cand_dir):
+                    if cand_dir in sys.path:
+                        sys.path.remove(cand_dir)
+                    sys.path.insert(0, cand_dir)
+            from epubmeta.isbn.ai_extractor import GeminiBookExtractor
+            from epubmeta.state import StateTracker
+
+            epubmeta_cfg = _load_scanner_epubmeta_config()
+            gemini_key = epubmeta_cfg.get('gemini_api_key') or os.environ.get('GEMINI_API_KEY')
+            gemini_model = epubmeta_cfg.get('gemini_model') or os.environ.get('GEMINI_MODEL') or 'gemini-3.5-flash-lite'
+            raw_max_cost = epubmeta_cfg.get('gemini_max_daily_cost_usd')
+            max_cost = float(raw_max_cost) if (raw_max_cost is not None and float(raw_max_cost) >= 1.0) else 15.0
+            tracker = StateTracker(_get_scanner_db_path())
+            ai_ext = GeminiBookExtractor(
+                api_key=gemini_key,
+                model=gemini_model,
+                state_tracker=tracker,
+                max_daily_cost_usd=max_cost,
+            )
+            # Clear any stale cooldown file left by the old $0.35 cap when today's spend is well below max_cost
+            if getattr(ai_ext, 'quota_exhausted', False) or not ai_ext.is_available:
+                try:
+                    import epubmeta.isbn.ai_extractor as _ai_mod
+                    usage_now = tracker.get_daily_ai_usage() if hasattr(tracker, 'get_daily_ai_usage') else {}
+                    if float(usage_now.get('estimated_cost_usd') or 0.0) + 0.01 < max_cost:
+                        _ai_mod._GEMINI_COOLDOWN_UNTIL = 0.0
+                        if os.path.exists('/tmp/mylibrary_provider_cooldowns.json'):
+                            os.unlink('/tmp/mylibrary_provider_cooldowns.json')
+                        ai_ext.quota_exhausted = False
+                except Exception:
+                    pass
+            if ai_ext.is_available:
+                ai_ext._check_daily_budget()
+            if ai_ext.is_available:
+                from google.genai import types
+                contents: List[Any] = [_MAG_TOC_AI_PROMPT]
+                clue_lines = [
+                    f"Magazine Series: {series_title}",
+                    f"Issue Title / Filename: {item.title} ({target_fl.file_name})",
+                ]
+                if pub_year:
+                    clue_lines.append(f"Publication Year: {pub_year}")
+                if outline_entries:
+                    outline_txt = "\n".join(
+                        f"- {e['title']}" + (f" (p. {e['page']})" if e.get('page') else "")
+                        for e in outline_entries[:50]
+                    )
+                    clue_lines.append(f"Embedded PDF/EPUB Outline Bookmarks:\n{outline_txt}")
+                contents.append("--- ISSUE CONTEXT ---\n" + "\n".join(clue_lines) + "\n--- END CONTEXT ---")
+                if front_text:
+                    contents.append(f"--- FRONT-MATTER TEXT ---\n{front_text[:14000]}\n--- END TEXT ---")
+                for img_b in toc_images[:2]:
+                    contents.append(types.Part.from_bytes(data=img_b, mime_type="image/png"))
+
+                client = ai_ext._get_client()
+                config = types.GenerateContentConfig(
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+                )
+                last_ai_err = None
+                cand_models = list(dict.fromkeys([ai_ext.model, 'gemini-3.5-flash-lite', 'gemini-3.5-flash']))
+                for cand_m in cand_models:
+                    try:
+                        resp = client.models.generate_content(
+                            model=cand_m,
+                            contents=contents,
+                            config=config,
+                        )
+                        ai_ext._record_call_usage(resp, fallback_chars=len(front_text[:14000]) if front_text else 3500)
+                        parsed_ai = _parse_magazine_toc_ai_json(resp.text or '')
+                        if parsed_ai.get('toc_entries'):
+                            toc_entries = parsed_ai['toc_entries']
+                            issue_overview = parsed_ai.get('issue_overview') or ''
+                            extract_method = 'gemini_ai_vision' if toc_images else f'gemini_ai_text ({cand_m})'
+                            last_ai_err = None
+                            break
+                    except Exception as m_err:
+                        last_ai_err = m_err
+                        if '429' in str(m_err) or 'RESOURCE_EXHAUSTED' in str(m_err) or '404' in str(m_err):
+                            continue
+                        break
+                if last_ai_err and not toc_entries and not heuristic_entries and not outline_entries:
+                    raise last_ai_err
+        except Exception as ai_err:
+            if not heuristic_entries and not outline_entries:
+                return {'ok': False, 'error': f'AI TOC extraction failed: {ai_err}', 'item_id': str(item.id)}
+
+    if not toc_entries and heuristic_entries:
+        toc_entries = heuristic_entries
+        extract_method = 'front_text_parser'
+    if not toc_entries and outline_entries:
+        toc_entries = outline_entries
+        extract_method = 'pdf_outline'
+
+    if not toc_entries:
+        return {
+            'ok': False,
+            'error': 'Could not detect a Table of Contents in the front pages of this periodical.',
+            'item_id': str(item.id),
+        }
+
+    existing_desc = (item.description or '').strip()
+    if (
+        not issue_overview
+        and existing_desc
+        and not existing_desc.startswith('Moved directly to ')
+        and ' — Table of Contents (' not in existing_desc
+        and 'Periodical Issue (' not in existing_desc
+    ):
+        issue_overview = existing_desc.split('\n\nTable of Contents:', 1)[0].strip()
+
+    saved_cnt = _save_periodical_toc_to_db(
+        item=item,
+        file_path=target_fl.file_path or '',
+        series_title=series_title,
+        pub_year=pub_year,
+        issue_overview=issue_overview,
+        toc_entries=toc_entries,
+        extract_method=extract_method or 'ai',
+    )
+    item.refresh_from_db()
+    return {
+        'ok': True,
+        'item_id': str(item.id),
+        'title': item.title,
+        'authors': item.authors,
+        'description': item.description or '',
+        'toc_entries': get_periodical_toc_for_item(item.id),
+        'toc_count': saved_cnt,
+        'extract_method': extract_method or 'ai',
+        'message': f"Extracted {saved_cnt} Table of Contents articles for '{item.title}'.",
+    }
+
+
+def _save_mag_toc_batch_state(st: Dict[str, Any]) -> None:
+    try:
+        _MAG_TOC_BATCH_STATE_FILE.write_text(json.dumps(st, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+
+
+_MAG_TOC_SKIPPED_IDS_FILE = Path('/tmp/mylibrary_mag_toc_skipped_ids.json')
+
+
+def _load_mag_toc_skipped_ids() -> set:
+    try:
+        if _MAG_TOC_SKIPPED_IDS_FILE.exists():
+            data = json.loads(_MAG_TOC_SKIPPED_IDS_FILE.read_text(encoding='utf-8'))
+            if isinstance(data, list):
+                return set(str(x) for x in data if x)
+    except Exception:
+        pass
+    return set()
+
+
+def _save_mag_toc_skipped_ids(skipped_ids: set) -> None:
+    try:
+        _MAG_TOC_SKIPPED_IDS_FILE.write_text(
+            json.dumps(sorted(list(skipped_ids)), ensure_ascii=False),
+            encoding='utf-8',
+        )
+    except Exception:
+        pass
+
+
+def _load_mag_toc_batch_state(folder_filter: str = '', series_filter: str = '') -> Dict[str, Any]:
+    cur = dict(_MAG_TOC_BATCH_STATE)
+    try:
+        if _MAG_TOC_BATCH_STATE_FILE.exists():
+            loaded = json.loads(_MAG_TOC_BATCH_STATE_FILE.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                cur.update(loaded)
+    except Exception:
+        pass
+    eff_folder = folder_filter or cur.get('folder_filter') or ''
+    eff_series = series_filter or cur.get('series_filter') or ''
+    counts = get_periodical_toc_counts(folder_filter=eff_folder, series_filter=eff_series)
+    cur['items_with_toc'] = counts.get('items_with_toc', 0)
+    cur['total_articles_in_db'] = counts.get('total_articles', 0)
+    return cur
+
+
+def start_or_get_magazine_toc_batch(
+    action: str = 'status',
+    limit: int = 100,
+    folder_filter: str = 'Periodicals',
+    series_filter: str = '',
+    search_query: str = '',
+    only_missing_toc: bool = True,
+    use_batch_api: bool = True,
+    vx_unlocked: bool = False,
+) -> Dict[str, Any]:
+    """
+    Start, poll, or stop the user-triggered Batch AI Magazine Table of Contents extraction job.
+    Uses Gemini Batch API (`client.batches.create` at 50% batch discount) with automatic fallback
+    to paced `generate_content` (`batch_mode=True` half-price budget tracking) when needed.
+    """
+    import datetime as _dt
+    import subprocess
+    import sys
+
+    act = (action or 'status').strip().lower()
+    cur_state = _load_mag_toc_batch_state(folder_filter=folder_filter, series_filter=series_filter)
+
+    if act == 'stop':
+        try:
+            _MAG_TOC_BATCH_STOP_FILE.write_text('1', encoding='utf-8')
+        except Exception:
+            pass
+        cur_state['stop_requested'] = True
+        _MAG_TOC_BATCH_STATE.update(cur_state)
+        _save_mag_toc_batch_state(cur_state)
+        return cur_state
+
+    if act in ('start', 'run', 'restart'):
+        if cur_state.get('running') and act != 'restart':
+            is_fresh = False
+            try:
+                if _MAG_TOC_BATCH_STATE_FILE.exists():
+                    age_s = time.time() - _MAG_TOC_BATCH_STATE_FILE.stat().st_mtime
+                    is_fresh = age_s < 90.0
+            except Exception:
+                is_fresh = False
+            if is_fresh:
+                return cur_state
+        try:
+            if _MAG_TOC_BATCH_STOP_FILE.exists():
+                _MAG_TOC_BATCH_STOP_FILE.unlink()
+        except Exception:
+            pass
+
+        scope_desc = f"publication '{series_filter}'" if series_filter else (folder_filter or 'Periodicals')
+        init_state: Dict[str, Any] = {
+            'ok': True,
+            'running': True,
+            'finished': False,
+            'stop_requested': False,
+            'use_batch_api': bool(use_batch_api),
+            'only_missing_toc': bool(only_missing_toc),
+            'folder_filter': folder_filter or 'Periodicals',
+            'series_filter': series_filter or '',
+            'search_query': search_query or '',
+            'limit': int(limit or 0),
+            'started_at': _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            'finished_at': '',
+            'candidates_total': 0,
+            'checked': 0,
+            'extracted_count': 0,
+            'articles_saved_count': 0,
+            'batch_api_jobs_count': 0,
+            'skipped_count': 0,
+            'current_item': f"Scanning magazines in {scope_desc} for Batch AI TOC Extraction...",
+            'recent_items': [],
+            'error': '',
+        }
+        _MAG_TOC_BATCH_STATE.update(init_state)
+        _save_mag_toc_batch_state(init_state)
+
+        base_dir_abs = str(Path(getattr(settings, 'BASE_DIR', '.')).resolve())
+        cmd_code = "\n".join([
+            "import os, datetime as _dt, django",
+            "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings')",
+            "django.setup()",
+            "from catalog.opds import run_magazine_toc_batch, _load_mag_toc_batch_state, _save_mag_toc_batch_state",
+            "try:",
+            f"    run_magazine_toc_batch(limit={int(limit or 0)!r}, folder_filter={str(folder_filter or 'Periodicals')!r}, series_filter={str(series_filter or '')!r}, search_query={str(search_query or '')!r}, only_missing_toc={bool(only_missing_toc)!r}, use_batch_api={bool(use_batch_api)!r}, vx_unlocked={bool(vx_unlocked)!r})",
+            "except Exception as exc:",
+            "    st = _load_mag_toc_batch_state()",
+            "    st['error'] = str(exc); st['running'] = False; st['finished'] = True",
+            "    st['finished_at'] = _dt.datetime.now(_dt.timezone.utc).isoformat()",
+            "    _save_mag_toc_batch_state(st)",
+        ])
+        subprocess.Popen(
+            [sys.executable, '-c', cmd_code],
+            cwd=base_dir_abs,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != 'nt'),
+        )
+        return _load_mag_toc_batch_state(folder_filter=folder_filter, series_filter=series_filter)
+
+    return cur_state
+
+
+def run_magazine_toc_batch(
+    limit: int = 100,
+    folder_filter: str = 'Periodicals',
+    series_filter: str = '',
+    search_query: str = '',
+    only_missing_toc: bool = True,
+    use_batch_api: bool = True,
+    vx_unlocked: bool = False,
+) -> Dict[str, Any]:
+    """
+    Detached worker that extracts Tables of Contents across a batch of magazines (`MAGAZINE` items),
+    submitting requests in chunks via the Gemini Batch API (`client.batches.create` at 50% batch discount)
+    when `use_batch_api=True` and polling until completion (or falling back cleanly to synchronous
+    `generate_content` with `batch_mode=True` half-price budget tracking if an item requires immediate vision
+    or if the Batch API endpoint returns an error).
+    Stores structured rows in `catalog_periodical_toc` and updates `CatalogItem.description`.
+    """
+    import datetime as _dt
+    import sys
+    from django.db import connection
+    from django.db.models import Q
+    from .models import compute_periodical_series_from_path
+
+    _ensure_periodical_toc_table()
+    state = _load_mag_toc_batch_state(folder_filter=folder_filter, series_filter=series_filter)
+    state['running'] = True
+    state['finished'] = False
+    _MAG_TOC_BATCH_STATE.update(state)
+    _save_mag_toc_batch_state(state)
+
+    # 1. Build candidate queryset of magazines matching folder_filter / series_filter / search_query
+    qs = CatalogItem.objects.filter(item_type='MAGAZINE')
+    if series_filter:
+        sf = series_filter.strip()
+        if folder_filter and folder_filter.strip().lower() == 'archive-x' and vx_unlocked:
+            qs = qs.filter(files__file_path__istartswith=f'/xAdult/{sf}/')
+        else:
+            qs = qs.filter(
+                Q(files__file_path__istartswith=f'/periodicals/{sf}/')
+                | Q(authors__iexact=sf)
+            )
+    elif folder_filter and folder_filter.strip().lower() == 'archive-x' and vx_unlocked:
+        qs = qs.filter(files__file_path__startswith='/xAdult/')
+    # Note: When folder_filter is 'Periodicals' and no series_filter is set, `item_type='MAGAZINE'`
+    # already identifies all periodicals via the indexed `item_type` column without needing a 234K-row FileLocation JOIN!
+
+    if search_query:
+        for tok in search_query.strip().split():
+            if tok and not tok.startswith('-'):
+                qs = qs.filter(Q(title__icontains=tok) | Q(authors__icontains=tok) | Q(files__file_name__icontains=tok))
+
+    skipped_id_set = _load_mag_toc_skipped_ids() if only_missing_toc else set()
+    if only_missing_toc:
+        with connection.cursor() as cur:
+            cur.execute("SELECT DISTINCT catalog_item_id FROM catalog_periodical_toc")
+            existing_toc_ids = [r[0] for r in cur.fetchall() if r and r[0]]
+        if existing_toc_ids:
+            qs = qs.exclude(id__in=existing_toc_ids)
+        if skipped_id_set:
+            qs = qs.exclude(id__in=list(skipped_id_set))
+
+    # Prioritize magazines that have already been processed/enriched in `processed_files` first!
+    processed_mag_ids: List[Any] = []
+    try:
+        db_p = _get_scanner_db_path()
+        if is_postgres_scanner_enabled() or db_p.exists():
+            conn_pf = connect_scanner_db(db_p, timeout=8.0)
+            try:
+                cur_pf = conn_pf.cursor()
+                if series_filter:
+                    sf_like = f"/periodicals/{series_filter.strip()}/%"
+                    cur_pf.execute(
+                        "SELECT file_path, title FROM processed_files WHERE file_path ILIKE ? LIMIT 2500",
+                        (sf_like,),
+                    )
+                else:
+                    cur_pf.execute(
+                        "SELECT file_path, title FROM processed_files WHERE file_path LIKE '/periodicals/%' OR file_path LIKE '/xAdult/%' LIMIT 2500"
+                    )
+                pf_rows = cur_pf.fetchall()
+            finally:
+                conn_pf.close()
+            if pf_rows:
+                existing_set = set(str(x) for x in (existing_toc_ids if only_missing_toc else []))
+                pf_titles: List[str] = []
+                for r_fp, r_t in pf_rows:
+                    if r_t and str(r_t).strip():
+                        pf_titles.append(str(r_t).strip())
+                    if r_fp:
+                        st = re.sub(r'\s+', ' ', re.sub(r'[-_\.]+', ' ', Path(os.path.basename(str(r_fp))).stem)).strip()
+                        if st:
+                            pf_titles.append(st)
+                pf_titles = list(dict.fromkeys(pf_titles))
+                raw_pf_ids = list(
+                    CatalogItem.objects.filter(item_type='MAGAZINE', title__in=pf_titles)
+                    .values_list('id', flat=True)
+                )
+                for r_cid in raw_pf_ids:
+                    if r_cid and str(r_cid) not in existing_set and str(r_cid) not in skipped_id_set:
+                        processed_mag_ids.append(r_cid)
+    except Exception:
+        processed_mag_ids = []
+
+    qs = qs.distinct().order_by('-pub_date', 'title')
+    total_remaining_before = qs.count() if series_filter else max(len(processed_mag_ids), int(limit or 100))
+    fetch_cap = int(limit) if (limit and limit > 0) else 2500
+    candidate_ids: List[Any] = []
+    seen_cands: set = set()
+    for pid in processed_mag_ids:
+        s_pid = str(pid)
+        if s_pid not in seen_cands:
+            seen_cands.add(s_pid)
+            candidate_ids.append(pid)
+            if len(candidate_ids) >= fetch_cap:
+                break
+    if len(candidate_ids) < fetch_cap:
+        rem_cap = fetch_cap - len(candidate_ids)
+        extra_qs = qs.exclude(id__in=list(seen_cands)) if seen_cands else qs
+        for eid in extra_qs.values_list('id', flat=True)[:rem_cap]:
+            s_eid = str(eid)
+            if s_eid not in seen_cands:
+                seen_cands.add(s_eid)
+                candidate_ids.append(eid)
+
+    state['candidates_total'] = len(candidate_ids)
+    state['remaining_without_toc'] = max(0, total_remaining_before - len(candidate_ids))
+    if not candidate_ids:
+        state['remaining_without_toc'] = 0
+        state['running'] = False
+        state['finished'] = True
+        state['finished_at'] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        state['current_item'] = 'All matching magazines in this view already have extracted Tables of Contents!'
+        _MAG_TOC_BATCH_STATE.update(state)
+        _save_mag_toc_batch_state(state)
+        return state
+
+    state['current_item'] = f"Preparing {len(candidate_ids)} magazine(s) for Batch AI TOC Extraction..."
+    _MAG_TOC_BATCH_STATE.update(state)
+    _save_mag_toc_batch_state(state)
+
+    base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
+    for sub in ('scanner', 'nas_scanner'):
+        cand_dir = str((base_dir / sub).resolve())
+        if os.path.isdir(cand_dir):
+            if cand_dir in sys.path:
+                sys.path.remove(cand_dir)
+            sys.path.insert(0, cand_dir)
+
+    from epubmeta.isbn.ai_extractor import GeminiBookExtractor
+    from epubmeta.state import StateTracker
+    from google.genai import types
+
+    epubmeta_cfg = _load_scanner_epubmeta_config()
+    gemini_key = epubmeta_cfg.get('gemini_api_key') or os.environ.get('GEMINI_API_KEY')
+    gemini_model = epubmeta_cfg.get('gemini_model') or os.environ.get('GEMINI_MODEL') or 'gemini-3.5-flash-lite'
+    raw_max_cost = epubmeta_cfg.get('gemini_max_daily_cost_usd')
+    max_cost = float(raw_max_cost) if (raw_max_cost is not None and float(raw_max_cost) >= 1.0) else 15.0
+    tracker = StateTracker(_get_scanner_db_path())
+    ai_ext = GeminiBookExtractor(
+        api_key=gemini_key,
+        model=gemini_model,
+        state_tracker=tracker,
+        max_daily_cost_usd=max_cost,
+        batch_mode=True,  # 50% Batch API pricing
+    )
+    if getattr(ai_ext, 'quota_exhausted', False) or not ai_ext.is_available:
+        try:
+            import epubmeta.isbn.ai_extractor as _ai_mod
+            usage_now = tracker.get_daily_ai_usage() if hasattr(tracker, 'get_daily_ai_usage') else {}
+            if float(usage_now.get('estimated_cost_usd') or 0.0) + 0.01 < max_cost:
+                _ai_mod._GEMINI_COOLDOWN_UNTIL = 0.0
+                if os.path.exists('/tmp/mylibrary_provider_cooldowns.json'):
+                    os.unlink('/tmp/mylibrary_provider_cooldowns.json')
+                ai_ext.quota_exhausted = False
+        except Exception:
+            pass
+
+    # Process in chunks of 20 magazines so progress updates frequently and Batch API jobs complete quickly
+    chunk_size = 20
+    for c_start in range(0, len(candidate_ids), chunk_size):
+        if _MAG_TOC_BATCH_STOP_FILE.exists():
+            state['stop_requested'] = True
+            state['current_item'] = 'Stopped by user.'
+            break
+
+        chunk_uuids = candidate_ids[c_start:c_start + chunk_size]
+        items_by_id = {
+            str(it.id): it
+            for it in CatalogItem.objects.prefetch_related('files').filter(id__in=chunk_uuids)
+        }
+
+        prepared_batch: List[Dict[str, Any]] = []
+        for cid_u in chunk_uuids:
+            if _MAG_TOC_BATCH_STOP_FILE.exists():
+                break
+            it = items_by_id.get(str(cid_u))
+            if not it:
+                continue
+            state['checked'] = int(state.get('checked') or 0) + 1
+            state['current_item'] = f"Inspecting front pages ({state['checked']}/{state['candidates_total']}): {it.title}"
+            _MAG_TOC_BATCH_STATE.update(state)
+            _save_mag_toc_batch_state(state)
+
+            target_fl = None
+            phys_p = None
+            for fl in it.files.all():
+                p = _resolve_physical_file_path(fl.file_path)
+                if p and p.exists() and p.suffix.lower() in ('.pdf', '.epub'):
+                    target_fl = fl
+                    phys_p = p
+                    break
+            if not target_fl or not phys_p:
+                state['skipped_count'] = int(state.get('skipped_count') or 0) + 1
+                skipped_id_set.add(str(it.id))
+                _save_mag_toc_skipped_ids(skipped_id_set)
+                continue
+
+            series_t = compute_periodical_series_from_path(target_fl.file_path) or it.authors or it.publisher or 'Periodicals'
+            pub_yr = it.pub_date.year if it.pub_date else None
+            if not pub_yr:
+                m_yr = re.search(r'/(19\d\d|20\d\d)/|\b(19[5-9]\d|20[0-2]\d)\b', target_fl.file_path or target_fl.file_name or '')
+                if m_yr:
+                    pub_yr = int(m_yr.group(1) or m_yr.group(2))
+
+            payload = _extract_periodical_front_matter_payload(phys_p)
+            outline_entries = payload.get('outline_entries') or []
+            heuristic_entries = payload.get('heuristic_entries') or []
+            front_text = payload.get('front_text') or ''
+            toc_images = payload.get('toc_images') or []
+
+            if not front_text and not toc_images and not outline_entries and not heuristic_entries:
+                state['skipped_count'] = int(state.get('skipped_count') or 0) + 1
+                skipped_id_set.add(str(it.id))
+                _save_mag_toc_skipped_ids(skipped_id_set)
+                continue
+
+            clue_lines = [
+                f"Magazine Series: {series_t}",
+                f"Issue Title / Filename: {it.title} ({target_fl.file_name})",
+            ]
+            if pub_yr:
+                clue_lines.append(f"Publication Year: {pub_yr}")
+            if outline_entries:
+                outline_txt = "\n".join(
+                    f"- {e['title']}" + (f" (p. {e['page']})" if e.get('page') else "")
+                    for e in outline_entries[:50]
+                )
+                clue_lines.append(f"Embedded PDF/EPUB Outline Bookmarks:\n{outline_txt}")
+
+            prompt_parts: List[Any] = [
+                _MAG_TOC_AI_PROMPT,
+                "--- ISSUE CONTEXT ---\n" + "\n".join(clue_lines) + "\n--- END CONTEXT ---",
+            ]
+            if front_text:
+                prompt_parts.append(f"--- FRONT-MATTER TEXT ---\n{front_text[:13000]}\n--- END TEXT ---")
+            for img_b in toc_images[:2]:
+                prompt_parts.append(types.Part.from_bytes(data=img_b, mime_type="image/png"))
+
+            prepared_batch.append({
+                'item': it,
+                'file_loc': target_fl,
+                'series_title': series_t,
+                'pub_year': pub_yr,
+                'outline_entries': outline_entries,
+                'heuristic_entries': heuristic_entries,
+                'front_text': front_text,
+                'toc_images': toc_images,
+                'prompt_parts': prompt_parts,
+            })
+
+        if not prepared_batch or _MAG_TOC_BATCH_STOP_FILE.exists():
+            continue
+
+        # 2. Submit text-rich requests via Gemini Batch API (`client.batches.create`) when `use_batch_api=True`,
+        #    and handle any remaining or image-vision items via paced `generate_content` with half-price batch budget tracking.
+        batch_api_handled_ids: set = set()
+        text_only_entries = [e for e in prepared_batch if not e['toc_images'] and e['front_text']]
+
+        if use_batch_api and len(text_only_entries) >= 2 and ai_ext.is_available:
+            try:
+                ai_ext._check_daily_budget()
+                if ai_ext.is_available:
+                    client = ai_ext._get_client()
+                    inlined_reqs: List[types.InlinedRequest] = []
+                    for ent in text_only_entries:
+                        combined_prompt = "\n\n".join(str(p) for p in ent['prompt_parts'] if isinstance(p, str))
+                        inlined_reqs.append(
+                            types.InlinedRequest(
+                                contents=combined_prompt,
+                                metadata={'item_id': str(ent['item'].id)},
+                            )
+                        )
+                    disp_name = f"mylibrary-mag-toc-{_dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+                    state['current_item'] = f"Submitting Gemini Batch API job ({len(inlined_reqs)} magazines at 50% batch discount)..."
+                    _MAG_TOC_BATCH_STATE.update(state)
+                    _save_mag_toc_batch_state(state)
+
+                    batch_job = client.batches.create(
+                        model=ai_ext.model,
+                        src=inlined_reqs,
+                        config=types.CreateBatchJobConfig(display_name=disp_name),
+                    )
+                    job_name = batch_job.name
+                    state['batch_api_jobs_count'] = int(state.get('batch_api_jobs_count') or 0) + 1
+
+                    # Poll the Gemini Batch API job up to 75 seconds; if it completes in-window, harvest immediately!
+                    poll_deadline = time.monotonic() + 75.0
+                    job_succeeded = False
+                    while time.monotonic() < poll_deadline and not _MAG_TOC_BATCH_STOP_FILE.exists():
+                        time.sleep(3.0)
+                        bj = client.batches.get(name=job_name)
+                        st_name = getattr(bj.state, 'name', str(bj.state or ''))
+                        state['current_item'] = f"Gemini Batch API job {job_name.split('/')[-1]} ({st_name}) — {len(inlined_reqs)} magazines..."
+                        _MAG_TOC_BATCH_STATE.update(state)
+                        _save_mag_toc_batch_state(state)
+                        if 'SUCCEEDED' in st_name:
+                            inlined_resps = (
+                                bj.dest.inlined_responses
+                                if (bj.dest and bj.dest.inlined_responses)
+                                else []
+                            )
+                            for idx_r, ir in enumerate(inlined_resps):
+                                ent = text_only_entries[idx_r] if idx_r < len(text_only_entries) else None
+                                if not ent:
+                                    continue
+                                resp_obj = getattr(ir, 'response', None)
+                                raw_txt = getattr(resp_obj, 'text', None) if resp_obj else None
+                                if raw_txt:
+                                    parsed_ai = _parse_magazine_toc_ai_json(raw_txt)
+                                    toc_list = parsed_ai.get('toc_entries') or ent['outline_entries']
+                                    if toc_list:
+                                        saved_n = _save_periodical_toc_to_db(
+                                            item=ent['item'],
+                                            file_path=ent['file_loc'].file_path or '',
+                                            series_title=ent['series_title'],
+                                            pub_year=ent['pub_year'],
+                                            issue_overview=parsed_ai.get('issue_overview') or '',
+                                            toc_entries=toc_list,
+                                            extract_method='gemini_batch_api',
+                                        )
+                                        if saved_n > 0:
+                                            batch_api_handled_ids.add(str(ent['item'].id))
+                                            state['extracted_count'] = int(state.get('extracted_count') or 0) + 1
+                                            state['articles_saved_count'] = int(state.get('articles_saved_count') or 0) + saved_n
+                                            recent = list(state.get('recent_items') or [])
+                                            recent.insert(0, {
+                                                'item_id': str(ent['item'].id),
+                                                'title': ent['item'].title,
+                                                'series': ent['series_title'],
+                                                'articles_count': saved_n,
+                                                'method': 'Gemini Batch API (50% off)',
+                                                'preview': ', '.join(x['title'] for x in toc_list[:4]),
+                                            })
+                                            state['recent_items'] = recent[:30]
+                            # Record half-price batch token usage
+                            tot_in = sum(max(len(e['front_text']) // 3, 600) for e in text_only_entries)
+                            tot_out = len(text_only_entries) * 350
+                            tot_cost = (
+                                (tot_in / 1_000_000.0) * ai_ext.input_price_per_1m
+                                + (tot_out / 1_000_000.0) * ai_ext.output_price_per_1m
+                            )
+                            if tracker and hasattr(tracker, 'record_ai_usage'):
+                                tracker.record_ai_usage(
+                                    input_tokens=tot_in,
+                                    output_tokens=tot_out,
+                                    cost_usd=tot_cost,
+                                    requests_increment=len(text_only_entries),
+                                )
+                            try:
+                                client.batches.delete(name=job_name)
+                            except Exception:
+                                pass
+                            job_succeeded = True
+                            break
+                        elif any(s in st_name for s in ('FAILED', 'CANCELLED', 'EXPIRED')):
+                            break
+                    if not job_succeeded:
+                        try:
+                            client.batches.delete(name=job_name)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        # 3. Process any remaining items in the chunk (including image-scanned PDFs or if Batch API queued/timed out)
+        for ent in prepared_batch:
+            if _MAG_TOC_BATCH_STOP_FILE.exists():
+                state['stop_requested'] = True
+                break
+            it = ent['item']
+            if str(it.id) in batch_api_handled_ids:
+                continue
+
+            state['current_item'] = f"AI Extracting TOC: {it.title}"
+            _MAG_TOC_BATCH_STATE.update(state)
+            _save_mag_toc_batch_state(state)
+
+            toc_list: List[Dict[str, str]] = []
+            overview_str = ''
+            method_str = 'gemini_ai_vision' if ent['toc_images'] else 'gemini_ai_batch'
+
+            try:
+                ai_ext._check_daily_budget()
+                if ai_ext.is_available:
+                    client = ai_ext._get_client()
+                    config = types.GenerateContentConfig(
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+                    )
+                    cand_models = list(dict.fromkeys([ai_ext.model, 'gemini-3.5-flash-lite', 'gemini-3.5-flash']))
+                    for cand_m in cand_models:
+                        try:
+                            resp = client.models.generate_content(
+                                model=cand_m,
+                                contents=ent['prompt_parts'],
+                                config=config,
+                            )
+                            ai_ext._record_call_usage(
+                                resp,
+                                fallback_chars=len(ent['front_text'][:13000]) if ent['front_text'] else 3500,
+                            )
+                            parsed_ai = _parse_magazine_toc_ai_json(resp.text or '')
+                            toc_list = parsed_ai.get('toc_entries') or []
+                            overview_str = parsed_ai.get('issue_overview') or ''
+                            if toc_list:
+                                break
+                        except Exception as m_err:
+                            if '429' in str(m_err) or 'RESOURCE_EXHAUSTED' in str(m_err) or '404' in str(m_err):
+                                continue
+                            break
+            except Exception:
+                pass
+
+            if not toc_list and ent.get('heuristic_entries'):
+                toc_list = ent['heuristic_entries']
+                method_str = 'front_text_parser'
+            if not toc_list and ent['outline_entries']:
+                toc_list = ent['outline_entries']
+                method_str = 'pdf_outline'
+
+            if toc_list:
+                saved_n = _save_periodical_toc_to_db(
+                    item=it,
+                    file_path=ent['file_loc'].file_path or '',
+                    series_title=ent['series_title'],
+                    pub_year=ent['pub_year'],
+                    issue_overview=overview_str,
+                    toc_entries=toc_list,
+                    extract_method=method_str,
+                )
+                if saved_n > 0:
+                    state['extracted_count'] = int(state.get('extracted_count') or 0) + 1
+                    state['articles_saved_count'] = int(state.get('articles_saved_count') or 0) + saved_n
+                    recent = list(state.get('recent_items') or [])
+                    recent.insert(0, {
+                        'item_id': str(it.id),
+                        'title': it.title,
+                        'series': ent['series_title'],
+                        'articles_count': saved_n,
+                        'method': 'AI Vision + Text' if ent['toc_images'] else 'AI Text',
+                        'preview': ', '.join(x['title'] for x in toc_list[:4]),
+                    })
+                    state['recent_items'] = recent[:30]
+                else:
+                    state['skipped_count'] = int(state.get('skipped_count') or 0) + 1
+                    skipped_id_set.add(str(it.id))
+                    _save_mag_toc_skipped_ids(skipped_id_set)
+            else:
+                state['skipped_count'] = int(state.get('skipped_count') or 0) + 1
+                skipped_id_set.add(str(it.id))
+                _save_mag_toc_skipped_ids(skipped_id_set)
+
+            _MAG_TOC_BATCH_STATE.update(state)
+            _save_mag_toc_batch_state(state)
+            time.sleep(0.25)
+
+    counts = get_periodical_toc_counts(folder_filter=folder_filter, series_filter=series_filter)
+    state['items_with_toc'] = counts.get('items_with_toc', 0)
+    state['total_articles_in_db'] = counts.get('total_articles', 0)
+    state['running'] = False
+    state['finished'] = True
+    state['finished_at'] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    if not state.get('stop_requested'):
+        state['current_item'] = (
+            f"Completed! Extracted Tables of Contents for {state['extracted_count']} magazine(s) "
+            f"({state['articles_saved_count']:,} searchable articles saved to catalog_periodical_toc)."
+        )
+    _MAG_TOC_BATCH_STATE.update(state)
+    _save_mag_toc_batch_state(state)
+    return state
+
+
 def start_or_get_cover_repair_status(start: bool = False) -> Dict[str, Any]:
     cur_state = dict(_COVER_REPAIR_STATE)
     try:
@@ -12911,7 +16425,9 @@ def repair_stale_enriched_covers_without_user_override(dry_run: bool = False, li
         base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
         for sub in ('scanner', 'nas_scanner'):
             cand_dir = str((base_dir / sub).resolve())
-            if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+            if os.path.isdir(cand_dir):
+                if cand_dir in sys.path:
+                    sys.path.remove(cand_dir)
                 sys.path.insert(0, cand_dir)
         for mod_name in ('epubmeta.external_dbs', 'epubmeta.readers.pdf', 'epubmeta.readers.epub'):
             if mod_name in sys.modules:
@@ -15122,8 +18638,7 @@ def attach_latest_edition_info_to_items(page_items: List[CatalogItem]) -> None:
         return
 
     item_meta: Dict[str, Dict[str, Any]] = {}
-    prefix_q = Q()
-    prefix_count = 0
+    upper_base_targets: List[str] = []
 
     for it in page_items:
         it.edition_label = ''
@@ -15157,7 +18672,7 @@ def attach_latest_edition_info_to_items(page_items: List[CatalogItem]) -> None:
         na = _norm_lookup_str(it.authors or '')
         a_toks = {tok for tok in na.split() if len(tok) >= 3 and tok not in ('unknown', 'author', 'unknownauthor')}
 
-        # Build clean base prefix for SQL index lookup (only split on ' - ' with spaces, not hyphenated words like 'All-in-One')
+        # Build clean base title for exact B-tree index lookup (`idx_catalogitem_upper_basetitle_btree`)
         clean_base = re.sub(r'^[Tt]he\s+', '', t_raw).strip()
         clean_base = re.sub(r'[®™©]+', '', clean_base)
         clean_base = re.split(r'[:(\[/_\–—]|\s+-\s+', clean_base, maxsplit=1)[0].strip()
@@ -15178,29 +18693,48 @@ def attach_latest_edition_info_to_items(page_items: List[CatalogItem]) -> None:
             'clean_base': clean_base,
             'file_editions': file_editions,
         }
-        if len(clean_base) >= 6:
-            prefix_q |= Q(title__istartswith=clean_base[:28])
-            words_cb = [re.sub(r'[^A-Za-z0-9]', '', w) for w in clean_base.replace('-', ' ').split()]
-            words_cb = [w for w in words_cb if len(w) >= 3]
-            if len(words_cb) >= 2:
-                prefix_q |= (Q(title__istartswith=words_cb[0][:10]) & Q(title__icontains=words_cb[-1][:14]))
-            elif len(words_cb) == 1:
-                prefix_q |= Q(title__istartswith=words_cb[0][:10])
-            prefix_count += 1
+        if len(clean_base) >= 4:
+            up_b = clean_base.upper()
+            upper_base_targets.append(up_b)
+            upper_base_targets.append(f"THE {up_b}")
+            for ed_sfx in ('2ND EDITION', '3RD EDITION', '4TH EDITION', '5TH EDITION', '6TH EDITION', '7TH EDITION', '2ND ED', '3RD ED', '4TH ED', '5TH ED'):
+                upper_base_targets.append(f"{up_b} {ed_sfx}")
+                upper_base_targets.append(f"{up_b}, {ed_sfx}")
+        raw_split_b = t_raw.split(':', 1)[0].split(' (', 1)[0].strip().upper()
+        if len(raw_split_b) >= 4:
+            upper_base_targets.append(raw_split_b)
 
-    if not item_meta or not prefix_count:
+    if not item_meta or not upper_base_targets:
         return
 
     try:
-        from django.db.models import Exists, OuterRef
-        has_f_sq = Exists(FileLocation.objects.filter(catalog_item_id=OuterRef('pk')))
-        cand_rows = list(
-            CatalogItem.objects.annotate(_has_f=has_f_sq)
-            .filter(_has_f=True)
-            .filter(prefix_q)
-            .values('id', 'title', 'authors', 'pub_date', 'isbn')
-            .order_by()[:1200]
-        )
+        from django.db import connection as _dj_c
+        dedup_targets = list(dict.fromkeys(upper_base_targets))[:400]
+        if _dj_c.vendor == 'postgresql':
+            cand_rows = list(
+                CatalogItem.objects.exclude(item_type__in=['KINDLE', 'AUDIBLE'])
+                .extra(
+                    where=["UPPER(TRIM(BOTH FROM SPLIT_PART(SPLIT_PART(title, ':', 1), ' (', 1))) = ANY(%s)"],
+                    params=[dedup_targets],
+                )
+                .values('id', 'title', 'authors', 'pub_date', 'isbn')
+                .order_by()[:800]
+            )
+        else:
+            from django.db.models import Exists, OuterRef
+            has_f_sq = Exists(FileLocation.objects.filter(catalog_item_id=OuterRef('pk')))
+            fb_q = Q()
+            for m_v in item_meta.values():
+                cb = m_v['clean_base']
+                if len(cb) >= 6:
+                    fb_q |= Q(title__istartswith=cb[:28])
+            cand_rows = list(
+                CatalogItem.objects.annotate(_has_f=has_f_sq)
+                .filter(_has_f=True)
+                .filter(fb_q)
+                .values('id', 'title', 'authors', 'pub_date', 'isbn')
+                .order_by()[:800]
+            )
     except Exception:
         return
 
@@ -15469,6 +19003,12 @@ def ingest_tobooks_now(sync_db: bool = True) -> Dict[str, Any]:
     if results:
         _AMAZON_SHELF_CACHE['expires_at'] = 0.0
         _RECENTLY_ADDED_BOOKS_CACHE['expires_at'] = 0.0
+        _QUARANTINED_MISSING_SHELF_CACHE['expires_at'] = 0.0
+        _QUARANTINED_MISSING_SHELF_CACHE['by_vx'] = {}
+        try:
+            get_quarantined_missing_shelf(force_refresh=True, allow_blocking=True)
+        except Exception:
+            pass
     return {
         'ok': True,
         'processed_count': len(results),
@@ -15513,6 +19053,9 @@ def _extract_kindle_filename_title_candidates(file_name: str) -> List[str]:
     return out
 
 
+_AMAZON_SHELF_DISK_CACHE_FILE = Path('/tmp/mylibrary_amazon_shelf_cache.json')
+
+
 def get_dynamic_amazon_shelf() -> Dict[str, Any]:
     """
     Load the indexed Amazon Kindle / Kindle+ / Audible ownership and bookmark state.
@@ -15532,6 +19075,18 @@ def get_dynamic_amazon_shelf() -> Dict[str, Any]:
         and file_mtime == _AMAZON_SHELF_CACHE['file_mtime']
     ):
         return _AMAZON_SHELF_CACHE
+
+    # Fast cross-worker disk cache load (<5ms on Gunicorn worker restart)
+    if _AMAZON_SHELF_CACHE['expires_at'] == 0.0 and _AMAZON_SHELF_DISK_CACHE_FILE.exists():
+        try:
+            if time.time() - _AMAZON_SHELF_DISK_CACHE_FILE.stat().st_mtime < 1800.0:
+                disk_amz = json.loads(_AMAZON_SHELF_DISK_CACHE_FILE.read_text(encoding='utf-8'))
+                if isinstance(disk_amz, dict) and float(disk_amz.get('file_mtime') or 0.0) == file_mtime and disk_amz.get('by_item_id'):
+                    disk_amz['expires_at'] = now + 1800.0
+                    _AMAZON_SHELF_CACHE.update(disk_amz)
+                    return _AMAZON_SHELF_CACHE
+        except Exception:
+            pass
 
     by_item_id: Dict[str, Dict[str, Any]] = {}
     by_asin: Dict[str, Dict[str, Any]] = {}
@@ -15871,6 +19426,11 @@ def get_dynamic_amazon_shelf() -> Dict[str, Any]:
             'amazon_missing_owned': len(amazon_missing_owned_ids),
         },
     })
+    try:
+        disk_copy = {k: v for k, v in _AMAZON_SHELF_CACHE.items() if k != 'expires_at'}
+        _AMAZON_SHELF_DISK_CACHE_FILE.write_text(json.dumps(disk_copy, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
     return _AMAZON_SHELF_CACHE
 
 
@@ -18354,7 +21914,9 @@ def extract_book_preview_data(
             base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
             for sub in ('scanner', 'nas_scanner'):
                 cand_dir = str((base_dir / sub).resolve())
-                if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+                if os.path.isdir(cand_dir):
+                    if cand_dir in sys.path:
+                        sys.path.remove(cand_dir)
                     sys.path.insert(0, cand_dir)
             from epubmeta.isbn.extractor import extract_isbns_from_text
             for isbn_val, _ in extract_isbns_from_text(text_blob):
@@ -18587,7 +22149,9 @@ def extract_book_preview_data(
             base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
             for sub in ('scanner', 'nas_scanner'):
                 cand_dir = str((base_dir / sub).resolve())
-                if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+                if os.path.isdir(cand_dir):
+                    if cand_dir in sys.path:
+                        sys.path.remove(cand_dir)
                     sys.path.insert(0, cand_dir)
             from epubmeta.readers.mobi import MobiReader, _decompress_palmdoc_lz77
 
@@ -18779,7 +22343,9 @@ def extract_book_preview_data(
             base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
             for sub in ('scanner', 'nas_scanner'):
                 cand_dir = str((base_dir / sub).resolve())
-                if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+                if os.path.isdir(cand_dir):
+                    if cand_dir in sys.path:
+                        sys.path.remove(cand_dir)
                     sys.path.insert(0, cand_dir)
             from epubmeta.readers.mobi import MobiReader, _decompress_palmdoc_lz77
 
@@ -20278,11 +23844,11 @@ def resolve_enriched_duplicate_group(
                         cur.execute(
                             """
                             INSERT INTO processed_files (
-                                file_path, file_name, file_ext, file_size, file_mtime,
+                                file_path, file_name, file_ext, file_size, mtime,
                                 status, isbn, title, author, orig_title, orig_author, orig_isbn,
                                 match_confidence, original_metadata_json, updated_metadata_json,
-                                cover_thumbnail, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                                updated_at
+                            ) VALUES (?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                             """,
                             (
                                 keep_loc.file_path,
@@ -20299,7 +23865,6 @@ def resolve_enriched_duplicate_group(
                                 donor_row['match_confidence'] if 'match_confidence' in donor_row.keys() else 1.0,
                                 donor_row['original_metadata_json'] if 'original_metadata_json' in donor_row.keys() else '{}',
                                 donor_row['updated_metadata_json'] if 'updated_metadata_json' in donor_row.keys() else '{}',
-                                donor_row['cover_thumbnail'] if 'cover_thumbnail' in donor_row.keys() else (keep_item.cover_thumbnail or ''),
                             ),
                         )
                         conn.commit()
@@ -20571,7 +24136,9 @@ def _parse_quarantined_book_clues(row_dict: Dict[str, Any]) -> Dict[str, Any]:
         base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
         for sub in ('scanner', 'nas_scanner'):
             cand_dir = str((base_dir / sub).resolve())
-            if os.path.isdir(cand_dir) and cand_dir not in sys.path:
+            if os.path.isdir(cand_dir):
+                if cand_dir in sys.path:
+                    sys.path.remove(cand_dir)
                 sys.path.insert(0, cand_dir)
         from epubmeta.filename_parser import parse_filename
         pre_fname = re.sub(r'\s*\((?:v\d+(?:\.\d+)*|retail|epub|pdf)\)', '', fname, flags=re.I)
@@ -20608,10 +24175,12 @@ def _parse_quarantined_book_clues(row_dict: Dict[str, Any]) -> Dict[str, Any]:
         work_title = work_title.replace('.', ' ')
     work_title = re.sub(r'\s+', ' ', work_title).strip()
 
-    # Strip trailing copy markers like "(1)", "(2)", "-2", ".chm", "retail"
+    # Strip trailing copy markers like "(1)", "(2)", "-2", ".chm", "retail", "(siPDF)"
     work_title = re.sub(r'\s*\(\d{1,2}\)\s*$', '', work_title).strip()
     work_title = re.sub(r'-\d\s*$', '', work_title).strip()
+    work_title = re.sub(r'\s*\((?:sipdf|retail|epub|pdf|mobi|azw3)\)\s*$', '', work_title, flags=re.I).strip()
     work_title = re.sub(r'\.(?:chm|epub|pdf|mobi|azw3)\b', '', work_title, flags=re.I).strip()
+    work_title = re.sub(r'\s+\bretail\s*$', '', work_title, flags=re.I).strip()
 
     # Extract bracketed series hints like "[Alison Reynolds 03]" so title lookup stays clean
     series_hint = ''
@@ -20721,10 +24290,130 @@ def _parse_quarantined_book_clues(row_dict: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _resolve_quarantined_physical_paths(orig_file_path: str) -> List[Path]:
+    """Return candidate paths under `/books_bad/quarantine` for a quarantined `file_path`."""
+    fp = str(orig_file_path or '').replace('\\', '/').strip()
+    if not fp:
+        return []
+    rel = ''
+    for prefix in ('/books/', '/volume1/common/Media/Books/'):
+        if fp.startswith(prefix):
+            rel = fp[len(prefix):].lstrip('/')
+            break
+    cands: List[Path] = []
+    for base_d in (Path('/books_bad/quarantine'), Path('/volume1/common/Media/Books_bad/quarantine'), Path(r'U:\Media\Books_bad\quarantine')):
+        try:
+            if base_d.exists() and base_d.is_dir():
+                if rel:
+                    cands.append(base_d / rel)
+                cands.append(base_d / os.path.basename(fp))
+        except Exception:
+            continue
+    return cands
+
+
+def _is_physical_book_file_corrupt(p: Path) -> bool:
+    """Return True only if `p` exists and is 0 bytes or an unopenable/0-page PDF or invalid EPUB zip."""
+    try:
+        if not p.exists() or not p.is_file():
+            return False
+        sz = p.stat().st_size
+        if sz == 0:
+            return True
+        ext = p.suffix.lower()
+        if ext == '.epub':
+            return not zipfile.is_zipfile(p)
+        if ext == '.pdf':
+            import pymupdf
+            doc = pymupdf.open(str(p))
+            try:
+                return len(doc) == 0
+            finally:
+                doc.close()
+    except Exception:
+        return True
+    return False
+
+
+def purge_covered_quarantined_files(covered_entries: List[Dict[str, Any]], db_path: Path) -> Dict[str, int]:
+    """
+    Delete corrupt quarantined files from `/books_bad/quarantine` (and any still-corrupt file at
+    the original `/books/...` path) and remove their `QUARANTINED` rows from `processed_files`
+    once a valid replacement copy exists in the library.
+    """
+    deleted_quar_files = 0
+    deleted_orig_corrupt = 0
+    deleted_db_rows = 0
+    paths_to_delete_from_db: List[str] = []
+
+    for ent in covered_entries:
+        for qf in (ent.get('quarantined_files') or []):
+            fp = str(qf.get('file_path') or '').strip()
+            if not fp:
+                continue
+            paths_to_delete_from_db.append(fp)
+
+            # 1. Delete the broken file inside /books_bad/quarantine/...
+            for q_cand in _resolve_quarantined_physical_paths(fp):
+                try:
+                    if q_cand.exists() and q_cand.is_file():
+                        q_cand.unlink()
+                        deleted_quar_files += 1
+                        # Clean up empty parent directories inside /books_bad/quarantine
+                        parent_d = q_cand.parent
+                        while parent_d.name and parent_d.name.lower() != 'quarantine':
+                            if not any(parent_d.iterdir()):
+                                parent_d.rmdir()
+                                parent_d = parent_d.parent
+                            else:
+                                break
+                except Exception:
+                    pass
+
+            # 2. If the original /books/... path still exists AND is still corrupt (and NOT a valid replacement),
+            # remove the corrupt file and its stale FileLocation row.
+            try:
+                orig_p = Path(fp)
+                if orig_p.exists() and _is_physical_book_file_corrupt(orig_p):
+                    orig_p.unlink()
+                    deleted_orig_corrupt += 1
+                    FileLocation.objects.filter(file_path=fp).delete()
+            except Exception:
+                pass
+
+    if paths_to_delete_from_db and (is_postgres_scanner_enabled() or db_path.exists()):
+        conn = None
+        try:
+            conn = connect_scanner_db(db_path, timeout=8.0)
+            cur = conn.cursor()
+            for start_i in range(0, len(paths_to_delete_from_db), 100):
+                batch_p = paths_to_delete_from_db[start_i:start_i + 100]
+                placeholders = ','.join(['?'] * len(batch_p))
+                cur.execute(
+                    f"DELETE FROM processed_files WHERE status = 'QUARANTINED' AND file_path IN ({placeholders})",
+                    batch_p,
+                )
+                deleted_db_rows += max(0, getattr(cur, 'rowcount', 0) or 0)
+            conn.commit()
+            _ENRICHED_PATHS_CACHE['expires_at'] = 0.0
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+
+    return {
+        'deleted_quarantine_files': deleted_quar_files,
+        'deleted_corrupt_originals': deleted_orig_corrupt,
+        'deleted_db_rows': deleted_db_rows,
+    }
+
+
 def get_quarantined_missing_shelf(
     vx_unlocked: bool = False,
     force_refresh: bool = False,
     allow_blocking: bool = True,
+    auto_purge_covered: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Build and cache the Quarantined Books Shelf:
@@ -20744,8 +24433,28 @@ def get_quarantined_missing_shelf(
             if cf.exists():
                 disk_obj = json.loads(cf.read_text(encoding='utf-8'))
                 if isinstance(disk_obj, dict) and isinstance(disk_obj.get('by_vx'), dict):
-                    _QUARANTINED_MISSING_SHELF_CACHE['by_vx'].update(disk_obj['by_vx'])
-                    _QUARANTINED_MISSING_SHELF_CACHE['expires_at'] = now_m + 300.0
+                    valid_disk_vx = {}
+                    pg_enabled = is_postgres_scanner_enabled()
+                    for k_vx, v_data in disk_obj['by_vx'].items():
+                        if not isinstance(v_data, dict):
+                            continue
+                        tot_c = int((v_data.get('counts') or {}).get('total') or 0)
+                        if pg_enabled and tot_c <= 5:
+                            # Reject suspiciously small/test disk caches when PostgreSQL scanner DB is active
+                            continue
+                        valid_disk_vx[k_vx] = v_data
+                    if valid_disk_vx:
+                        _QUARANTINED_MISSING_SHELF_CACHE['by_vx'].update(valid_disk_vx)
+                        _QUARANTINED_MISSING_SHELF_CACHE['expires_at'] = now_m + 300.0
+        except Exception:
+            pass
+
+    if force_refresh:
+        _QUARANTINED_MISSING_SHELF_CACHE['expires_at'] = 0.0
+        try:
+            cf = _get_quarantined_shelf_cache_file()
+            if cf.exists():
+                cf.unlink()
         except Exception:
             pass
 
@@ -20883,8 +24592,9 @@ def get_quarantined_missing_shelf(
                     direct_matches = list(r.get('matches') or []) or list(r_fb.get('matches') or [])
                     other_eds = list(r.get('other_editions') or [])
 
-                    # If the quarantined filename lacked an author or subtitle, check if an `other_editions` candidate
-                    # is actually the exact same book/edition (no ISBN, ASIN, Year, or Edition conflict)
+                    # If the quarantined filename lacked a subtitle (or lacked an author) and an `other_editions`
+                    # candidate only differed by having a longer enriched subtitle or series tag (with no ISBN,
+                    # ASIN, Year, Author, or Edition conflict), treat it as a valid covering copy!
                     same_work_from_other = []
                     diff_edition_notes = []
                     for oe in other_eds:
@@ -20894,8 +24604,11 @@ def get_quarantined_missing_shelf(
                             'Different ASIN',
                             'Different Edition/Volume',
                             'Published ',
-                        ))
-                        if not is_hard_conflict and not e.get('authors'):
+                        )) or 'author not matched' in note_str.lower()
+                        if not is_hard_conflict and (
+                            not e.get('authors')
+                            or note_str.startswith(('Different subtitle', 'Different title/subtitle'))
+                        ):
                             same_work_from_other.append(oe)
                         else:
                             diff_edition_notes.append(oe)
@@ -21078,12 +24791,23 @@ def get_quarantined_missing_shelf(
         else:
             missing_items.append(e)
 
+    is_temp_db = 'tmp' in str(db_path).lower() or 'temp' in str(db_path).lower()
+    should_purge = auto_purge_covered if auto_purge_covered is not None else (not is_temp_db and is_postgres_scanner_enabled())
+    purged_stats = {'deleted_quarantine_files': 0, 'deleted_corrupt_originals': 0, 'deleted_db_rows': 0}
+    if should_purge and covered_items:
+        purged_stats = purge_covered_quarantined_files(covered_items, db_path)
+        if purged_stats.get('deleted_db_rows') or purged_stats.get('deleted_quarantine_files'):
+            entries = [e for e in entries if not e.get('has_valid_copy')]
+            covered_items = []
+
     shelf_data = {
         'counts': {
             'missing': len(missing_items),
             'covered': len(covered_items),
             'dismissed': len(dismissed_items),
             'total': len(entries),
+            'purged_files': purged_stats.get('deleted_quarantine_files', 0) + purged_stats.get('deleted_corrupt_originals', 0),
+            'purged_db_rows': purged_stats.get('deleted_db_rows', 0),
         },
         'missing_items': missing_items,
         'covered_items': covered_items,
@@ -21093,11 +24817,755 @@ def get_quarantined_missing_shelf(
     _QUARANTINED_MISSING_SHELF_CACHE.setdefault('by_vx', {})[vx_key] = shelf_data
     _QUARANTINED_MISSING_SHELF_CACHE['expires_at'] = now_m + 600.0
     try:
-        cf = _get_quarantined_shelf_cache_file()
-        cf.write_text(json.dumps({'by_vx': _QUARANTINED_MISSING_SHELF_CACHE['by_vx']}), encoding='utf-8')
+        # Never persist temporary/unit-test SQLite caches (or empty caches while Postgres is enabled) to production disk
+        if not is_temp_db and (not is_postgres_scanner_enabled() or len(entries) > 5):
+            cf = _get_quarantined_shelf_cache_file()
+            cf.write_text(json.dumps({'by_vx': _QUARANTINED_MISSING_SHELF_CACHE['by_vx']}), encoding='utf-8')
     except Exception:
         pass
     return shelf_data
+
+
+# ==============================================================================
+# Audiobook MP4/M4B Parser, NAS Directory Ingestor, Streaming & Bookmark Engine
+# ==============================================================================
+
+_AUDIOBOOK_EXTS = ('.m4b', '.mp3', '.m4a', '.ogg', '.opus', '.flac', '.wav', '.aac')
+_AUDIOBOOK_BOOKMARKS_TABLE_READY = False
+
+
+def format_duration_hms(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds or 0.0))))
+    hh, rem = divmod(sec, 3600)
+    mm, ss = divmod(rem, 60)
+    if hh > 0:
+        return f"{hh}h {mm:02d}m" if ss == 0 else f"{hh}:{mm:02d}:{ss:02d}"
+    return f"{mm}:{ss:02d}"
+
+
+def parse_m4b_atoms_and_cover(filepath: str, include_cover: bool = False) -> Dict[str, Any]:
+    """
+    Fast pure-Python ISO BMFF (MP4 / M4B / M4A) atom parser.
+    Extracts duration (`mvhd`), chapter/track title (`©nam`), audiobook title (`©alb`),
+    authors (`©ART` / `aART`), description (`©cmt` / `desc` / `ldes`), year (`©day`),
+    copyright/publisher (`cprt`), and embedded JPEG/PNG cover bytes (`covr`) in < 1 ms.
+    """
+    import struct
+
+    def _walk_atoms(f, start: int, end: int, path: str = '') -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        pos = start
+        while pos + 8 <= end:
+            f.seek(pos)
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                break
+            sz, atype = struct.unpack('>I4s', hdr)
+            atype_s = atype.decode('latin1', errors='replace')
+            hdr_len = 8
+            if sz == 1:
+                ext_b = f.read(8)
+                if len(ext_b) < 8:
+                    break
+                sz = struct.unpack('>Q', ext_b)[0]
+                hdr_len = 16
+            elif sz == 0:
+                sz = end - pos
+            if sz < hdr_len or pos + sz > end:
+                break
+            cur_path = f"{path}/{atype_s}" if path else atype_s
+            if atype_s in ('moov', 'trak', 'mdia', 'minf', 'udta', 'ilst'):
+                child_res = _walk_atoms(f, pos + hdr_len, pos + sz, cur_path)
+                for ck, cv in child_res.items():
+                    if ck not in out or ck in ('©nam', '©ART', 'aART', '©alb', '©day', '©cmt', 'desc', 'ldes', 'cprt', 'covr'):
+                        out[ck] = cv
+            elif atype_s == 'meta':
+                child_res = _walk_atoms(f, pos + hdr_len + 4, pos + sz, cur_path)
+                out.update(child_res)
+            elif atype_s == 'mvhd' and 'duration_sec' not in out:
+                f.seek(pos + hdr_len)
+                mvhd = f.read(min(32, sz - hdr_len))
+                if len(mvhd) >= 20:
+                    ver = mvhd[0]
+                    if ver == 1 and len(mvhd) >= 28:
+                        ts, dur = struct.unpack('>IQ', mvhd[20:32])
+                    else:
+                        ts, dur = struct.unpack('>II', mvhd[12:20])
+                    if ts > 0 and dur > 0:
+                        out['duration_sec'] = round(float(dur) / float(ts), 2)
+            elif path.endswith('ilst'):
+                if atype_s == 'covr' and not include_cover:
+                    pos += sz
+                    continue
+                d_pos = pos + hdr_len
+                while d_pos + 16 <= pos + sz:
+                    f.seek(d_pos)
+                    dhdr = f.read(8)
+                    if len(dhdr) < 8:
+                        break
+                    dsz, dtype = struct.unpack('>I4s', dhdr)
+                    if dsz < 16 or d_pos + dsz > pos + sz:
+                        break
+                    if dtype == b'data':
+                        f.seek(d_pos + 16)
+                        payload = f.read(dsz - 16)
+                        if atype_s == 'covr':
+                            if payload and len(payload) > 256:
+                                out['covr'] = payload
+                        else:
+                            txt_v = payload.decode('utf-8', errors='replace').strip('\x00 ')
+                            if txt_v:
+                                out[atype_s] = txt_v
+                        break
+                    d_pos += dsz
+            pos += sz
+        return out
+
+    res: Dict[str, Any] = {'duration_sec': 0.0}
+    try:
+        with open(filepath, 'rb') as f:
+            f.seek(0, 2)
+            fsize = f.tell()
+            raw = _walk_atoms(f, 0, fsize)
+        res['duration_sec'] = float(raw.get('duration_sec') or 0.0)
+        res['track_title'] = str(raw.get('©nam') or '').strip()
+        album = str(raw.get('©alb') or '').strip()
+        album_clean = re.sub(r'\s*\((?:Unabridged|Abridged|Audiobook)\)\s*$', '', album, flags=re.I).strip()
+        res['book_title'] = album_clean or album
+        res['authors'] = str(raw.get('©ART') or raw.get('aART') or '').strip()
+        res['description'] = str(raw.get('ldes') or raw.get('©cmt') or raw.get('desc') or '').strip()
+        day_s = str(raw.get('©day') or '').strip()
+        m_yr = re.search(r'\b(19\d\d|20[0-3]\d)\b', day_s)
+        res['pub_year'] = int(m_yr.group(1)) if m_yr else None
+        res['pub_date'] = f"{m_yr.group(1)}-01-01" if m_yr else None
+        cprt = str(raw.get('cprt') or '').strip()
+        if cprt:
+            m_pub = re.search(r'\(P\)\s*(?:19\d\d|20\d\d)\s+(.+)$', cprt)
+            res['publisher'] = m_pub.group(1).strip() if m_pub else cprt[:180]
+        if include_cover and raw.get('covr'):
+            res['cover_bytes'] = raw['covr']
+    except Exception:
+        pass
+    return res
+
+
+def _parse_audiobook_folder_name(folder_name: str) -> Tuple[str, str, str]:
+    """
+    Parse an audiobook directory name like:
+      'A City on Mars-Can We Settle Space...-Kelly Weinersmith, Zach Weinersmith'
+      '97 Things Every Data Engineer Should Know-Collective Wisdom from the Experts-Tobias Macey - editor'
+      'A Pause in Space-Time_ Publisher_s Pack-1774245779'
+    Returns `(title, authors, asin_or_isbn)`.
+    """
+    clean_name = folder_name.replace('_', ': ').strip()
+    clean_name = re.sub(r':\s+s\b', "'s", clean_name)
+    asin_or_isbn = ''
+    m_asin = re.search(r'-(B[0-9A-Z]{9}|\d{10}|\d{13})$', folder_name)
+    if m_asin:
+        asin_or_isbn = m_asin.group(1)
+        clean_name = clean_name[:m_asin.start()].strip()
+
+    # Check for trailing " - editor" / " - translator"
+    clean_name = re.sub(r'\s+-\s+(?:editor|translator|narrator|author)\b', '', clean_name, flags=re.I)
+    parts = [p.strip() for p in clean_name.split('-') if p.strip()]
+    if len(parts) >= 2:
+        last_p = parts[-1]
+        # Verify last part looks like author name(s) and not a subtitle/book number
+        if not re.search(r'\b(?:Book\s+\d+|Part\s+\d+|Vol(?:ume)?\s+\d+|Edition|Novel|Guide|History|Introduction)\b', last_p, re.I):
+            title_part = ': '.join(parts[:-1]).strip()
+            return title_part or clean_name, last_p, asin_or_isbn
+    return clean_name, 'Unknown Author', asin_or_isbn
+
+
+def _resolve_audiobook_physical_dir(path_str: str) -> Optional[Path]:
+    if not path_str:
+        return None
+    p = _resolve_physical_file_path(path_str)
+    if p and p.exists():
+        return p if p.is_dir() else p.parent
+    for prefix_from, prefix_to in (
+        ('/audiobooks/', '/volume1/common/Media/Audiobooks/'),
+        ('/volume1/common/Media/Audiobooks/', '/audiobooks/'),
+    ):
+        if path_str.startswith(prefix_from):
+            alt = Path(prefix_to + path_str[len(prefix_from):])
+            if alt.exists():
+                return alt if alt.is_dir() else alt.parent
+    raw_p = Path(path_str)
+    if raw_p.exists():
+        return raw_p if raw_p.is_dir() else raw_p.parent
+    return None
+
+
+def inspect_audiobook_directory(
+    path_str: str,
+    include_cover: bool = False,
+    parse_all_chapters: bool = True,
+) -> Dict[str, Any]:
+    """
+    Inspect an audiobook directory under `/audiobooks/<Book Folder>` and return:
+      - `title`, `authors`, `publisher`, `pub_date`, `pub_year`, `asin`, `isbn`, `description`
+      - `cover_bytes` (if `include_cover=True`)
+      - `total_size`, `total_duration_sec`, `formatted_duration`
+      - `chapters`: sorted list of chapter dicts (`index`, `number`, `title`, `file_name`, `file_path`, `file_size`, `duration_sec`, `start_offset_sec`)
+      - `companion_pdfs`: list of `{file_name, file_path, file_size}` for any PDF booklets inside the audiobook folder
+    When `parse_all_chapters=False` (used during fast 570-book directory sync), only opens chapter 0
+    for MP4 atoms + cover art and estimates remaining chapter durations from file sizes in O(1) disk I/O!
+    """
+    phys_dir = _resolve_audiobook_physical_dir(path_str)
+    if not phys_dir or not phys_dir.exists():
+        return {'ok': False, 'error': f'Audiobook directory not found: {path_str}'}
+
+    folder_name = phys_dir.name
+    fb_title, fb_authors, fb_id = _parse_audiobook_folder_name(folder_name)
+    asin = fb_id if re.match(r'^B[0-9A-Z]{9}$', fb_id) else ''
+    isbn = fb_id if re.match(r'^\d{10}(\d{3})?$', fb_id) else ''
+
+    audio_files: List[Path] = []
+    companion_pdfs: List[Dict[str, Any]] = []
+    for root, dirs, files in os.walk(str(phys_dir)):
+        base_d = os.path.basename(root)
+        if not asin:
+            m_sub_asin = re.search(r'-(B[0-9A-Z]{9})$', base_d)
+            if m_sub_asin:
+                asin = m_sub_asin.group(1)
+        for fn in files:
+            ext = os.path.splitext(fn)[1].lower()
+            full_p = Path(root) / fn
+            if ext in _AUDIOBOOK_EXTS:
+                audio_files.append(full_p)
+            elif ext == '.pdf':
+                try:
+                    st_sz = full_p.stat().st_size
+                except Exception:
+                    st_sz = 0
+                norm_pdf = str(full_p).replace('\\', '/')
+                if norm_pdf.startswith('/volume1/common/Media/Audiobooks/'):
+                    norm_pdf = '/audiobooks/' + norm_pdf[len('/volume1/common/Media/Audiobooks/'):]
+                companion_pdfs.append({
+                    'file_name': fn,
+                    'file_path': norm_pdf,
+                    'file_size': st_sz,
+                })
+
+    def _nat_sort_key(p_obj: Path):
+        parts = re.split(r'(\d+)', p_obj.name.lower())
+        return [int(x) if x.isdigit() else x for x in parts]
+
+    audio_files.sort(key=_nat_sort_key)
+
+    book_title = ''
+    authors = ''
+    publisher = ''
+    description = ''
+    pub_date = None
+    pub_year = None
+    cover_bytes = None
+
+    chapters: List[Dict[str, Any]] = []
+    total_size = 0
+    cum_sec = 0.0
+    bytes_per_sec_est = 8000.0  # ~64 kbps default M4B bitrate fallback
+
+    for idx, af in enumerate(audio_files):
+        try:
+            f_sz = af.stat().st_size
+        except Exception:
+            f_sz = 0
+        total_size += f_sz
+        ext = af.suffix.lower()
+        ch_dur = 0.0
+        ch_title = ''
+        if ext in ('.m4b', '.m4a', '.mp4') and (parse_all_chapters or idx == 0):
+            need_cov = include_cover and (cover_bytes is None) and idx == 0
+            atom_info = parse_m4b_atoms_and_cover(str(af), include_cover=need_cov)
+            ch_dur = float(atom_info.get('duration_sec') or 0.0)
+            ch_title = str(atom_info.get('track_title') or '').strip()
+            if idx == 0:
+                book_title = atom_info.get('book_title') or ''
+                authors = atom_info.get('authors') or ''
+                publisher = atom_info.get('publisher') or ''
+                description = atom_info.get('description') or ''
+                pub_date = atom_info.get('pub_date')
+                pub_year = atom_info.get('pub_year')
+                if need_cov and atom_info.get('cover_bytes'):
+                    cover_bytes = atom_info['cover_bytes']
+                if ch_dur > 5.0 and f_sz > 20000:
+                    bytes_per_sec_est = max(4000.0, min(32000.0, float(f_sz) / ch_dur))
+        elif f_sz > 0 and bytes_per_sec_est > 0:
+            ch_dur = round(float(f_sz) / bytes_per_sec_est, 2)
+
+        if not ch_title:
+            stem = af.stem
+            # Strip leading "<Book Title> - " prefix if present
+            m_ch = re.search(r'(?:^|\s-\s)(\d{1,4}\s*-\s*.+)$', stem)
+            ch_title = m_ch.group(1).strip() if m_ch else stem
+        ch_title = ch_title.replace('_', ': ')
+
+        norm_ch_path = str(af).replace('\\', '/')
+        if norm_ch_path.startswith('/volume1/common/Media/Audiobooks/'):
+            norm_ch_path = '/audiobooks/' + norm_ch_path[len('/volume1/common/Media/Audiobooks/'):]
+
+        chapters.append({
+            'index': idx,
+            'number': idx + 1,
+            'title': ch_title,
+            'file_name': af.name,
+            'file_path': norm_ch_path,
+            'file_size': f_sz,
+            'duration_sec': round(ch_dur, 2),
+            'formatted_duration': format_duration_hms(ch_dur),
+            'start_offset_sec': round(cum_sec, 2),
+        })
+        cum_sec += ch_dur
+
+    final_title = (book_title or fb_title or folder_name).strip()
+    final_authors = format_normalized_authors_str(authors or fb_authors) or (authors or fb_authors or 'Unknown Author')
+    norm_dir = str(phys_dir).replace('\\', '/')
+    if norm_dir.startswith('/volume1/common/Media/Audiobooks/'):
+        norm_dir = '/audiobooks/' + norm_dir[len('/volume1/common/Media/Audiobooks/'):]
+
+    return {
+        'ok': True,
+        'dir_path': norm_dir,
+        'folder_name': folder_name,
+        'title': final_title,
+        'authors': final_authors,
+        'publisher': publisher or 'Audible / Audiobook',
+        'pub_date': pub_date,
+        'pub_year': pub_year,
+        'asin': asin,
+        'isbn': isbn,
+        'description': description,
+        'cover_bytes': cover_bytes,
+        'total_size': total_size,
+        'total_duration_sec': round(cum_sec, 2),
+        'formatted_duration': format_duration_hms(cum_sec),
+        'chapters_count': len(chapters),
+        'chapters': chapters,
+        'companion_pdfs': companion_pdfs,
+    }
+
+
+def _ensure_audiobook_bookmarks_table() -> None:
+    global _AUDIOBOOK_BOOKMARKS_TABLE_READY
+    if _AUDIOBOOK_BOOKMARKS_TABLE_READY:
+        return
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalog_audiobook_bookmarks (
+                    catalog_item_id VARCHAR(64) PRIMARY KEY,
+                    file_path TEXT DEFAULT '',
+                    chapter_index INTEGER DEFAULT 0,
+                    chapter_title VARCHAR(512) DEFAULT '',
+                    position_sec DOUBLE PRECISION DEFAULT 0.0,
+                    total_elapsed_sec DOUBLE PRECISION DEFAULT 0.0,
+                    total_duration_sec DOUBLE PRECISION DEFAULT 0.0,
+                    progress_pct DOUBLE PRECISION DEFAULT 0.0,
+                    playback_rate DOUBLE PRECISION DEFAULT 1.0,
+                    sleep_timer_minutes INTEGER DEFAULT 30,
+                    bookmarks_json TEXT DEFAULT '[]',
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+        _AUDIOBOOK_BOOKMARKS_TABLE_READY = True
+    except Exception:
+        pass
+
+
+def get_audiobook_bookmark(item_id: Any) -> Dict[str, Any]:
+    if not item_id:
+        return {}
+    _ensure_audiobook_bookmarks_table()
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT chapter_index, chapter_title, position_sec, total_elapsed_sec,
+                       total_duration_sec, progress_pct, playback_rate, sleep_timer_minutes,
+                       bookmarks_json, EXTRACT(EPOCH FROM updated_at)
+                FROM catalog_audiobook_bookmarks
+                WHERE catalog_item_id = %s
+                """,
+                [str(item_id)],
+            )
+            r = cur.fetchone()
+        if not r:
+            return {}
+        try:
+            bms = json.loads(r[8] or '[]')
+        except Exception:
+            bms = []
+        return {
+            'chapter_index': int(r[0] or 0),
+            'chapter_title': r[1] or '',
+            'position_sec': round(float(r[2] or 0.0), 2),
+            'total_elapsed_sec': round(float(r[3] or 0.0), 2),
+            'total_duration_sec': round(float(r[4] or 0.0), 2),
+            'progress_pct': round(float(r[5] or 0.0), 2),
+            'playback_rate': float(r[6] or 1.0),
+            'sleep_timer_minutes': int(r[7] or 30),
+            'bookmarks': bms if isinstance(bms, list) else [],
+            'updated_epoch': float(r[9] or time.time()),
+        }
+    except Exception:
+        return {}
+
+
+def get_all_audiobook_bookmarks_map() -> Dict[str, Dict[str, Any]]:
+    _ensure_audiobook_bookmarks_table()
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT catalog_item_id, chapter_index, chapter_title, position_sec,
+                       total_elapsed_sec, total_duration_sec, progress_pct, playback_rate,
+                       sleep_timer_minutes, bookmarks_json, EXTRACT(EPOCH FROM updated_at)
+                FROM catalog_audiobook_bookmarks
+                """
+            )
+            rows = cur.fetchall()
+        for r in rows:
+            try:
+                bms = json.loads(r[9] or '[]')
+            except Exception:
+                bms = []
+            out[str(r[0])] = {
+                'chapter_index': int(r[1] or 0),
+                'chapter_title': r[2] or '',
+                'position_sec': round(float(r[3] or 0.0), 2),
+                'total_elapsed_sec': round(float(r[4] or 0.0), 2),
+                'total_duration_sec': round(float(r[5] or 0.0), 2),
+                'progress_pct': round(float(r[6] or 0.0), 2),
+                'playback_rate': float(r[7] or 1.0),
+                'sleep_timer_minutes': int(r[8] or 30),
+                'bookmarks': bms if isinstance(bms, list) else [],
+                'updated_epoch': float(r[10] or time.time()),
+            }
+    except Exception:
+        pass
+    return out
+
+
+def save_audiobook_position(
+    item_id: Any,
+    chapter_index: int = 0,
+    chapter_title: str = '',
+    position_sec: float = 0.0,
+    total_elapsed_sec: float = 0.0,
+    total_duration_sec: float = 0.0,
+    playback_rate: float = 1.0,
+    sleep_timer_minutes: int = 30,
+    file_path: str = '',
+    auto_bookmark_label: str = '',
+) -> Dict[str, Any]:
+    _ensure_audiobook_bookmarks_table()
+    cid_str = str(item_id)
+    existing = get_audiobook_bookmark(cid_str)
+    bms = list(existing.get('bookmarks') or [])
+    pos_f = max(0.0, round(float(position_sec or 0.0), 2))
+    tot_el = max(0.0, round(float(total_elapsed_sec or 0.0), 2))
+    tot_dur = max(0.0, round(float(total_duration_sec or existing.get('total_duration_sec') or 0.0), 2))
+    pct = round(min(100.0, (tot_el / tot_dur) * 100.0), 2) if tot_dur > 0 else float(existing.get('progress_pct') or 0.0)
+
+    if auto_bookmark_label:
+        bm_entry = {
+            'id': f"bm_{int(time.time() * 1000)}",
+            'label': auto_bookmark_label[:200],
+            'chapter_index': int(chapter_index),
+            'chapter_title': str(chapter_title or '')[:250],
+            'position_sec': pos_f,
+            'formatted_position': format_duration_hms(pos_f),
+            'created_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        }
+        bms.insert(0, bm_entry)
+        bms = bms[:50]
+
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO catalog_audiobook_bookmarks (
+                    catalog_item_id, file_path, chapter_index, chapter_title,
+                    position_sec, total_elapsed_sec, total_duration_sec, progress_pct,
+                    playback_rate, sleep_timer_minutes, bookmarks_json, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (catalog_item_id) DO UPDATE SET
+                    file_path = CASE WHEN EXCLUDED.file_path <> '' THEN EXCLUDED.file_path ELSE catalog_audiobook_bookmarks.file_path END,
+                    chapter_index = EXCLUDED.chapter_index,
+                    chapter_title = EXCLUDED.chapter_title,
+                    position_sec = EXCLUDED.position_sec,
+                    total_elapsed_sec = EXCLUDED.total_elapsed_sec,
+                    total_duration_sec = CASE WHEN EXCLUDED.total_duration_sec > 0 THEN EXCLUDED.total_duration_sec ELSE catalog_audiobook_bookmarks.total_duration_sec END,
+                    progress_pct = EXCLUDED.progress_pct,
+                    playback_rate = EXCLUDED.playback_rate,
+                    sleep_timer_minutes = EXCLUDED.sleep_timer_minutes,
+                    bookmarks_json = EXCLUDED.bookmarks_json,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                [
+                    cid_str,
+                    str(file_path or ''),
+                    int(chapter_index),
+                    str(chapter_title or '')[:500],
+                    pos_f,
+                    tot_el,
+                    tot_dur,
+                    pct,
+                    float(playback_rate or 1.0),
+                    int(sleep_timer_minutes or 30),
+                    json.dumps(bms, ensure_ascii=False),
+                ],
+            )
+        _BOOKMARKED_SHELF_CACHE['expires_at'] = 0.0
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+    return {'ok': True, 'bookmark_state': get_audiobook_bookmark(cid_str)}
+
+
+def delete_audiobook_bookmark_pin(item_id: Any, bookmark_id: str) -> Dict[str, Any]:
+    _ensure_audiobook_bookmarks_table()
+    cid_str = str(item_id)
+    existing = get_audiobook_bookmark(cid_str)
+    if not existing:
+        return {'ok': True, 'bookmark_state': {}}
+    bms = [b for b in (existing.get('bookmarks') or []) if str(b.get('id')) != str(bookmark_id)]
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE catalog_audiobook_bookmarks
+                SET bookmarks_json = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE catalog_item_id = %s
+                """,
+                [json.dumps(bms, ensure_ascii=False), cid_str],
+            )
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+    return {'ok': True, 'bookmark_state': get_audiobook_bookmark(cid_str)}
+
+
+def _audiobook_cover_bytes_to_data_uri(image_bytes: bytes, max_size: Tuple[int, int] = (420, 420)) -> Optional[str]:
+    if not image_bytes or len(image_bytes) < 256:
+        return None
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img.thumbnail(max_size)
+            if img.mode not in ('RGB', 'L'):
+                img = img.convert('RGB')
+            out_buf = io.BytesIO()
+            img.save(out_buf, format='JPEG', quality=84)
+            b64_str = base64.b64encode(out_buf.getvalue()).decode('utf-8')
+            return f"data:image/jpeg;base64,{b64_str}"
+    except Exception:
+        return None
+
+
+_AUDIOBOOK_DIR_LAST_MTIME: float = 0.0
+
+
+def auto_sync_nas_audiobooks_if_changed(audiobooks_root: str = '/audiobooks') -> Optional[Dict[str, Any]]:
+    """
+    Fast O(1) check of `/audiobooks` directory mtime (`os.stat('/audiobooks').st_mtime`).
+    If new audiobook folders were added or removed in `U:\\Media\\Audiobooks`, automatically runs
+    `sync_nas_audiobooks_to_bookdb()` so new audiobooks appear immediately without waiting for the 4h scan.
+    """
+    global _AUDIOBOOK_DIR_LAST_MTIME
+    try:
+        root_p = _resolve_audiobook_physical_dir(audiobooks_root)
+        if not root_p or not root_p.exists():
+            return None
+        cur_mtime = float(root_p.stat().st_mtime)
+        if cur_mtime != _AUDIOBOOK_DIR_LAST_MTIME:
+            _AUDIOBOOK_DIR_LAST_MTIME = cur_mtime
+            return sync_nas_audiobooks_to_bookdb(audiobooks_root=audiobooks_root, force_refresh=False)
+    except Exception:
+        pass
+    return None
+
+
+def sync_nas_audiobooks_to_bookdb(audiobooks_root: str = '/audiobooks', force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    Scan `/audiobooks` (`U:\\Media\\Audiobooks` / `/volume1/common/Media/Audiobooks`),
+    extract MP4/M4B metadata, cover art, ASIN/ISBN, duration, and chapter Table of Contents,
+    and upsert `CatalogItem(item_type='AUDIOBOOK')`, `FileLocation`, and `catalog_periodical_toc`.
+    """
+    import hashlib
+    root_p = _resolve_audiobook_physical_dir(audiobooks_root)
+    if not root_p or not root_p.exists():
+        return {'ok': False, 'error': f'Audiobooks root not found: {audiobooks_root}'}
+
+    _ensure_periodical_toc_table()
+    existing_locs = {
+        fl.file_path: fl
+        for fl in FileLocation.objects.select_related('catalog_item').filter(file_path__startswith='/audiobooks/')
+    }
+
+    dirs = sorted([d for d in os.listdir(str(root_p)) if os.path.isdir(os.path.join(str(root_p), d))])
+    created_cnt = 0
+    updated_cnt = 0
+    skipped_cnt = 0
+    chapters_indexed = 0
+
+    for d_name in dirs:
+        norm_dir_path = f"/audiobooks/{d_name}"
+        fl_existing = existing_locs.get(norm_dir_path)
+        if fl_existing and not force_refresh and fl_existing.catalog_item and fl_existing.catalog_item.cover_thumbnail:
+            skipped_cnt += 1
+            continue
+
+        info = inspect_audiobook_directory(
+            os.path.join(str(root_p), d_name),
+            include_cover=True,
+            parse_all_chapters=False,
+        )
+        if not info.get('ok') or info.get('chapters_count', 0) == 0:
+            skipped_cnt += 1
+            continue
+
+        title = info['title'][:490]
+        authors = info['authors'][:490]
+        publisher = (info.get('publisher') or 'Audible / Audiobook')[:250]
+        asin = (info.get('asin') or '')[:32] or None
+        isbn = (info.get('isbn') or '')[:32] or None
+        pub_date = info.get('pub_date')
+        pub_year = info.get('pub_year')
+        base_desc = (info.get('description') or '').strip()
+        dur_lbl = info.get('formatted_duration') or ''
+        ch_list = info.get('chapters') or []
+        header_line = f"🎧 Audiobook — {len(ch_list)} chapters • {dur_lbl} total duration"
+        toc_lines = [
+            f"• {ch['title']} ({ch['formatted_duration']})"
+            for ch in ch_list[:60]
+        ]
+        if len(ch_list) > 60:
+            toc_lines.append(f"• ... and {len(ch_list) - 60} more chapters")
+        toc_block = "Table of Contents:\n" + "\n".join(toc_lines) if toc_lines else ""
+        full_desc = "\n\n".join(p for p in (header_line, base_desc, toc_block) if p)
+
+        cover_thumb = None
+        if info.get('cover_bytes'):
+            cover_thumb = _audiobook_cover_bytes_to_data_uri(info['cover_bytes'])
+
+        if fl_existing and fl_existing.catalog_item:
+            it = fl_existing.catalog_item
+            it.title = title
+            it.authors = authors
+            it.publisher = publisher
+            if asin and not it.asin:
+                it.asin = asin
+            if isbn and not it.isbn:
+                it.isbn = isbn
+            if pub_date and not it.pub_date:
+                it.pub_date = pub_date
+            it.description = full_desc
+            if cover_thumb:
+                it.cover_thumbnail = cover_thumb
+            it.item_type = 'AUDIOBOOK'
+            it.save()
+            fl_existing.file_format = 'M4B'
+            fl_existing.file_size = int(info.get('total_size') or 0)
+            fl_existing.library_name = 'Audiobooks'
+            fl_existing.library_path = '/audiobooks'
+            fl_existing.save(update_fields=['file_format', 'file_size', 'library_name', 'library_path'])
+            updated_cnt += 1
+        else:
+            it = CatalogItem.objects.create(
+                title=title,
+                authors=authors,
+                publisher=publisher,
+                pub_date=pub_date,
+                asin=asin,
+                isbn=isbn,
+                item_type='AUDIOBOOK',
+                description=full_desc,
+                cover_thumbnail=cover_thumb,
+            )
+            FileLocation.objects.create(
+                catalog_item=it,
+                file_path=norm_dir_path,
+                file_name=d_name,
+                file_format='M4B',
+                file_size=int(info.get('total_size') or 0),
+                file_hash=hashlib.sha256(norm_dir_path.encode('utf-8')).hexdigest(),
+                library_name='Audiobooks',
+                library_path='/audiobooks',
+            )
+            created_cnt += 1
+
+        # Save chapters into catalog_periodical_toc using batch executemany
+        try:
+            from django.db import connection
+            toc_rows = [
+                [
+                    str(it.id),
+                    norm_dir_path,
+                    'Audiobooks',
+                    title[:250],
+                    pub_year,
+                    int(ch['number']),
+                    f"Ch. {ch['number']}",
+                    str(ch['title'])[:480],
+                    authors[:480],
+                    str(ch['formatted_duration'])[:60],
+                    '',
+                    'audiobook_chapters',
+                ]
+                for ch in ch_list
+            ]
+            with connection.cursor() as cur:
+                cur.execute("DELETE FROM catalog_periodical_toc WHERE catalog_item_id = %s", [str(it.id)])
+                if toc_rows:
+                    cur.executemany(
+                        """
+                        INSERT INTO catalog_periodical_toc (
+                            catalog_item_id, file_path, series_title, issue_title, pub_year,
+                            entry_order, section, article_title, article_authors, page_number,
+                            summary, extract_method, created_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        """,
+                        toc_rows,
+                    )
+                    chapters_indexed += len(toc_rows)
+        except Exception:
+            pass
+
+    # Prune any stale /audiobooks/ FileLocation rows whose folder was removed or renamed on disk
+    active_dir_paths = {f"/audiobooks/{d_name}" for d_name in dirs}
+    pruned_cnt = 0
+    for old_fp, old_fl in list(existing_locs.items()):
+        if old_fp not in active_dir_paths:
+            try:
+                old_cid = old_fl.catalog_item_id
+                old_fl.delete()
+                if old_cid and not FileLocation.objects.filter(catalog_item_id=old_cid).exists():
+                    CatalogItem.objects.filter(id=old_cid, item_type='AUDIOBOOK').delete()
+                pruned_cnt += 1
+            except Exception:
+                pass
+
+    return {
+        'ok': True,
+        'total_dirs': len(dirs),
+        'created': created_cnt,
+        'updated': updated_cnt,
+        'skipped': skipped_cnt,
+        'pruned': pruned_cnt,
+        'chapters_indexed': chapters_indexed,
+    }
+
 
 
 

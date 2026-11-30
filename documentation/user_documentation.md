@@ -19,13 +19,18 @@ MyLibrary consists of four integrated components:
 
 Access the main catalog at **`http://192.168.1.43:8080/mylibrary/`**.
 
-### Search, Filtering & On-Demand Enrichment
+### Search, Filtering, Table of Contents (`toc:`) & On-Demand Enrichment
 
-- **Full-Catalog Search Across All Books**: Search by title, author, ISBN, ASIN, publisher, or physical filename (`files__file_name`).
-- **One-Click On-Demand Enrichment (`✨ Enrich Now`) & AI Description Generation (`✨ AI Generate Description from Content`)**:
-  - Click **`✨ Enrich Now`** on any book card or inside **View Details** (or **`✨ Enrich File`** on a specific file location) to immediately run `epubmeta` on the physical `.epub` / `.pdf` file on the NAS, rewrite its embedded OPF/XMP metadata, and update its cover, ISBN, author, and synopsis in `BookDB`.
+- **Full-Catalog Search Across All Books, Periodicals & Conference Papers**: Search by title, author, Table of Contents (`toc:`), ISBN, ASIN, publisher, or physical filename (`files__file_name`). Plain `author:` queries also search contributor authors inside `catalog_periodical_toc`.
+- **Table of Contents Extraction (`catalog_periodical_toc`) for Magazines, Conference Proceedings & Books**:
+  - Parses and stores article/story/paper titles, section/track headings, contributor authors, and page numbers in `catalog_periodical_toc` and appends a bulleted `Table of Contents:` to the item's synopsis.
+  - **In View Details (All Types)**: Click **`Extract Table of Contents`** in the Synopsis header or Table of Contents section inside **View Details** for any item type.
+  - **On Cards & During Enrichment**: Click **`📑 TOC`** on any periodical or conference proceedings card, check **`AI Extract TOC`** before clicking **Enrich**, or use **`📑 Batch AI Extract TOCs`** (with **`∞ Auto-Loop`**) when browsing Periodicals. Any AI usage on a magazine or enrichment of an *International Conference / Proceedings / Workshop / Symposium* volume automatically extracts its Table of Contents.
+- **One-Click On-Demand Enrichment (`✨ Enrich Now`), Batch Review Tools & AI Description Generation**:
+  - Click **`✨ Enrich Now`** on any book card or inside **View Details** (or **`✨ Enrich Page`** + **`∞ Auto-Loop`**) to immediately run `epubmeta` on the physical `.epub` / `.pdf` file on the NAS, rewrite its embedded OPF/XMP metadata, and update its cover, ISBN, author, and synopsis in `BookDB`.
   - Check **"Enrich search results on demand"** beneath the search bar (or append `+enrich` to your search query) to automatically enrich top unenriched search results right as you search!
-  - **AI Generate Description from Content (`POST /mylibrary/api/ai-description/`)**: Click **`✨ AI Generate Description from Content`** on any book card, inside **View Details** (next to *Synopsis*), or inside the **Review Modal** to read the book's actual front-matter text, table of contents, and opening pages and generate a factual 2–4 sentence synopsis via Gemini AI (`generate_description_from_content`), saving it directly to `BookDB` and `scanner_state.db`.
+  - **Switched Title/Author & Batch AI Expand Tools**: On the **In Review** and **No Match** shelves, click **`⇄ Check & Fix Switched`** or **`✨ Batch AI Expand & Synopsis`** to repair and enrich items in the background; the shelf automatically refreshes when a batch finishes.
+  - **AI Generate Description from Content (`POST /mylibrary/api/ai-description/`) & AI Generate Title & Author (`POST /mylibrary/api/ai-title-author/`)**: Read the book's actual front-matter text, table of contents, and opening pages to generate a factual 2–4 sentence synopsis or repair title/author metadata via Gemini AI, saving directly to `BookDB`.
 - **Instant Autocomplete**: Typing 2+ characters displays matching title and author suggestions.
 - **Virtual Bookshelves & Faceted Filters**: Browse `Interesting Books`, `Bad Metadata`, `Bookmarked & Reading in Moon+` (with `100% Read`, `Unread <100%`, and `Reading 1–99%` progress pills), `Highlights & Notes (.an)`, `Enriched Books`, `Missing / Text Cover`, `Enriched Duplicates`, `Needs Enriching`, `In Review`, `Removed Protection (nodrm)`, **`Packt Books`** (`Computer Mags & FAQ/978`, sorted by most recent file modification date first), `Moved to toMags`, `Recently Published (1 Yr)`, `Purchased on Amazon`, `Kindle+`, `Amazon Bookmarked`, `Purchased on Audible`, `Amazon Only (Not on NAS)`, and `Matched to NAS Books`, or filter by **Catalog Type**, **File Format**, **Enriched Tags**, and **Enriched Collections**.
 - **Book Details Modal & Cover Intelligence**:

@@ -595,35 +595,55 @@
     const badgeBoxClass = 'mylib-search-card-bar';
     targets.forEach((mountEl) => {
       if (!mountEl || !mountEl.isConnected) return;
-      let bar = mountEl.querySelector(`.${badgeBoxClass}`);
-      if (!bar) {
-        bar = document.createElement('div');
-        bar.className = badgeBoxClass;
-        bar.style.cssText =
-          'position:relative; z-index:10; margin-top:6px; padding:5px 7px; border-radius:6px; background:rgba(15,23,42,0.94); border:1px solid rgba(56,189,248,0.35); display:flex; flex-wrap:wrap; align-items:center; gap:5px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; font-size:11px; line-height:1.25;';
-        mountEl.appendChild(bar);
-      }
-      bar.style.borderColor = borderColor;
-      bar.innerHTML = `${statusHtml}${ownedCardHtml}${annasBtnHtml}${annasTitleBtnHtml}${authorBtnHtml}`;
-      bar.querySelectorAll('button[data-open-url]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const target = btn.getAttribute('data-open-url');
-          if (target) window.open(target, '_blank', 'noopener');
+      try {
+        const cs = window.getComputedStyle(mountEl);
+        if (cs && cs.display && cs.display.includes('flex') && cs.flexDirection === 'row') {
+          mountEl.style.flexWrap = 'wrap';
+        }
+            // Ensure fixed-height / overflow:hidden shop cards (e.g. link.springer.com/shop) expand to show the badge bar
+            let cur = mountEl;
+            for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
+              const curCs = window.getComputedStyle(cur);
+              if (curCs && (curCs.overflow === 'hidden' || curCs.overflowY === 'hidden')) {
+                cur.style.maxHeight = 'none';
+                cur.style.height = 'auto';
+              }
+              if (cur === card.cardEl) break;
+              cur = cur.parentElement;
+            }
+          } catch (_) { }
+          let bar = mountEl.querySelector(`.${badgeBoxClass}`);
+          if (!bar) {
+            bar = document.createElement('div');
+            bar.className = badgeBoxClass;
+            bar.style.cssText =
+            'position:relative; z-index:10; width:100%; flex:0 0 100%; grid-column:1 / -1; box-sizing:border-box; margin-top:6px; padding:5px 7px; border-radius:6px; background:rgba(15,23,42,0.94); border:1px solid rgba(56,189,248,0.35); display:flex; flex-wrap:wrap; align-items:center; gap:5px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; font-size:11px; line-height:1.25;';
+            bar.addEventListener('click', (e) => {
+              e.stopPropagation();
+            });
+            mountEl.appendChild(bar);
+          }
+          bar.style.borderColor = borderColor;
+          bar.innerHTML = `${statusHtml}${ownedCardHtml}${annasBtnHtml}${annasTitleBtnHtml}${authorBtnHtml}`;
+          bar.querySelectorAll('button[data-open-url]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const target = btn.getAttribute('data-open-url');
+              if (target) window.open(target, '_blank', 'noopener');
+            });
+          });
+          bar.querySelectorAll('button[data-retry-card]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              card.libResult = null;
+              card.requestedAt = 0;
+              renderSearchCardBadge(card);
+              scanSearchCardsOnPage(new URL(window.location.href));
+            });
+          });
         });
-      });
-      bar.querySelectorAll('button[data-retry-card]').forEach((btn) => {
-        btn.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          card.libResult = null;
-          card.requestedAt = 0;
-          renderSearchCardBadge(card);
-          scanSearchCardsOnPage(new URL(window.location.href));
-        });
-      });
-    });
   }
 
   function scanSearchCardsOnPage(url) {
@@ -1243,7 +1263,7 @@
                 ok = true;
                 break;
               }
-            } catch (_) {}
+            } catch (_) { }
           }
 
           // 2. Fallback: click the "Edit" link next to the device name in the DOM table!

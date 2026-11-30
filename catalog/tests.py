@@ -428,7 +428,9 @@ class CatalogSyncTests(TestCase):
             conn.commit()
             conn.close()
 
+            tmp_cache = Path(tmpdir) / "quarantined_shelf_cache.json"
             with patch('catalog.opds._get_scanner_db_path', return_value=tmp_db), \
+                 patch('catalog.opds._get_quarantined_shelf_cache_file', return_value=tmp_cache), \
                  patch('catalog.opds.is_postgres_scanner_enabled', return_value=False), \
                  patch('catalog.opds.connect_scanner_db', side_effect=lambda p, timeout=5.0: sqlite3.connect(str(p))):
                 api_url = reverse('catalog:api_quarantined_missing')

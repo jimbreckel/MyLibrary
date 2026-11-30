@@ -54,6 +54,7 @@
       .replace(/^by\s*:?\s+/i, '')
       .replace(/Visit Amazon's\s+(.+?)\s+Page/gi, '$1')
       .replace(/\s*\((?:Author|Editor|Translator|Illustrator|Contributor)s?\)/gi, '')
+      .replace(/\s*\(?\bet\s+al\.?\)?/gi, '')
       .replace(/\s*(?:Foreword|Preface|Introduction|Afterword)\s+by\b[\s\S]*$/i, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -82,7 +83,7 @@
             .filter(Boolean);
           if (names.length > 0) return Array.from(new Set(names)).join(', ');
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     return '';
   }
@@ -115,7 +116,7 @@
           const norm = normalizeIsbn13(m[1]);
           if (norm.digits) return norm;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
 
     return { raw: '', digits: '' };
@@ -132,7 +133,7 @@
           const txt = (contentAttr || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
           if (txt) return txt;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     return '';
   }
@@ -152,7 +153,7 @@
         if (values.length > 0) {
           return Array.from(new Set(values)).join(', ');
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     return '';
   }
@@ -164,7 +165,7 @@
       try {
         const el = doc.querySelector(sel);
         if (el) return el;
-      } catch (_) {}
+      } catch (_) { }
     }
     return null;
   }
@@ -873,7 +874,7 @@
                 return String(item.name).replace(/\s+/g, ' ').trim();
               }
             }
-          } catch (_) {}
+          } catch (_) { }
         }
         // 2. Check H1
         const h1 = firstElementBySelectors(doc, ['h1.book-title', '.book-details h1', 'h1[itemprop="name"]', 'h1']);
@@ -1009,7 +1010,7 @@
                   .trim();
               }
             }
-          } catch (_) {}
+          } catch (_) { }
         }
         // 3. Check og:title or document.title
         const ogTitle = doc.querySelector('meta[property="og:title"]');
@@ -1155,7 +1156,7 @@
               const raw = m[1] || m[0];
               return { raw, digits: raw.replace(/[^0-9Xx]/g, '').toUpperCase() };
             }
-          } catch (_) {}
+          } catch (_) { }
         }
         if (cfg.isbnSelector) {
           const txt = firstTextBySelectors(doc, splitSelectors(cfg.isbnSelector));
@@ -1466,313 +1467,516 @@
       });
     }
 
-    // 6. Springer Link Search & Series Cards (link.springer.com/search?source=new-es&..., /search, /series/...)
+    // 6. Springer Link Search, Shop & Series Cards (link.springer.com/shop/..., /search, /series/...)
     if (/^(?:link\.)?springer\.com$/i.test(host) && !/^\/(?:book|referencework|referenceworkentry|chapter|article)\//i.test(url.pathname || '')) {
-      let items = Array.from(
-        doc.querySelectorAll(
-          'li[data-test="search-result-item"], [data-test="results-list"] > li, ol#results-list > li, li.app-card-open, div.app-card-open, li.c-card-open, div.c-card-open, article.app-card-open, article.c-card-open'
-        )
+      // Helper to query across both light DOM and any open Shadow DOM roots
+      const queryAllDeep = (root, selector) => {
+        const out = [];
+        const visit = (node) => {
+          if (!node || !node.querySelectorAll) return;
+          try {
+            out.push(...node.querySelectorAll(selector));
+          } catch (_) { }
+          const allEls = node.querySelectorAll('*');
+          for (let i = 0; i < allEls.length; i++) {
+            if (allEls[i].shadowRoot) visit(allEls[i].shadowRoot);
+          }
+        };
+        visit(root);
+        return out;
+      };
+
+      const isInsideNavOrFilterBox = (el) => {
+        if (!el || !el.closest) return false;
+        if (el.closest('header, footer, nav, aside, [role="navigation"]')) return true;
+        // Check if inside the narrow left "Filters" box (avoid matching broad layout wrappers)
+        let cur = el;
+        for (let d = 0; d < 5 && cur && cur !== doc.body; d++) {
+          const txt = (cur.textContent || '').replace(/\s+/g, ' ').trim();
+          if (cur.clientWidth > 0 && cur.clientWidth < 360 && /^Filters\b/i.test(txt) && /Best Sellers|Collection Type|Price Range/i.test(txt)) {
+            return true;
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
+      let items = queryAllDeep(
+        doc,
+        'li[data-test="search-result-item"], [data-test="results-list"] > li, ol#results-list > li, li.app-card-open, div.app-card-open, li.c-card-open, div.c-card-open, article.app-card-open, article.c-card-open'
       );
       if (items.length === 0) {
-        items = Array.from(doc.querySelectorAll('main ol > li, main ul > li, ol.u-list-reset > li')).filter((li) =>
+        items = queryAllDeep(doc, 'main ol > li, main ul > li, ol.u-list-reset > li').filter((li) =>
           Boolean(li.querySelector('h2 a[href], h3 a[href], a[href*="/book/"], a[href*="/chapter/"], a[href*="/referencework"]'))
         );
       }
-      // Deduplicate nested matches (e.g. if an <li> contains a <div class="app-card-open">)
-      const uniqueItems = items.filter((el) => !items.some((other) => other !== el && other.contains(el)));
 
-      uniqueItems.forEach((item, idx) => {
-        const headingLink = item.querySelector(
-          '.app-card-open__heading a[href], .c-card-open__heading a[href], [data-test="search-result-title"] a[href], h2 a[href], h3 a[href], a.title[href]'
+      // Springer Shop (/shop/...) & modern Grid / Catalog card discovery
+      if (items.length === 0 || /^\/shop\b/i.test(url.pathname || '')) {
+        const shopCandidates = [];
+        // Seed from all images, book links, copyright years, "(et al.)", and price nodes
+        const seedEls = queryAllDeep(
+          doc,
+          'img, picture, a[href*="/book/"], a[href*="/referencework/"], a[href*="10.1007/"], a[href*="978"], a[href*="979"], [data-test*="card" i], [data-test*="product" i], [class*="card" i]'
         );
-        const headingEl =
-          headingLink ||
-          item.querySelector('.app-card-open__heading, .c-card-open__heading, [data-test="search-result-title"], h2, h3');
-        if (!headingEl) return;
 
-        const headingTitle = (headingEl.textContent || '').replace(/\s+/g, ' ').trim();
-        const primaryHref = (headingLink && headingLink.getAttribute('href')) || '';
-
-        // Check if this card is a Book Chapter / Reference Work Entry that also links to its parent Book
-        const parentBookLink = item.querySelector('a[href*="/book/"], a[href*="/referencework/"]');
-        const parentBookHref = (parentBookLink && parentBookLink.getAttribute('href')) || '';
-        const parentBookTitle =
-          parentBookLink && parentBookLink !== headingLink
-            ? (parentBookLink.textContent || '').replace(/\s+/g, ' ').trim()
-            : '';
-
-        // Extract ISBN-13 (preserving hyphenated raw form if available) from book/chapter DOI link, cover image URL, or card text
-        const coverImg = item.querySelector('img[src*="978"], img[src*="979"], img[data-src*="978"], img[data-src*="979"]');
-        const imgSrc = (coverImg && (coverImg.getAttribute('src') || coverImg.getAttribute('data-src'))) || '';
-        const candidateIsbnSource = `${parentBookHref} ${primaryHref} ${imgSrc} ${item.innerText || ''}`;
-        const mIsbn = candidateIsbnSource.match(/(97[89]-[0-9\-]{10,14}|97[89][0-9]{10})/);
-        const isbnRaw = mIsbn ? mIsbn[1].replace(/_.*$/, '') : '';
-        const isbnDigits = isbnRaw ? isbnRaw.replace(/[^0-9]/g, '') : '';
-
-        // For chapters with a known parent book title, prefer the parent book title for library lookup
-        const isChapterOrEntry = /\/(?:chapter|referenceworkentry)\//i.test(primaryHref);
-        const title = (isChapterOrEntry && parentBookTitle) ? parentBookTitle : headingTitle;
-        if (!title && !isbnDigits) return;
-
-        // Extract authors/editors cleanly
-        let author = '';
-        const authorContainer = item.querySelector(
-          '.app-card-open__authors, .c-card-open__authors, .c-author-list, [data-test="authors"], [data-test="author-text"], .authors'
-        );
-        if (authorContainer) {
-          const authorNodes = Array.from(authorContainer.querySelectorAll('li, a, span[itemprop="name"]'));
-          if (authorNodes.length > 0) {
-            const names = authorNodes
-              .map((n) => cleanExtractedAuthor((n.textContent || '').replace(/,\s*$/, '')))
-              .filter((n) => n && !/^and$/i.test(n) && !/^\+\d+$/i.test(n));
-            if (names.length > 0) {
-              author = Array.from(new Set(names)).join(', ');
+        const allNodes = queryAllDeep(doc, 'span, div, p, small, li, article, a');
+        for (let i = 0; i < allNodes.length; i++) {
+          const n = allNodes[i];
+            const t = (n.textContent || '').replace(/\s+/g, ' ').trim();
+            if (
+              t.length >= 4 &&
+              t.length <= 90 &&
+              (/©\s*(?:19|20)\d{2}\b/.test(t) || /\(et\s+al\.?\)/i.test(t) || /^(?:[$€£¥]|CHF|USD|EUR|GBP)\s*\d+[.,]\d{2}\b/i.test(t))
+            ) {
+              seedEls.push(n);
             }
           }
-          if (!author) {
-            author = cleanExtractedAuthor(authorContainer.textContent);
+
+            const countYearsIn = (el) => (((el && el.textContent) || '').match(/(?:©|\b)(?:19[5-9]\d|20[0-3]\d)\b/g) || []).length;
+            const countEtAlIn = (el) => (((el && el.textContent) || '').match(/\(et\s+al\.?\)/gi) || []).length;
+            const countPricesIn = (el) => (((el && el.textContent) || '').match(/(?:[$€£¥]\s*\d+[.,]\d{2}|\d+[.,]\d{2}\s*[$€£¥])/g) || []).length;
+            const countImagesIn = (el) => {
+              if (!el || !el.querySelectorAll) return 0;
+                const imgs = Array.from(el.querySelectorAll('img')).filter((img) => {
+                  const w = img.naturalWidth || img.width || img.clientWidth || 0;
+                return w === 0 || w >= 32;
+              });
+              return imgs.length;
+            };
+
+            seedEls.forEach((seed) => {
+              if (!seed || isInsideNavOrFilterBox(seed)) return;
+              let cur = seed.tagName === 'IMG' || seed.tagName === 'PICTURE' ? seed.parentElement : seed;
+              let bestCard = null;
+              for (let depth = 0; depth < 8 && cur && cur !== doc.body && cur !== doc.documentElement; depth++) {
+                if (/^(?:MAIN|HEADER|FOOTER|NAV|ASIDE)$/i.test(cur.tagName || '')) break;
+                if (isInsideNavOrFilterBox(cur)) break;
+
+                const txt = (cur.textContent || '').replace(/\s+/g, ' ').trim();
+                // Skip promotional top hero banner ("Free shipping worldwide Save on selected books & eBooks")
+                if (/Free shipping worldwide/i.test(txt)) break;
+
+                const imgCount = countImagesIn(cur);
+                const etAlCount = countEtAlIn(cur);
+                const priceCount = countPricesIn(cur);
+                const copyMatches = (txt.match(/©\s*(?:19|20)\d{2}\b/g) || []).length;
+                const width = cur.clientWidth || 0;
+
+                  // Stop as soon as cur spans multiple cards
+                  if (
+                    copyMatches > 1 ||
+                    etAlCount > 1 ||
+                    imgCount > 2 ||
+                    priceCount > 2 ||
+                    (width > 620 && (imgCount > 1 || priceCount > 1 || copyMatches > 1 || etAlCount > 1))
+                  ) {
+                    break;
+                  }
+
+            const hasCardSignals =
+                    copyMatches === 1 ||
+                    etAlCount === 1 ||
+                    (priceCount >= 1 && (imgCount >= 1 || countYearsIn(cur) >= 1)) ||
+                    Boolean(
+                      (cur.tagName === 'A' && /\/book\/|\/referencework\/|97[89]|10\.1007/i.test(cur.getAttribute('href') || '')) ||
+                      (cur.querySelector && cur.querySelector('a[href*="/book/"], a[href*="/referencework/"], a[href*="978"], a[href*="10.1007/"]'))
+                    );
+
+                    if (txt.length >= 12 && txt.length <= 900 && hasCardSignals && imgCount >= 1) {
+                      bestCard = cur;
+                    }
+                    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+                  }
+                  if (bestCard && !shopCandidates.includes(bestCard)) {
+                    shopCandidates.push(bestCard);
+                  }
+                });
+
+            shopCandidates.forEach((c) => {
+              if (!items.includes(c)) items.push(c);
+            });
           }
-        }
 
-        // Extract publication year (supports 1900–2039 for classic & modern Springer publications)
-        const metaEl = item.querySelector(
-          '[data-test="published-on"], [data-test="publication-date"], .app-card-open__meta, .c-card-open__meta, .c-meta, .enumeration'
-        );
-        const metaTxt = (metaEl && metaEl.textContent) || '';
-        const ym = metaTxt.match(/\b(19[0-9]{2}|20[0-3][0-9])\b/);
-        const pub_year = ym ? parseInt(ym[1], 10) : null;
+          // Discard any multi-card container in `items` that wraps multiple book images/years
+          const singleCardItems = items.filter((el) => {
+            const copyMatches = (((el && el.textContent) || '').match(/©\s*(?:19|20)\d{2}\b/g) || []).length;
+            const imgs = el.querySelectorAll ? el.querySelectorAll('img').length : 0;
+            return copyMatches <= 1 && imgs <= 2;
+          });
+          // Then deduplicate nested single-card pairs by keeping the outermost single-card element
+          const uniqueItems = singleCardItems.filter((el) => !singleCardItems.some((other) => other !== el && other.contains(el)));
+          const seenSpringerCardKeys = new Set();
 
-        const mountEl =
-          item.querySelector('.app-card-open__main, .c-card-open__main, .app-card-open__meta, .c-card-open__meta') ||
-          item;
+          const isBannerOrMetaLine = (str) =>
+            /^(?:new\s+release|best\s*seller|bestseller|open\s+access|forthcoming|ebook|hardcover|softcover|paperback|book|article|chapter)$/i.test(
+              str
+            ) ||
+            /^(?:[$€£¥]|CHF|USD|EUR|GBP)\s*\d/i.test(str) ||
+            /^\d+[.,]\d{2}(?:\s*(?:[$€£¥]|CHF|USD|EUR|GBP))?(?:\s+[$€£¥]?\d+[.,]\d{2})?$/i.test(str) ||
+            /^©\s*(?:19|20)\d{2}\b/.test(str);
 
-        cards.push({
-          key: `springer_card_${isbnDigits || idx}_${(headingTitle || title).slice(0, 28)}`,
-          siteName: 'Springer',
-          isbnRaw,
-          isbnDigits,
-          title,
-          chapterTitle: (isChapterOrEntry && parentBookTitle && headingTitle !== parentBookTitle) ? headingTitle : '',
-          author,
-          edition: '',
-          pub_year,
-          cardEl: item,
-          mountEl
-        });
-      });
-    }
-
-    // 7. Simon & Schuster Search, eBook Deals, Author & Series Cards
-    if (/(^|\.)simonandschuster\.(com|co\.uk|ca|com\.au|co\.in)$/i.test(host) && !/^\/books\/[^/]+/i.test(url.pathname || '')) {
-      const bookLinks = Array.from(doc.querySelectorAll('a[href*="/books/"]'));
-      const seenCardEls = new Set();
-
-      bookLinks.forEach((linkEl, idx) => {
-        const href = linkEl.getAttribute('href') || '';
-        const mHref = href.match(/\/books\/([^/?#]+)(?:\/([^/?#]+))?(?:\/([^/?#]+))?\/(97[89][0-9\-]{10,14}|\d{9}[0-9Xx])(?:[/?#]|$)/i);
-        if (!mHref) return;
-
-        const cardEl =
-          linkEl.closest('.book-item, .book-card, .product-card, .search-result-item, article, li') ||
-          linkEl.parentElement;
-        if (!cardEl || seenCardEls.has(cardEl)) return;
-        seenCardEls.add(cardEl);
-
-        const slugTitle = decodeURIComponent(mHref[1] || '').replace(/-/g, ' ').trim();
-        const slugPart2 = decodeURIComponent(mHref[2] || '').replace(/-/g, ' ').trim();
-        const isbnObj = normalizeIsbn13(mHref[4]);
-
-        const titleEl = cardEl.querySelector('.book-title, .title, h2, h3, h4');
-        const imgEl = cardEl.querySelector('img[alt]');
-        const title =
-          (titleEl && titleEl.textContent.replace(/\s+/g, ' ').trim()) ||
-          (imgEl && (imgEl.getAttribute('alt') || '').replace(/\s+/g, ' ').trim()) ||
-          slugTitle;
-        if (!title && !isbnObj.digits) return;
-
-        const authorEl = cardEl.querySelector('.book-author, .author, a[href*="/authors/"]');
-        const author =
-          (authorEl && cleanExtractedAuthor(authorEl.textContent)) ||
-          (slugPart2 && !/^97[89]\d{10}$/.test(slugPart2) ? slugPart2 : '');
-
-        cards.push({
-          key: `sands_card_${isbnObj.digits || idx}_${title.slice(0, 24)}`,
-          siteName: 'Simon & Schuster',
-          isbnRaw: isbnObj.raw,
-          isbnDigits: isbnObj.digits,
-          title,
-          author,
-          edition: '',
-          pub_year: null,
-          cardEl,
-          mountEl: cardEl
-        });
-      });
-    }
-
-    // 8. Packt Catalog, Search, Owned & Category Cards (packtpub.com/en-us/search, /catalog, subscription.packtpub.com/owned, etc.)
-    if (/(^|\.)packtpub\.com$/i.test(host) && !/^(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/(?:product|book|video)\/[^/]+/i.test(url.pathname || '')) {
-      const productNodes = Array.from(
-        doc.querySelectorAll(
-          'a[href*="/product/"], a[href*="/book/"], a[href*="/video/"], img[src*="static.packt-cdn.com/products/"], img[src*="content.packt.com/"]'
-        )
-      );
-      const seenCardEls = new Set();
-
-      productNodes.forEach((nodeEl, idx) => {
-        const cardEl =
-          nodeEl.closest(
-            '.product-card, [class*="product-card"], [class*="ProductCard"], [class*="owned"], .search-result-item, .card, tr, article, li'
-          ) || nodeEl.parentElement;
-        if (!cardEl || seenCardEls.has(cardEl)) return;
-
-        // Find ISBN from links, image URLs, or card text
-        let rawIsbnStr = '';
-        let slugTitle = '';
-        const linkEl = cardEl.querySelector('a[href*="/product/"], a[href*="/book/"], a[href*="/video/"]') || (nodeEl.tagName === 'A' ? nodeEl : null);
-        if (linkEl) {
-          const href = linkEl.getAttribute('href') || '';
-          const mProd = href.match(/\/(?:product|book|video)\/([^/?#]+?)(?:[\/\-](97[89][0-9]{10}|\d{9}[0-9Xx]))(?:[\/?#]|$)/i);
-          const mBook = href.match(/\/(?:book|video)\/[^/?#]+\/(97[89][0-9]{10}|\d{9}[0-9Xx])(?:[\/?#]|$)/i);
-          if (mProd) {
-            slugTitle = decodeURIComponent(mProd[1] || '')
-              .replace(/-/g, ' ')
-              .trim()
-              .replace(/\b[a-z]/g, (c) => c.toUpperCase());
-            rawIsbnStr = mProd[2];
-          } else if (mBook) {
-            rawIsbnStr = mBook[1];
-          }
-        }
-        if (!rawIsbnStr) {
-          const imgWithIsbn = cardEl.querySelector('img[src*="static.packt-cdn.com/products/"], img[src*="content.packt.com/"]');
-          if (imgWithIsbn) {
-            const mImg = (imgWithIsbn.getAttribute('src') || '').match(/\/(97[89][0-9]{10})(?:\/|\.)/);
-            if (mImg) rawIsbnStr = mImg[1];
-          }
-        }
-        if (!rawIsbnStr) {
-          const mTxt = (cardEl.textContent || '').match(/\b(97[89][0-9\-]{10,14})\b/);
-          if (mTxt) rawIsbnStr = mTxt[1];
-        }
-
-        const isbnObj = rawIsbnStr ? normalizeIsbn13(rawIsbnStr) : { raw: '', digits: '' };
-
-        const titleEl = cardEl.querySelector(
-          '.product-card__title, [class*="product-title"], [class*="title"], h2, h3, h4, h5, strong'
-        );
-        const imgEl = cardEl.querySelector('img[alt]');
-        const rawTitle =
-          (titleEl && titleEl.textContent.replace(/\s+/g, ' ').trim()) ||
-          (imgEl && (imgEl.getAttribute('alt') || '').replace(/\s+/g, ' ').trim()) ||
-          (linkEl && linkEl.textContent && linkEl.textContent.replace(/\s+/g, ' ').trim()) ||
-          slugTitle;
-        const title = rawTitle.replace(/\s*\[(?:Video|eBook|Print|Book|Audio)\]\s*$/i, '').trim();
-        if (!title && !isbnObj.digits) return;
-
-        seenCardEls.add(cardEl);
-
-        const authorEl = cardEl.querySelector('.product-card__author, [class*="author"], a[href*="/authors/"]');
-        const author = authorEl ? cleanExtractedAuthor(authorEl.textContent.replace(/^by\s+/i, '')) : '';
-
-        const ym = (cardEl.textContent || '').match(/\b(19[8-9]\d|20[0-3]\d)\b/);
-        const pub_year = ym ? parseInt(ym[1], 10) : null;
-
-        cards.push({
-          key: `packt_card_${isbnObj.digits || idx}_${title.slice(0, 24)}`,
-          siteName: 'Packt',
-          isbnRaw: isbnObj.raw,
-          isbnDigits: isbnObj.digits,
-          title,
-          author,
-          edition: '',
-          pub_year,
-          cardEl,
-          mountEl: cardEl
-        });
-      });
-    }
-
-    // 9. Springer My Bookshelf / Library Owned Cards (library.springer.com)
-    if (/^library\.springer\.com$/i.test(host)) {
-      const bookContainers = Array.from(
-        doc.querySelectorAll(
-          '[data-test*="book"], .app-card-open, .c-card-open, .c-card, article, li, tr, .book-item, [class*="book-card"], [class*="BookCard"]'
-        )
-      );
-      const candidateEls =
-        bookContainers.length > 0
-          ? bookContainers
-          : Array.from(doc.querySelectorAll('a[href*="/book/10."], a[href*="978-"], a[href*="978"]')).map(
-              (a) => a.closest('article, li, tr, div') || a.parentElement
+          uniqueItems.forEach((item, idx) => {
+            const headingLink = item.querySelector(
+              '.app-card-open__heading a[href], .c-card-open__heading a[href], [data-test="search-result-title"] a[href], h2 a[href], h3 a[href], h4 a[href], a.title[href]'
             );
-      const seenCardEls = new Set();
 
-      candidateEls.forEach((cardEl, idx) => {
-        if (!cardEl || seenCardEls.has(cardEl)) return;
-        const linkEl = cardEl.querySelector(
-          'a[href*="/book/"], a[href*="/referencework/"], a[href*="link.springer.com"], a[href*="10.1007/"]'
-        );
-        const imgEl = cardEl.querySelector('img[src*="978"], img[alt]');
-        const titleEl = cardEl.querySelector('h2, h3, h4, [class*="title"], [data-test*="title"]');
+            const candidateHeadings = Array.from(
+              item.querySelectorAll(
+                '.app-card-open__heading, .c-card-open__heading, [data-test="search-result-title"], [data-test*="title" i], h2, h3, h4, h5, [class*="title" i], [class*="heading" i]'
+              )
+            );
+            const headingEl =
+              headingLink ||
+              candidateHeadings.find((el) => {
+                const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                return t.length >= 3 && !isBannerOrMetaLine(t);
+              }) ||
+              null;
 
-        let rawIsbnStr = '';
-        if (linkEl) {
-          const mHref = (linkEl.getAttribute('href') || '').match(/(97[89][0-9\-]{10,14})/);
-          if (mHref) rawIsbnStr = mHref[1];
+            const selfHref = item.tagName === 'A' ? item.getAttribute('href') || '' : '';
+            const closestLink = item.closest && item.closest('a[href]');
+            const closestHref = closestLink ? closestLink.getAttribute('href') || '' : '';
+            const anyBookLink = item.querySelector(
+              'a[href*="/book/"], a[href*="/referencework/"], a[href*="10.1007/"], a[href*="978-"], a[href*="978"], a[href]'
+            );
+            const primaryHref =
+              (headingLink && headingLink.getAttribute('href')) ||
+              selfHref ||
+              closestHref ||
+              (anyBookLink && anyBookLink.getAttribute('href')) ||
+              '';
+
+            let headingTitle = headingEl ? (headingEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+            if (!headingTitle || isBannerOrMetaLine(headingTitle)) {
+              const imgWithAlt = item.querySelector('img[alt]');
+              const altTxt = imgWithAlt ? (imgWithAlt.getAttribute('alt') || '').replace(/\s+/g, ' ').trim() : '';
+              if (altTxt.length >= 4 && !/^(?:cover|book\s+cover|image|product\s+image)$/i.test(altTxt) && !isBannerOrMetaLine(altTxt)) {
+                headingTitle = altTxt;
+              }
+            }
+            if (!headingTitle || isBannerOrMetaLine(headingTitle)) {
+              const lines = (item.innerText || item.textContent || '')
+                .split(/\r?\n/)
+                .map((s) => s.replace(/\s+/g, ' ').trim())
+                .filter(Boolean);
+              const titleLine = lines.find(
+                (l) =>
+                  l.length >= 3 &&
+                  !isBannerOrMetaLine(l) &&
+                  !/\(et\s+al\.?\)/i.test(l) &&
+                  !/©\s*(?:19|20)\d{2}\b/.test(l)
+              );
+              if (titleLine) headingTitle = titleLine;
+            }
+
+            // Check if this card is a Book Chapter / Reference Work Entry that also links to its parent Book
+            const parentBookLink = item.querySelector('a[href*="/book/"], a[href*="/referencework/"]');
+            const parentBookHref = (parentBookLink && parentBookLink.getAttribute('href')) || '';
+            const parentBookTitle =
+              parentBookLink && parentBookLink !== headingLink
+                ? (parentBookLink.textContent || '').replace(/\s+/g, ' ').trim()
+                : '';
+
+            // Extract ISBN-13 (preserving hyphenated raw form if available) from links, images, style attributes, data-* attributes, or card text
+            const attrSources = [parentBookHref, primaryHref, selfHref, closestHref];
+            Array.from(item.querySelectorAll('a[href], img, source, [style*="978"], [style*="979"], [data-isbn], [data-ean], [data-doi]')).forEach(
+              (el) => {
+                ['href', 'src', 'data-src', 'srcset', 'style', 'data-isbn', 'data-ean', 'data-doi'].forEach((attr) => {
+                  const val = el.getAttribute && el.getAttribute(attr);
+                  if (val) attrSources.push(val);
+                });
+              }
+            );
+            attrSources.push(item.innerText || item.textContent || '');
+            const candidateIsbnSource = attrSources.join(' ');
+            const mIsbn = candidateIsbnSource.match(/(97[89]-[0-9\-]{10,14}|97[89][0-9]{10})/);
+            const isbnRaw = mIsbn ? mIsbn[1].replace(/_.*$/, '') : '';
+            const isbnDigits = isbnRaw ? isbnRaw.replace(/[^0-9]/g, '') : '';
+
+            // For chapters with a known parent book title, prefer the parent book title for library lookup
+            const isChapterOrEntry = /\/(?:chapter|referenceworkentry)\//i.test(primaryHref);
+            const title = isChapterOrEntry && parentBookTitle && !isBannerOrMetaLine(parentBookTitle) ? parentBookTitle : headingTitle;
+            if (!title && !isbnDigits) return;
+
+            // Extract authors/editors cleanly (including Springer Shop "Ali (et al.)" format)
+            let author = '';
+            const authorContainer = item.querySelector(
+              '.app-card-open__authors, .c-card-open__authors, .c-author-list, [data-test="authors"], [data-test="author-text"], [data-test*="author" i], [class*="author" i], .authors'
+            );
+            if (authorContainer) {
+              const authorNodes = Array.from(authorContainer.querySelectorAll('li, a, span[itemprop="name"]'));
+              if (authorNodes.length > 0) {
+                const names = authorNodes
+                  .map((n) => cleanExtractedAuthor((n.textContent || '').replace(/,\s*$/, '')))
+                  .filter((n) => n && !/^and$/i.test(n) && !/^\+\d+$/i.test(n));
+                if (names.length > 0) {
+                  author = Array.from(new Set(names)).join(', ');
+                }
+              }
+              if (!author) {
+                author = cleanExtractedAuthor(authorContainer.textContent);
+              }
+            }
+            if (!author) {
+              const rawCardText = item.innerText || item.textContent || '';
+              const mEtAl = rawCardText.match(/(?:^|\n|\s)([A-ZÀ-ÖØ-Þ][^\n\r©$€£]{1,55}?)\s*\(et\s+al\.?\)/i);
+              if (mEtAl && mEtAl[1]) {
+                author = cleanExtractedAuthor(mEtAl[1]);
+              } else {
+                const mBeforeCopy = rawCardText.match(/(?:^|\n)\s*([A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ\-'. ]{1,45}?)\s*(?:\n|\s+)©\s*(?:19|20)\d{2}\b/);
+                if (mBeforeCopy && mBeforeCopy[1] && mBeforeCopy[1].trim() !== title && !isBannerOrMetaLine(mBeforeCopy[1].trim())) {
+                  author = cleanExtractedAuthor(mBeforeCopy[1]);
+                }
+              }
+            }
+
+            // Extract publication year (supports 1900–2039 for classic & modern Springer publications, including "© 2025" on Springer Shop)
+            const metaEl = item.querySelector(
+              '[data-test="published-on"], [data-test="publication-date"], .app-card-open__meta, .c-card-open__meta, .c-meta, .enumeration'
+            );
+            const metaTxt = (metaEl && metaEl.textContent) || '';
+            const rawTxtForYear = item.innerText || item.textContent || '';
+            const copyMatch = rawTxtForYear.match(/©\s*(19[0-9]{2}|20[0-3][0-9])\b/) || rawTxtForYear.match(/\b(20[0-2][0-9]|19[7-9][0-9])\b$/);
+            const ym = metaTxt.match(/\b(19[0-9]{2}|20[0-3][0-9])\b/) || copyMatch;
+            const pub_year = ym ? parseInt(ym[1], 10) : null;
+
+            // Always mount on the full-width card container (never inside the narrow right-hand text column)
+            const mountEl =
+              item.querySelector('.app-card-open__main, .c-card-open__main, .app-card-open__meta, .c-card-open__meta') ||
+              item;
+
+            const dedupKey = `springer_${isbnDigits || ''}_${(headingTitle || title).toLowerCase()}`;
+            if (seenSpringerCardKeys.has(dedupKey)) return;
+            seenSpringerCardKeys.add(dedupKey);
+
+            cards.push({
+              key: `springer_card_${isbnDigits || idx}_${(headingTitle || title).slice(0, 28)}`,
+              siteName: 'Springer',
+              isbnRaw,
+              isbnDigits,
+              title,
+              chapterTitle: isChapterOrEntry && parentBookTitle && headingTitle !== parentBookTitle ? headingTitle : '',
+              author,
+              edition: '',
+              pub_year,
+              cardEl: item,
+              mountEl
+            });
+          });
         }
-        if (!rawIsbnStr && imgEl) {
-          const mImg = (imgEl.getAttribute('src') || '').match(/(97[89][0-9\-]{10,14})/);
-          if (mImg) rawIsbnStr = mImg[1];
+
+        // 7. Simon & Schuster Search, eBook Deals, Author & Series Cards
+        if (/(^|\.)simonandschuster\.(com|co\.uk|ca|com\.au|co\.in)$/i.test(host) && !/^\/books\/[^/]+/i.test(url.pathname || '')) {
+          const bookLinks = Array.from(doc.querySelectorAll('a[href*="/books/"]'));
+          const seenCardEls = new Set();
+
+          bookLinks.forEach((linkEl, idx) => {
+            const href = linkEl.getAttribute('href') || '';
+            const mHref = href.match(/\/books\/([^/?#]+)(?:\/([^/?#]+))?(?:\/([^/?#]+))?\/(97[89][0-9\-]{10,14}|\d{9}[0-9Xx])(?:[/?#]|$)/i);
+            if (!mHref) return;
+
+            const cardEl =
+              linkEl.closest('.book-item, .book-card, .product-card, .search-result-item, article, li') ||
+              linkEl.parentElement;
+            if (!cardEl || seenCardEls.has(cardEl)) return;
+            seenCardEls.add(cardEl);
+
+            const slugTitle = decodeURIComponent(mHref[1] || '').replace(/-/g, ' ').trim();
+            const slugPart2 = decodeURIComponent(mHref[2] || '').replace(/-/g, ' ').trim();
+            const isbnObj = normalizeIsbn13(mHref[4]);
+
+            const titleEl = cardEl.querySelector('.book-title, .title, h2, h3, h4');
+            const imgEl = cardEl.querySelector('img[alt]');
+            const title =
+              (titleEl && titleEl.textContent.replace(/\s+/g, ' ').trim()) ||
+              (imgEl && (imgEl.getAttribute('alt') || '').replace(/\s+/g, ' ').trim()) ||
+              slugTitle;
+            if (!title && !isbnObj.digits) return;
+
+            const authorEl = cardEl.querySelector('.book-author, .author, a[href*="/authors/"]');
+            const author =
+              (authorEl && cleanExtractedAuthor(authorEl.textContent)) ||
+              (slugPart2 && !/^97[89]\d{10}$/.test(slugPart2) ? slugPart2 : '');
+
+            cards.push({
+              key: `sands_card_${isbnObj.digits || idx}_${title.slice(0, 24)}`,
+              siteName: 'Simon & Schuster',
+              isbnRaw: isbnObj.raw,
+              isbnDigits: isbnObj.digits,
+              title,
+              author,
+              edition: '',
+              pub_year: null,
+              cardEl,
+              mountEl: cardEl
+            });
+          });
         }
-        if (!rawIsbnStr) {
-          const mTxt = (cardEl.textContent || '').match(/\b(97[89][0-9\-]{10,14})\b/);
-          if (mTxt) rawIsbnStr = mTxt[1];
+
+        // 8. Packt Catalog, Search, Owned & Category Cards (packtpub.com/en-us/search, /catalog, subscription.packtpub.com/owned, etc.)
+        if (/(^|\.)packtpub\.com$/i.test(host) && !/^(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/(?:product|book|video)\/[^/]+/i.test(url.pathname || '')) {
+          const productNodes = Array.from(
+            doc.querySelectorAll(
+              'a[href*="/product/"], a[href*="/book/"], a[href*="/video/"], img[src*="static.packt-cdn.com/products/"], img[src*="content.packt.com/"]'
+            )
+          );
+          const seenCardEls = new Set();
+
+          productNodes.forEach((nodeEl, idx) => {
+            const cardEl =
+              nodeEl.closest(
+                '.product-card, [class*="product-card"], [class*="ProductCard"], [class*="owned"], .search-result-item, .card, tr, article, li'
+              ) || nodeEl.parentElement;
+            if (!cardEl || seenCardEls.has(cardEl)) return;
+
+            // Find ISBN from links, image URLs, or card text
+            let rawIsbnStr = '';
+            let slugTitle = '';
+            const linkEl = cardEl.querySelector('a[href*="/product/"], a[href*="/book/"], a[href*="/video/"]') || (nodeEl.tagName === 'A' ? nodeEl : null);
+            if (linkEl) {
+              const href = linkEl.getAttribute('href') || '';
+              const mProd = href.match(/\/(?:product|book|video)\/([^/?#]+?)(?:[\/\-](97[89][0-9]{10}|\d{9}[0-9Xx]))(?:[\/?#]|$)/i);
+              const mBook = href.match(/\/(?:book|video)\/[^/?#]+\/(97[89][0-9]{10}|\d{9}[0-9Xx])(?:[\/?#]|$)/i);
+              if (mProd) {
+                slugTitle = decodeURIComponent(mProd[1] || '')
+                  .replace(/-/g, ' ')
+                  .trim()
+                  .replace(/\b[a-z]/g, (c) => c.toUpperCase());
+                rawIsbnStr = mProd[2];
+              } else if (mBook) {
+                rawIsbnStr = mBook[1];
+              }
+            }
+            if (!rawIsbnStr) {
+              const imgWithIsbn = cardEl.querySelector('img[src*="static.packt-cdn.com/products/"], img[src*="content.packt.com/"]');
+              if (imgWithIsbn) {
+                const mImg = (imgWithIsbn.getAttribute('src') || '').match(/\/(97[89][0-9]{10})(?:\/|\.)/);
+                if (mImg) rawIsbnStr = mImg[1];
+              }
+            }
+            if (!rawIsbnStr) {
+              const mTxt = (cardEl.textContent || '').match(/\b(97[89][0-9\-]{10,14})\b/);
+              if (mTxt) rawIsbnStr = mTxt[1];
+            }
+
+            const isbnObj = rawIsbnStr ? normalizeIsbn13(rawIsbnStr) : { raw: '', digits: '' };
+
+            const titleEl = cardEl.querySelector(
+              '.product-card__title, [class*="product-title"], [class*="title"], h2, h3, h4, h5, strong'
+            );
+            const imgEl = cardEl.querySelector('img[alt]');
+            const rawTitle =
+              (titleEl && titleEl.textContent.replace(/\s+/g, ' ').trim()) ||
+              (imgEl && (imgEl.getAttribute('alt') || '').replace(/\s+/g, ' ').trim()) ||
+              (linkEl && linkEl.textContent && linkEl.textContent.replace(/\s+/g, ' ').trim()) ||
+              slugTitle;
+            const title = rawTitle.replace(/\s*\[(?:Video|eBook|Print|Book|Audio)\]\s*$/i, '').trim();
+            if (!title && !isbnObj.digits) return;
+
+            seenCardEls.add(cardEl);
+
+            const authorEl = cardEl.querySelector('.product-card__author, [class*="author"], a[href*="/authors/"]');
+            const author = authorEl ? cleanExtractedAuthor(authorEl.textContent.replace(/^by\s+/i, '')) : '';
+
+            const ym = (cardEl.textContent || '').match(/\b(19[8-9]\d|20[0-3]\d)\b/);
+            const pub_year = ym ? parseInt(ym[1], 10) : null;
+
+            cards.push({
+              key: `packt_card_${isbnObj.digits || idx}_${title.slice(0, 24)}`,
+              siteName: 'Packt',
+              isbnRaw: isbnObj.raw,
+              isbnDigits: isbnObj.digits,
+              title,
+              author,
+              edition: '',
+              pub_year,
+              cardEl,
+              mountEl: cardEl
+            });
+          });
         }
-        const isbnObj = rawIsbnStr
-          ? { raw: rawIsbnStr, digits: rawIsbnStr.replace(/[^0-9]/g, '') }
-          : { raw: '', digits: '' };
 
-        const title =
-          (titleEl && titleEl.textContent.replace(/\s+/g, ' ').trim()) ||
-          (linkEl && linkEl.textContent.replace(/\s+/g, ' ').trim()) ||
-          (imgEl && (imgEl.getAttribute('alt') || '').replace(/\s+/g, ' ').trim()) ||
-          '';
-        if ((!title || title.length < 3) && !isbnObj.digits) return;
-        // Skip container wrappers that wrap multiple books
-        if (cardEl.querySelectorAll('h2, h3').length > 2) return;
+        // 9. Springer My Bookshelf / Library Owned Cards (library.springer.com)
+        if (/^library\.springer\.com$/i.test(host)) {
+          const bookContainers = Array.from(
+            doc.querySelectorAll(
+              '[data-test*="book"], .app-card-open, .c-card-open, .c-card, article, li, tr, .book-item, [class*="book-card"], [class*="BookCard"]'
+            )
+          );
+          const candidateEls =
+            bookContainers.length > 0
+              ? bookContainers
+              : Array.from(doc.querySelectorAll('a[href*="/book/10."], a[href*="978-"], a[href*="978"]')).map(
+                (a) => a.closest('article, li, tr, div') || a.parentElement
+              );
+          const seenCardEls = new Set();
 
-        seenCardEls.add(cardEl);
-        const authorEl = cardEl.querySelector('[class*="author"], [data-test*="author"], .c-author-list');
-        const author = authorEl ? cleanExtractedAuthor(authorEl.textContent) : '';
-        const ym = (cardEl.textContent || '').match(/\b(19[5-9]\d|20[0-3]\d)\b/);
-        const pub_year = ym ? parseInt(ym[1], 10) : null;
+          candidateEls.forEach((cardEl, idx) => {
+            if (!cardEl || seenCardEls.has(cardEl)) return;
+            const linkEl = cardEl.querySelector(
+              'a[href*="/book/"], a[href*="/referencework/"], a[href*="link.springer.com"], a[href*="10.1007/"]'
+            );
+            const imgEl = cardEl.querySelector('img[src*="978"], img[alt]');
+            const titleEl = cardEl.querySelector('h2, h3, h4, [class*="title"], [data-test*="title"]');
 
-        cards.push({
-          key: `springer_lib_${isbnObj.digits || idx}_${title.slice(0, 24)}`,
-          siteName: 'Springer Library',
-          isbnRaw: isbnObj.raw,
-          isbnDigits: isbnObj.digits,
-          title,
-          author,
-          edition: '',
-          pub_year,
-          cardEl,
-          mountEl: cardEl
-        });
-      });
-    }
+            let rawIsbnStr = '';
+            if (linkEl) {
+              const mHref = (linkEl.getAttribute('href') || '').match(/(97[89][0-9\-]{10,14})/);
+              if (mHref) rawIsbnStr = mHref[1];
+            }
+            if (!rawIsbnStr && imgEl) {
+              const mImg = (imgEl.getAttribute('src') || '').match(/(97[89][0-9\-]{10,14})/);
+              if (mImg) rawIsbnStr = mImg[1];
+            }
+            if (!rawIsbnStr) {
+              const mTxt = (cardEl.textContent || '').match(/\b(97[89][0-9\-]{10,14})\b/);
+              if (mTxt) rawIsbnStr = mTxt[1];
+            }
+            const isbnObj = rawIsbnStr
+              ? { raw: rawIsbnStr, digits: rawIsbnStr.replace(/[^0-9]/g, '') }
+              : { raw: '', digits: '' };
 
-    return cards;
-  }
+            const title =
+              (titleEl && titleEl.textContent.replace(/\s+/g, ' ').trim()) ||
+              (linkEl && linkEl.textContent.replace(/\s+/g, ' ').trim()) ||
+              (imgEl && (imgEl.getAttribute('alt') || '').replace(/\s+/g, ' ').trim()) ||
+              '';
+            if ((!title || title.length < 3) && !isbnObj.digits) return;
+            // Skip container wrappers that wrap multiple books
+            if (cardEl.querySelectorAll('h2, h3').length > 2) return;
 
-  window.MyLibSiteAdapters = {
-    BUILTIN_SITE_ADAPTERS,
-    isbn10ToIsbn13,
-    normalizeIsbn13,
-    findMatchingSiteAdapter,
-    extractBookDetailsWithAdapter,
-    extractSearchCardsFromPage
-  };
-})();
+            seenCardEls.add(cardEl);
+            const authorEl = cardEl.querySelector('[class*="author"], [data-test*="author"], .c-author-list');
+            const author = authorEl ? cleanExtractedAuthor(authorEl.textContent) : '';
+            const ym = (cardEl.textContent || '').match(/\b(19[5-9]\d|20[0-3]\d)\b/);
+            const pub_year = ym ? parseInt(ym[1], 10) : null;
+
+            cards.push({
+              key: `springer_lib_${isbnObj.digits || idx}_${title.slice(0, 24)}`,
+              siteName: 'Springer Library',
+              isbnRaw: isbnObj.raw,
+              isbnDigits: isbnObj.digits,
+              title,
+              author,
+              edition: '',
+              pub_year,
+              cardEl,
+              mountEl: cardEl
+            });
+          });
+        }
+
+        return cards;
+      }
+
+      window.MyLibSiteAdapters = {
+        BUILTIN_SITE_ADAPTERS,
+        isbn10ToIsbn13,
+        normalizeIsbn13,
+        findMatchingSiteAdapter,
+        extractBookDetailsWithAdapter,
+        extractSearchCardsFromPage
+      };
+    }) ();
 

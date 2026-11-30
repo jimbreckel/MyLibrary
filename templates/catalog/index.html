@@ -42,6 +42,12 @@
             <i class="fa-solid fa-newspaper green"></i>
             <span>Magazines: <strong>{{ stats.magazines_count|intcomma }}</strong></span>
         </a>
+        <a href="{% url 'catalog:dashboard' %}?shelf=audiobooks" class="stat-badge"
+            title="NAS Audiobooks (M4B / MP3 with Server Bookmarks &amp; Sleep Timer)"
+            style="text-decoration:none; color:inherit; border-color:rgba(192,132,252,0.4);">
+            <i class="fa-solid fa-headphones" style="color:#c084fc;"></i>
+            <span>Audiobooks: <strong style="color:#e9d5ff;">{{ stats.audiobook_count|default:0|intcomma }}</strong></span>
+        </a>
         {% if vx_unlocked and stats.archive_x_count %}
         <a href="{% url 'catalog:dashboard' %}?folder=Archive-X" class="stat-badge" title="Archive-X"
             style="text-decoration:none; color:inherit; border-color:rgba(244,63,94,0.4);">
@@ -148,6 +154,9 @@
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.3); color:#7dd3fc; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">pub:</button>
             <button type="button" onclick="window.insertSearchKeyword('isbn:', true)" title="Filter by ISBN"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.3); color:#7dd3fc; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">isbn:</button>
+            <button type="button" onclick="window.insertSearchKeyword('toc:', true)"
+                title="Search extracted Table of Contents articles, stories, conference papers &amp; contributor authors (e.g. toc:&quot;Connie Willis&quot; or toc:Ontology)"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.45); color:#38bdf8; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; font-weight:700; cursor:pointer;">toc:</button>
             <button type="button" onclick="window.insertSearchKeyword('format:epub', false)"
                 title="Only EPUB files (or format:pdf, format:mobi, -format:pdf)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(168,85,247,0.3); color:#d8b4fe; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">format:epub</button>
@@ -248,6 +257,14 @@
                         style="accent-color:#c084fc; width:15px; height:15px; cursor:pointer;">
                     <span style="color:#d8b4fe; font-weight:600;"><i class="fa-solid fa-wand-magic-sparkles"></i> Auto
                         AI-describe if No Match &amp; no description</span>
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:0.45rem; cursor:pointer; user-select:none;"
+                    title="Defaults to false (unchecked). When checked, enriching any book or periodical also extracts its Table of Contents (papers, chapters, stories, articles &amp; contributor authors) into catalog_periodical_toc and appends it to the synopsis">
+                    <input type="checkbox" id="opt-ai-mag-toc" class="chk-ai-mag-toc"
+                        onchange="window.syncMagTocCheckbox && window.syncMagTocCheckbox(this.checked)"
+                        style="accent-color:#38bdf8; width:15px; height:15px; cursor:pointer;">
+                    <span style="color:#7dd3fc; font-weight:600;"><i class="fa-solid fa-list-ol"></i> AI extract
+                        TOC on enrich</span>
                 </label>
             </div>
             <span style="font-size:0.75rem; opacity:0.85;">Tip: Click <strong>✨ Enrich Now</strong> on any book card or
@@ -446,6 +463,12 @@
                         <span><i class="fa-solid fa-book-bookmark" style="color:#f59e0b;"></i> Amazon Bookmarked</span>
                         <small style="color:#f59e0b; font-weight:700;">{{ amazon_counts.kindle_bookmarked|default:0|intcomma }}</small>
                     </a>
+                    <a href="{% url 'catalog:dashboard' %}?shelf=audiobooks"
+                        style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.4rem 0.6rem; border-radius:8px; font-size:0.84rem; color:{% if selected_shelf == 'audiobooks' %}#e9d5ff{% else %}#cbd5e1{% endif %}; background:{% if selected_shelf == 'audiobooks' %}rgba(168,85,247,0.22){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf == 'audiobooks' %}rgba(192,132,252,0.52){% else %}transparent{% endif %};"
+                        title="Local NAS Audiobooks in /audiobooks (U:\Media\Audiobooks) with built-in player, chapter bookmarks &amp; sleep timer">
+                        <span><i class="fa-solid fa-headphones-simple" style="color:#d8b4fe;"></i> NAS Audiobooks</span>
+                        <small style="color:#d8b4fe; font-weight:700;">{{ stats.audiobook_count|default:0|intcomma }}</small>
+                    </a>
                     <a href="{% url 'catalog:dashboard' %}?shelf=audible"
                         style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.4rem 0.6rem; border-radius:8px; font-size:0.84rem; color:{% if selected_shelf == 'audible' %}#c084fc{% else %}#cbd5e1{% endif %}; background:{% if selected_shelf == 'audible' %}rgba(192,132,252,0.16){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf == 'audible' %}rgba(192,132,252,0.38){% else %}transparent{% endif %};"
                         title="Purchased Audible Audiobooks &amp; Audible+ titles">
@@ -641,7 +664,7 @@
         <div class="catalog-controls">
             <span class="results-count">
                 Showing <strong>{{ items|length }}</strong> item(s) on this page
-                {% if paginator.count %}
+                {% if paginator.count is not None %}
                 <span style="opacity:0.75;">(of <strong>{{ paginator.count|intcomma }}</strong>)</span>
                 {% endif %}
                 {% if selected_shelf == 'interesting' %}
@@ -717,7 +740,7 @@
                 {% elif selected_shelf == 'springer_only' %}
                 &mdash; <span style="color:#f87171; font-weight:600;"><i class="fa-solid fa-cloud"></i> Springer Only
                     &mdash; Not Matched to Local NAS Books ({{ publisher_owned_counts.springer_only|default:0|intcomma }} Titles)</span>
-                {% elif selected_shelf in 'missing_owned,packt_missing_owned,springer_missing_owned,amazon_missing_owned' %}
+                {% elif selected_shelf and selected_shelf in 'missing_owned,packt_missing_owned,springer_missing_owned,amazon_missing_owned' %}
                 &mdash; <span style="color:#fb7185; font-weight:600;"><i class="fa-solid fa-ghost"></i> Missing Owned
                     &mdash; Disappeared from Owned Library ({{ missing_owned_total_count|default:0|intcomma }} Total:
                     <a href="{% url 'catalog:dashboard' %}?shelf=missing_owned"
@@ -729,8 +752,10 @@
                     <a href="{% url 'catalog:dashboard' %}?shelf=springer_missing_owned"
                         style="color:#38bdf8; text-decoration:underline;">Springer {{ publisher_owned_counts.springer_missing_owned|default:0|intcomma }}</a>)</span>
                 {% elif quarantined_shelf_active %}
-                &mdash; <span style="color:#f87171; font-weight:700;"><i class="fa-solid fa-biohazard"></i> Quarantined Books:</span>
-                <span style="display:inline-flex; gap:0.35rem; align-items:center; margin-left:0.35rem; flex-wrap:wrap;">
+                &mdash; <span style="color:#f87171; font-weight:700;"><i class="fa-solid fa-biohazard"></i> Quarantined
+                    Books:</span>
+                <span
+                    style="display:inline-flex; gap:0.35rem; align-items:center; margin-left:0.35rem; flex-wrap:wrap;">
                     <a href="{% url 'catalog:dashboard' %}?shelf=quarantined_missing"
                         style="text-decoration:none; font-size:0.75rem; font-weight:700; padding:0.16rem 0.52rem; border-radius:999px; {% if selected_shelf == 'quarantined_missing' %}background:rgba(239,68,68,0.28); border:1px solid rgba(248,113,113,0.75); color:#fee2e2;{% else %}background:rgba(30,41,59,0.75); border:1px solid rgba(148,163,184,0.3); color:#fca5a5;{% endif %}">
                         <i class="fa-solid fa-biohazard"></i> No Valid Copy ({{ quarantined_missing_counts.missing|default:0|intcomma }})
@@ -778,24 +803,55 @@
                     Review:</span>
                 {% endif %}
                 <span style="display:inline-flex; gap:0.35rem; align-items:center; margin-left:0.35rem;">
-                    <a href="{% url 'catalog:dashboard' %}?shelf=needs_review"
+                    <a href="{% url 'catalog:dashboard' %}?shelf=needs_review" id="header-pill-in-review"
                         style="text-decoration:none; font-size:0.75rem; font-weight:700; padding:0.16rem 0.52rem; border-radius:999px; {% if selected_review_type != 'all' and selected_shelf == 'needs_review' or selected_review_type != 'all' and selected_shelf == 'in_review' or selected_review_type != 'all' and selected_enrich_status == 'needs_review' %}background:rgba(251,191,36,0.28); border:1px solid rgba(251,191,36,0.7); color:#fef3c7;{% else %}background:rgba(30,41,59,0.75); border:1px solid rgba(148,163,184,0.3); color:#fcd34d;{% endif %}"><i
-                            class="fa-solid fa-clipboard-question"></i> In Review ({{ strict_in_review_count|default:0|intcomma }})</a>
-                    <a href="{% url 'catalog:dashboard' %}?shelf=no_match"
+                            class="fa-solid fa-clipboard-question"></i> In Review (<span id="header-in-review-count">{{ strict_in_review_count|default:0|intcomma }}</span>)</a>
+                    <a href="{% url 'catalog:dashboard' %}?shelf=no_match" id="header-pill-no-match"
                         style="text-decoration:none; font-size:0.75rem; font-weight:700; padding:0.16rem 0.52rem; border-radius:999px; {% if selected_shelf == 'no_match' or selected_shelf == 'no_isbn' or selected_shelf == 'not_found' or selected_enrich_status == 'no_match' %}background:rgba(249,115,22,0.28); border:1px solid rgba(249,115,22,0.7); color:#ffedd5;{% else %}background:rgba(30,41,59,0.75); border:1px solid rgba(148,163,184,0.3); color:#fdba74;{% endif %}"><i
-                            class="fa-solid fa-magnifying-glass-minus"></i> No Match ({{ no_match_count|default:0|intcomma }})</a>
+                            class="fa-solid fa-magnifying-glass-minus"></i> No Match (<span
+                            id="header-no-match-count">{{ no_match_count|default:0|intcomma }}</span>)</a>
                     <a href="{% url 'catalog:dashboard' %}?shelf=needs_review&amp;review_type=all"
                         style="text-decoration:none; font-size:0.75rem; font-weight:700; padding:0.16rem 0.52rem; border-radius:999px; {% if selected_review_type == 'all' %}background:rgba(56,189,248,0.28); border:1px solid rgba(56,189,248,0.7); color:#e0f2fe;{% else %}background:rgba(30,41,59,0.75); border:1px solid rgba(148,163,184,0.3); color:#cbd5e1;{% endif %}">All
-                        ({{ all_review_and_no_match_count|default:0|intcomma }})</a>
+                        (<span id="header-all-review-count">{{ all_review_and_no_match_count|default:0|intcomma }}</span>)</a>
                     <button type="button" id="btn-fix-switched-nomatch"
                         onclick="window.startSwitchedNoMatchBatch && window.startSwitchedNoMatchBatch(false)"
                         title="Scan No Match items for switched Title &amp; Author (e.g. Title='Martin H. Greenberg (ed)' by 'Journey to Infinity'), check if they match when swapped, and automatically fix &amp; enrich them"
                         style="display:inline-flex; align-items:center; gap:0.32rem; font-size:0.74rem; font-weight:700; padding:0.18rem 0.62rem; border-radius:999px; cursor:pointer; background:linear-gradient(135deg, rgba(16,185,129,0.26), rgba(56,189,248,0.24)); border:1px solid rgba(52,211,153,0.65); color:#a7f3d0;">
                         <i class="fa-solid fa-right-left"></i> <span>Check &amp; Fix Switched</span>
                     </button>
+                    <span
+                        style="display:inline-flex; align-items:center; gap:0.25rem; background:rgba(168,85,247,0.16); border:1px solid rgba(192,132,252,0.55); border-radius:999px; padding:0.1rem 0.25rem 0.1rem 0.55rem;">
+                        <select id="ai-nomatch-batch-limit"
+                            title="Number of In Review / No Match books to expand in this batch"
+                            style="background:transparent; border:none; color:#e9d5ff; font-size:0.72rem; font-weight:700; cursor:pointer; outline:none;">
+                            <option value="25" style="background:#0f172a; color:#e9d5ff;">25 books</option>
+                            <option value="100" selected style="background:#0f172a; color:#e9d5ff;">100 books</option>
+                            <option value="500" style="background:#0f172a; color:#e9d5ff;">500 books</option>
+                            <option value="0" style="background:#0f172a; color:#e9d5ff;">{% if selected_review_type == 'all' %}All In Review &amp; No Match{% elif selected_shelf == 'needs_review' or selected_shelf == 'in_review' or selected_enrich_status == 'needs_review' %}All In
+                                Review{% else %}All No Match{% endif %}</option>
+                        </select>
+                        <button type="button" id="btn-ai-expand-nomatch"
+                            onclick="window.startAiNoMatchBatch && window.startAiNoMatchBatch()"
+                            title="Batch AI Expand &amp; Synopsis: Uses Gemini Flash-Lite on No Match books to extract clean Title, Author, Publisher, Year, Subjects, and a 2-4 sentence Synopsis — and if an ISBN is found inside the book, automatically queries the catalog service to pull official metadata &amp; cover art!"
+                            style="display:inline-flex; align-items:center; gap:0.32rem; font-size:0.74rem; font-weight:700; padding:0.16rem 0.62rem; border-radius:999px; cursor:pointer; background:linear-gradient(135deg, rgba(168,85,247,0.42), rgba(56,189,248,0.32)); border:1px solid rgba(192,132,252,0.75); color:#f3e8ff;">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i> <span>Batch AI Expand &amp; Synopsis</span>
+                        </button>
+                    </span>
+                    <label id="lbl-auto-loop-enrich-header" class="auto-loop-enrich-toggle"
+                        title="Auto-Loop Enrich: Automatically enrich all items on the page, then refresh/advance and repeat continuously until finished or switched off"
+                        style="display:inline-flex; align-items:center; gap:0.32rem; padding:0.16rem 0.62rem; border-radius:999px; font-size:0.74rem; font-weight:700; cursor:pointer; white-space:nowrap; user-select:none; background:rgba(30,41,59,0.78); border:1px solid rgba(168,85,247,0.55); color:#d8b4fe; transition:all 0.2s;">
+                        <input type="checkbox" class="chk-auto-loop-enrich"
+                            onchange="window.toggleAutoLoopEnrich(this.checked)"
+                            style="accent-color:#a855f7; width:13px; height:13px; cursor:pointer; margin:0;">
+                        <i class="fa-solid fa-infinity" style="font-size:0.72rem;"></i>
+                        <span class="auto-loop-enrich-text">Auto-Loop Enrich</span>
+                    </label>
                 </span>
                 <div id="switched-batch-banner"
                     style="display:none; width:100%; margin-top:0.55rem; padding:0.55rem 0.8rem; border-radius:10px; background:rgba(15,23,42,0.88); border:1px solid rgba(52,211,153,0.45); font-size:0.78rem; color:#e2e8f0;">
+                </div>
+                <div id="ai-nomatch-batch-banner"
+                    style="display:none; width:100%; margin-top:0.55rem; padding:0.55rem 0.8rem; border-radius:10px; background:rgba(15,23,42,0.92); border:1px solid rgba(192,132,252,0.55); font-size:0.78rem; color:#e2e8f0;">
                 </div>
                 {% endif %}
                 {% if selected_folders %}
@@ -829,6 +885,48 @@
                     </span>
                     {% endfor %}
                 </span>
+                {% endif %}
+                {% if 'Periodicals' in selected_folders or 'Archive-X' in selected_folders or 'MAGAZINE' in selected_types or selected_series_list %}
+                &mdash;
+                <span id="mag-toc-batch-controls"
+                    style="display:inline-flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
+                    <span
+                        style="display:inline-flex; align-items:center; gap:0.25rem; background:rgba(15,23,42,0.82); border:1px solid rgba(56,189,248,0.55); border-radius:999px; padding:0.08rem 0.22rem 0.08rem 0.55rem;">
+                        <select id="mag-toc-batch-limit"
+                            title="Number of magazines in this view/series to extract Table of Contents for via Gemini Batch AI"
+                            style="background:transparent; border:none; color:#bae6fd; font-size:0.72rem; font-weight:700; cursor:pointer; outline:none;">
+                            <option value="25" style="background:#0f172a; color:#bae6fd;">25 magazines</option>
+                            <option value="100" selected style="background:#0f172a; color:#bae6fd;">100 magazines
+                            </option>
+                            <option value="500" style="background:#0f172a; color:#bae6fd;">500 magazines</option>
+                            <option value="0" style="background:#0f172a; color:#bae6fd;">{% if selected_series %}All {{ selected_series }}{% else %}All in View{% endif %}</option>
+                        </select>
+                        <button type="button" id="btn-batch-mag-toc"
+                            onclick="window.startMagazineTocBatch && window.startMagazineTocBatch()"
+                            title="Batch AI Extract Magazine TOCs (50% off Gemini Batch API): Extracts Table of Contents articles, stories, and contributor author names (like Asimov's Science Fiction) into catalog_periodical_toc and updates the synopsis so every article &amp; author is searchable!"
+                            style="display:inline-flex; align-items:center; gap:0.32rem; font-size:0.74rem; font-weight:700; padding:0.16rem 0.65rem; border-radius:999px; cursor:pointer; background:linear-gradient(135deg, rgba(14,165,233,0.42), rgba(168,85,247,0.35)); border:1px solid rgba(56,189,248,0.75); color:#f0f9ff;">
+                            <i class="fa-solid fa-list-ol"></i> <span>Batch AI Extract TOCs</span>
+                        </button>
+                    </span>
+                    <label id="lbl-auto-loop-mag-toc"
+                        title="Auto-Loop Batch AI Extract TOCs: Automatically runs batch after batch of Magazine TOC extraction until all magazines in the current view/series have TOCs or you switch it off"
+                        style="display:inline-flex; align-items:center; gap:0.32rem; padding:0.16rem 0.62rem; border-radius:999px; font-size:0.73rem; font-weight:700; cursor:pointer; white-space:nowrap; user-select:none; background:rgba(30,41,59,0.78); border:1px solid rgba(56,189,248,0.52); color:#7dd3fc; transition:all 0.2s;">
+                        <input type="checkbox" id="chk-auto-loop-mag-toc" onchange="window.toggleAutoLoopMagToc && window.toggleAutoLoopMagToc(this.checked)"
+                            style="accent-color:#38bdf8; width:13px; height:13px; cursor:pointer; margin:0;">
+                        <i class="fa-solid fa-infinity" style="font-size:0.72rem;"></i>
+                        <span id="auto-loop-mag-toc-text">Auto-Loop</span>
+                    </label>
+                    <span id="mag-toc-db-pill"
+                        title="Magazines with extracted Tables of Contents &amp; searchable articles/authors in catalog_periodical_toc"
+                        style="display:inline-flex; align-items:center; gap:0.28rem; background:rgba(16,185,129,0.14); border:1px solid rgba(52,211,153,0.42); color:#6ee7b7; border-radius:999px; padding:0.14rem 0.55rem; font-size:0.72rem; font-weight:700;">
+                        <i class="fa-solid fa-table-list"></i>
+                        <span id="mag-toc-count-label">{{ periodical_toc_counts.items_with_toc|default:0|intcomma }}
+                            TOCs ({{ periodical_toc_counts.total_articles|default:0|intcomma }} articles)</span>
+                    </span>
+                </span>
+                <div id="mag-toc-batch-banner"
+                    style="display:none; width:100%; margin-top:0.55rem; padding:0.55rem 0.8rem; border-radius:10px; background:rgba(15,23,42,0.92); border:1px solid rgba(56,189,248,0.55); font-size:0.78rem; color:#e2e8f0;">
+                </div>
                 {% endif %}
                 {% if selected_tags %}
                 &mdash;
@@ -889,13 +987,34 @@
                     <i class="fa-solid fa-folder-tree"></i> <span>Retag / Move</span>
                 </button>
 
-                <!-- Enrich All on Page Button -->
-                <button type="button" id="btn-enrich-page-top" class="btn-enrich-page"
-                    onclick="window.enrichAllOnPage()"
-                    title="Enrich all books on this page that need enrichment (queued 2 at a time)"
-                    style="display:none; align-items:center; gap:0.4rem; padding:0.42rem 0.8rem; border-radius:10px; font-size:0.78rem; font-weight:700; cursor:pointer; white-space:nowrap; background:linear-gradient(135deg, rgba(168,85,247,0.24), rgba(99,102,241,0.24)); border:1px solid rgba(168,85,247,0.55); color:#e9d5ff; transition:all 0.2s;">
-                    <i class="fa-solid fa-wand-magic-sparkles"></i> <span class="enrich-page-label">Enrich Page</span>
-                </button>
+                <!-- Enrich All on Page Button + Auto-Loop Switch -->
+                <div id="enrich-page-controls-top" style="display:inline-flex; align-items:center; gap:0.35rem;">
+                    <button type="button" id="btn-enrich-page-top" class="btn-enrich-page"
+                        onclick="window.enrichAllOnPage()"
+                        title="Enrich all books on this page that need enrichment (queued 2 at a time)"
+                        style="display:none; align-items:center; gap:0.4rem; padding:0.42rem 0.8rem; border-radius:10px; font-size:0.78rem; font-weight:700; cursor:pointer; white-space:nowrap; background:linear-gradient(135deg, rgba(168,85,247,0.24), rgba(99,102,241,0.24)); border:1px solid rgba(168,85,247,0.55); color:#e9d5ff; transition:all 0.2s;">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> <span class="enrich-page-label">Enrich
+                            Page</span>
+                    </button>
+                    <label id="lbl-ai-mag-toc-top"
+                        title="Defaults to false (unchecked). When checked, enriching a magazine or book (conference proceedings, paper collections, anthologies) also extracts its Table of Contents &amp; contributor authors into catalog_periodical_toc and the synopsis"
+                        style="display:inline-flex; align-items:center; gap:0.35rem; padding:0.38rem 0.68rem; border-radius:10px; font-size:0.75rem; font-weight:700; cursor:pointer; white-space:nowrap; user-select:none; background:rgba(30,41,59,0.78); border:1px solid rgba(56,189,248,0.45); color:#7dd3fc; transition:all 0.2s;">
+                        <input type="checkbox" class="chk-ai-mag-toc"
+                            onchange="window.syncMagTocCheckbox && window.syncMagTocCheckbox(this.checked)"
+                            style="accent-color:#38bdf8; width:14px; height:14px; cursor:pointer; margin:0;">
+                        <i class="fa-solid fa-list-ol" style="font-size:0.75rem;"></i>
+                        <span>AI Extract TOC</span>
+                    </label>
+                    <label id="lbl-auto-loop-enrich-top" class="auto-loop-enrich-toggle"
+                        title="Auto-Loop Enrich: Automatically enrich all items on the page, then refresh/advance and repeat continuously until finished or switched off"
+                        style="display:inline-flex; align-items:center; gap:0.35rem; padding:0.38rem 0.68rem; border-radius:10px; font-size:0.75rem; font-weight:700; cursor:pointer; white-space:nowrap; user-select:none; background:rgba(30,41,59,0.78); border:1px solid rgba(168,85,247,0.45); color:#d8b4fe; transition:all 0.2s;">
+                        <input type="checkbox" class="chk-auto-loop-enrich"
+                            onchange="window.toggleAutoLoopEnrich(this.checked)"
+                            style="accent-color:#a855f7; width:14px; height:14px; cursor:pointer; margin:0;">
+                        <i class="fa-solid fa-infinity" style="font-size:0.75rem;"></i>
+                        <span class="auto-loop-enrich-text">Auto-Loop</span>
+                    </label>
+                </div>
 
                 <!-- Read / Unread Filter (for Bookmarked Books) -->
                 {% if bookmark_progress_counts.all > 0 or selected_read_status %}
@@ -1071,11 +1190,14 @@
             style="background:linear-gradient(135deg, rgba(15,23,42,0.95), rgba(30,41,59,0.92)); border:1px solid rgba(248,113,113,0.45); border-radius:14px; padding:0.85rem 1.1rem; margin-bottom:1.1rem; display:flex; flex-direction:column; gap:0.65rem; box-shadow:0 10px 28px rgba(0,0,0,0.35);">
             <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.75rem;">
                 <div style="display:flex; flex-direction:column; gap:0.2rem;">
-                    <span style="display:inline-flex; align-items:center; gap:0.45rem; font-size:0.9rem; font-weight:800; color:#f87171;">
+                    <span
+                        style="display:inline-flex; align-items:center; gap:0.45rem; font-size:0.9rem; font-weight:800; color:#f87171;">
                         <i class="fa-solid fa-biohazard"></i> Quarantined Books Without a Valid Copy in Library
                     </span>
                     <span style="font-size:0.76rem; color:#94a3b8;">
-                        Corrupt or 0-page files moved to <code>/books_bad/quarantine</code> where no valid copy exists on your NAS or Owned shelves. Download a replacement into <code>/toBooks</code> and click <strong>Ingest /toBooks</strong> to clear it automatically.
+                        Corrupt or 0-page files moved to <code>/books_bad/quarantine</code> where no valid copy exists
+                        on your NAS or Owned shelves. Download a replacement into <code>/toBooks</code> and click
+                        <strong>Ingest /toBooks</strong> to clear it automatically.
                     </span>
                 </div>
                 <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.5rem;">
@@ -1085,8 +1207,7 @@
                         style="display:inline-flex; align-items:center; gap:0.38rem; padding:0.44rem 0.85rem; border-radius:9px; font-size:0.78rem; font-weight:800; cursor:pointer; white-space:nowrap; background:linear-gradient(135deg, rgba(16,185,129,0.28), rgba(5,150,105,0.25)); border:1px solid rgba(52,211,153,0.75); color:#d1fae5; transition:all 0.2s;">
                         <i class="fa-solid fa-magnifying-glass"></i> <span>Check Page on Anna's Archive</span>
                     </button>
-                    <button type="button"
-                        onclick="if(window.processToBooksNow) window.processToBooksNow(this);"
+                    <button type="button" onclick="if(window.processToBooksNow) window.processToBooksNow(this);"
                         title="Immediately ingest any replacement books dropped into /toBooks and re-verify this shelf"
                         style="display:inline-flex; align-items:center; gap:0.38rem; padding:0.44rem 0.85rem; border-radius:9px; font-size:0.78rem; font-weight:800; cursor:pointer; white-space:nowrap; background:linear-gradient(135deg, rgba(56,189,248,0.28), rgba(14,165,233,0.24)); border:1px solid rgba(56,189,248,0.75); color:#e0f2fe; transition:all 0.2s;">
                         <i class="fa-solid fa-boxes-packing"></i> <span>Ingest /toBooks &amp; Re-Check</span>
@@ -1105,22 +1226,27 @@
             {% for qitem in quarantined_items %}
             <article class="media-card" data-quar-key="{{ qitem.quar_key }}"
                 style="border:1px solid {% if qitem.has_valid_copy %}rgba(74,222,128,0.42){% else %}rgba(248,113,113,0.38){% endif %};">
-                <div class="card-header-image" style="height:115px; background:linear-gradient(135deg, rgba(30,41,59,0.95), rgba(15,23,42,0.98)); display:flex; align-items:center; justify-content:center; position:relative;">
-                    <i class="fa-solid fa-biohazard" style="font-size:2.4rem; color:{% if qitem.has_valid_copy %}rgba(74,222,128,0.45){% else %}rgba(248,113,113,0.55){% endif %};"></i>
+                <div class="card-header-image"
+                    style="height:115px; background:linear-gradient(135deg, rgba(30,41,59,0.95), rgba(15,23,42,0.98)); display:flex; align-items:center; justify-content:center; position:relative;">
+                    <i class="fa-solid fa-biohazard"
+                        style="font-size:2.4rem; color:{% if qitem.has_valid_copy %}rgba(74,222,128,0.45){% else %}rgba(248,113,113,0.55){% endif %};"></i>
                     <span class="card-type-badge" style="background:rgba(239,68,68,0.85); color:#fff;">
                         {{ qitem.file_format }}
                     </span>
                     {% if qitem.top_folder %}
-                    <span style="position:absolute; top:8px; left:8px; background:rgba(15,23,42,0.92); border:1px solid rgba(56,189,248,0.5); color:#7dd3fc; font-size:0.66rem; font-weight:700; padding:0.15rem 0.48rem; border-radius:999px;">
+                    <span
+                        style="position:absolute; top:8px; left:8px; background:rgba(15,23,42,0.92); border:1px solid rgba(56,189,248,0.5); color:#7dd3fc; font-size:0.66rem; font-weight:700; padding:0.15rem 0.48rem; border-radius:999px;">
                         <i class="fa-regular fa-folder-open"></i> {{ qitem.top_folder }}
                     </span>
                     {% endif %}
                     {% if qitem.has_valid_copy %}
-                    <span style="position:absolute; bottom:8px; right:8px; background:rgba(15,23,42,0.94); border:1px solid rgba(74,222,128,0.65); color:#4ade80; font-size:0.66rem; font-weight:700; padding:0.15rem 0.48rem; border-radius:999px;">
+                    <span
+                        style="position:absolute; bottom:8px; right:8px; background:rgba(15,23,42,0.94); border:1px solid rgba(74,222,128,0.65); color:#4ade80; font-size:0.66rem; font-weight:700; padding:0.15rem 0.48rem; border-radius:999px;">
                         <i class="fa-solid fa-circle-check"></i> Valid Copy in Library
                     </span>
                     {% elif qitem.quarantined_files_count > 1 %}
-                    <span style="position:absolute; bottom:8px; right:8px; background:rgba(15,23,42,0.94); border:1px solid rgba(248,113,113,0.55); color:#fca5a5; font-size:0.66rem; font-weight:700; padding:0.15rem 0.45rem; border-radius:999px;">
+                    <span
+                        style="position:absolute; bottom:8px; right:8px; background:rgba(15,23,42,0.94); border:1px solid rgba(248,113,113,0.55); color:#fca5a5; font-size:0.66rem; font-weight:700; padding:0.15rem 0.45rem; border-radius:999px;">
                         {{ qitem.quarantined_files_count }} corrupt files
                     </span>
                     {% endif %}
@@ -1153,35 +1279,41 @@
                     </div>
 
                     {% if qitem.valid_matches %}
-                    <div style="font-size:0.73rem; color:#86efac; background:rgba(34,197,94,0.1); border:1px solid rgba(74,222,128,0.32); border-radius:7px; padding:0.35rem 0.5rem;">
+                    <div
+                        style="font-size:0.73rem; color:#86efac; background:rgba(34,197,94,0.1); border:1px solid rgba(74,222,128,0.32); border-radius:7px; padding:0.35rem 0.5rem;">
                         {% for vm in qitem.valid_matches %}
-                        <div>✓ Covered by: <a href="/mylibrary/?q={{ vm.isbn|default:vm.title|urlencode }}" style="color:#4ade80; font-weight:700; text-decoration:underline;">{{ vm.title }}</a> ({{ vm.formats|join:', ' }})</div>
+                        <div>✓ Covered by: <a href="/mylibrary/?q={{ vm.isbn|default:vm.title|urlencode }}"
+                                style="color:#4ade80; font-weight:700; text-decoration:underline;">{{ vm.title }}</a>
+                            ({{ vm.formats|join:', ' }})</div>
                         {% endfor %}
                     </div>
                     {% elif qitem.owned_sources %}
-                    <div style="font-size:0.73rem; color:#6ee7b7; background:rgba(16,185,129,0.12); border:1px solid rgba(52,211,153,0.35); border-radius:7px; padding:0.35rem 0.5rem;">
+                    <div
+                        style="font-size:0.73rem; color:#6ee7b7; background:rgba(16,185,129,0.12); border:1px solid rgba(52,211,153,0.35); border-radius:7px; padding:0.35rem 0.5rem;">
                         🏛️ {{ qitem.owned_sources|join:' & ' }}
                     </div>
                     {% elif qitem.other_editions %}
-                    <div style="font-size:0.72rem; color:#fde68a; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.32); border-radius:7px; padding:0.32rem 0.5rem;">
+                    <div
+                        style="font-size:0.72rem; color:#fde68a; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.32); border-radius:7px; padding:0.32rem 0.5rem;">
                         {% for oe in qitem.other_editions %}
-                        <div>ℹ️ Other edition in library: <a href="/mylibrary/?q={{ oe.isbn|default:oe.title|urlencode }}" style="color:#fbbf24; text-decoration:underline;">{{ oe.title }}</a>{% if oe.note %} ({{ oe.note }}){% endif %}</div>
+                        <div>ℹ️ Other edition in library: <a
+                                href="/mylibrary/?q={{ oe.isbn|default:oe.title|urlencode }}"
+                                style="color:#fbbf24; text-decoration:underline;">{{ oe.title }}</a>{% if oe.note %} ({{ oe.note }}){% endif %}</div>
                         {% endfor %}
                     </div>
                     {% endif %}
 
-                    <div style="margin-top:auto; padding-top:0.35rem; display:flex; flex-direction:column; gap:0.38rem;">
+                    <div
+                        style="margin-top:auto; padding-top:0.35rem; display:flex; flex-direction:column; gap:0.38rem;">
                         <div style="display:flex; gap:0.38rem; align-items:center; width:100%;">
-                            <a class="btn-annas-card-link"
-                                href="{{ qitem.annas_url }}"
-                                target="_blank" rel="noopener"
+                            <a class="btn-annas-card-link" href="{{ qitem.annas_url }}" target="_blank" rel="noopener"
                                 data-title="{{ qitem.title }}"
                                 data-authors="{{ qitem.authors|default:qitem.publisher_hint }}"
-                                data-isbn="{{ qitem.isbn }}"
-                                data-asin=""
+                                data-isbn="{{ qitem.isbn }}" data-asin=""
                                 title="Search &amp; download replacement on Anna's Archive"
                                 style="flex:1; display:inline-flex; align-items:center; justify-content:center; gap:0.32rem; padding:0.42rem 0.55rem; border-radius:8px; font-size:0.75rem; font-weight:700; text-decoration:none; background:rgba(16,185,129,0.2); border:1px solid rgba(52,211,153,0.55); color:#6ee7b7;">
-                                <i class="fa-solid fa-magnifying-glass"></i> <span class="annas-btn-label">Anna's Archive ↗</span>
+                                <i class="fa-solid fa-magnifying-glass"></i> <span class="annas-btn-label">Anna's
+                                    Archive ↗</span>
                             </a>
                             <a href="{{ qitem.amazon_search_url }}" target="_blank" rel="noopener"
                                 title="Search this book on Amazon"
@@ -1549,7 +1681,7 @@
                             {% endif %}
                         </div>
 
-                        <p class="card-description" {% if item.description %}data-full-desc="{{ item.description|striptags }}"{% endif %}>
+                        <p class="card-description" {% if item.description %}data-full-desc="{{ item.description|striptags }}" {% endif %}>
                             {% if item.description %}
                             {{ item.description|striptags }}
                             {% else %}
@@ -1682,7 +1814,23 @@
                                 </div>
                                 {% endif %}
 
-                                <!-- Row 2: Enrichment & Magazine Actions -->
+                                <!-- Row 2: Audiobook Player / Enrichment & Magazine Actions -->
+                                {% if item.is_audiobook %}
+                                <div class="card-row2-actions"
+                                    style="display:flex; gap:0.4rem; align-items:center; width:100%;">
+                                    <button type="button" class="btn-listen-audiobook-card" data-item-id="{{ item.id }}"
+                                        onclick="event.stopPropagation(); if(window.openAudiobookPlayer) window.openAudiobookPlayer('{{ item.id }}');"
+                                        title="Open built-in Audiobook Player (auto-saves position &amp; supports Play for X minutes sleep timer)"
+                                        style="flex:1; display:inline-flex; align-items:center; justify-content:center; gap:0.35rem; padding:0.44rem 0.65rem; border-radius:8px; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap; background:linear-gradient(135deg, rgba(168,85,247,0.32), rgba(14,165,233,0.28)); border:1px solid rgba(192,132,252,0.72); color:#f3e8ff; box-shadow:0 2px 10px rgba(168,85,247,0.22);">
+                                        <i class="fa-solid fa-headphones"></i>
+                                        {% if item.audiobook_bookmark and item.audiobook_bookmark.progress_pct > 0 %}
+                                        <span>Resume Ch.{{ item.audiobook_bookmark.chapter_number }} &bull; {{ item.audiobook_bookmark.formatted_position }} ({{ item.audiobook_bookmark.progress_pct|floatformat:0 }}%)</span>
+                                        {% else %}
+                                        <span>Listen &bull; Audiobook Player</span>
+                                        {% endif %}
+                                    </button>
+                                </div>
+                                {% endif %}
                                 {% if item.has_tomags_file %}
                                 <div class="card-row2-actions"
                                     style="display:flex; gap:0.4rem; align-items:center; width:100%;">
@@ -1729,6 +1877,14 @@
                                         style="display:inline-flex; align-items:center; justify-content:center; gap:0.22rem; padding:0.42rem 0.48rem; border-radius:8px; font-size:0.73rem; font-weight:600; cursor:pointer; white-space:nowrap; background:rgba(148,163,184,0.14); border:1px solid rgba(148,163,184,0.35); color:#cbd5e1;">
                                         <i class="fa-regular fa-folder-open"></i>
                                     </button>
+                                    {% if item.item_type == 'MAGAZINE' or item.is_toc_eligible %}
+                                    <button type="button" class="btn-extract-toc-card" data-item-id="{{ item.id }}"
+                                        onclick="event.stopPropagation(); if(window.extractMagazineTocForItem) window.extractMagazineTocForItem({ itemId: '{{ item.id }}', mode: 'card', btn: this });"
+                                        title="Extract Table of Contents (papers, articles, stories &amp; authors) into catalog_periodical_toc and update synopsis"
+                                        style="display:inline-flex; align-items:center; justify-content:center; gap:0.25rem; padding:0.42rem 0.52rem; border-radius:8px; font-size:0.73rem; font-weight:700; cursor:pointer; white-space:nowrap; background:rgba(14,165,233,0.2); border:1px solid rgba(56,189,248,0.52); color:#7dd3fc;">
+                                        <i class="fa-solid fa-list-ol"></i> TOC
+                                    </button>
+                                    {% endif %}
                                 </div>
                                 <div class="card-ai-desc-row" data-item-id="{{ item.id }}"
                                     style="display:{% if not item.is_enriched and item.enrich_diag and item.enrich_diag.status != 'FAILED' and item.enrich_diag.status != 'NEEDS_REVIEW' and item.enrich_diag.status != 'HAS_DRM' and item.enrich_diag.status != 'QUARANTINED' and not item.description %}flex{% else %}none{% endif %}; gap:0.38rem; align-items:center; width:100%;">
@@ -1781,6 +1937,14 @@
                 style="display:none; align-items:center; gap:0.4rem; padding:0.45rem 0.9rem; border-radius:10px; font-size:0.8rem; font-weight:700; cursor:pointer; white-space:nowrap; background:linear-gradient(135deg, rgba(168,85,247,0.24), rgba(99,102,241,0.24)); border:1px solid rgba(168,85,247,0.55); color:#e9d5ff; transition:all 0.2s;">
                 <i class="fa-solid fa-wand-magic-sparkles"></i> <span class="enrich-page-label">Enrich Page</span>
             </button>
+            <label id="lbl-auto-loop-enrich-bottom" class="auto-loop-enrich-toggle"
+                title="Auto-Loop Enrich: Automatically enrich all items on the page, then refresh/advance and repeat continuously until finished or switched off"
+                style="display:inline-flex; align-items:center; gap:0.35rem; padding:0.42rem 0.75rem; border-radius:10px; font-size:0.78rem; font-weight:700; cursor:pointer; white-space:nowrap; user-select:none; background:rgba(30,41,59,0.78); border:1px solid rgba(168,85,247,0.45); color:#d8b4fe; transition:all 0.2s;">
+                <input type="checkbox" class="chk-auto-loop-enrich" onchange="window.toggleAutoLoopEnrich(this.checked)"
+                    style="accent-color:#a855f7; width:14px; height:14px; cursor:pointer; margin:0;">
+                <i class="fa-solid fa-infinity" style="font-size:0.78rem;"></i>
+                <span class="auto-loop-enrich-text">Auto-Loop</span>
+            </label>
 
             {% if page_obj.has_next %}
             <a href="?page={{ page_obj.next_page_number }}{% if query_params %}&{{ query_params }}{% endif %}"
@@ -1947,6 +2111,12 @@
                     <div id="modal-authors" class="modal-authors">by Authors</div>
                     <div id="modal-title-author-actions"
                         style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap; margin:0.35rem 0 0.55rem 0;">
+                        <button type="button" id="modal-btn-play-audiobook"
+                            onclick="if(window._activeModalItem && window.openAudiobookPlayer) window.openAudiobookPlayer(window._activeModalItem.itemId);"
+                            style="display:none; align-items:center; gap:0.38rem; background:linear-gradient(135deg, rgba(168,85,247,0.32), rgba(14,165,233,0.28)); border:1px solid rgba(192,132,252,0.72); color:#f3e8ff; border-radius:7px; padding:0.3rem 0.78rem; font-size:0.77rem; font-weight:700; cursor:pointer; white-space:nowrap;"
+                            title="Stream this audiobook with persistent server bookmarks &amp; Play-for-X-minutes sleep timer">
+                            <i class="fa-solid fa-headphones"></i> Listen / Play Audiobook
+                        </button>
                         <button type="button" id="modal-btn-ai-title-author"
                             onclick="if(window.generateAiTitleAuthorForItem) window.generateAiTitleAuthorForItem({ mode: 'modal', btn: this });"
                             style="display:inline-flex; align-items:center; gap:0.35rem; background:rgba(168,85,247,0.22); border:1px solid rgba(168,85,247,0.58); color:#e9d5ff; border-radius:7px; padding:0.26rem 0.68rem; font-size:0.75rem; font-weight:700; cursor:pointer; white-space:nowrap;"
@@ -2111,6 +2281,12 @@
                 <div class="modal-section-title" style="margin-bottom:0;">Synopsis</div>
                 <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                     <span id="modal-ai-desc-status" style="font-size:0.74rem; color:#4ade80; display:none;"></span>
+                    <button type="button" id="modal-btn-synopsis-extract-toc"
+                        onclick="if(window.extractMagazineTocForItem) window.extractMagazineTocForItem({ mode: 'modal', btn: this, forceRefresh: true });"
+                        style="display:inline-flex; align-items:center; gap:0.35rem; background:linear-gradient(135deg, rgba(14,165,233,0.28), rgba(168,85,247,0.26)); border:1px solid rgba(56,189,248,0.62); color:#e0f2fe; border-radius:7px; padding:0.3rem 0.72rem; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap;"
+                        title="Extract Table of Contents (chapters, papers, stories, articles, authors &amp; page numbers) and append to the synopsis">
+                        <i class="fa-solid fa-list-ol"></i> Extract Table of Contents
+                    </button>
                     <button type="button" id="modal-btn-ai-desc"
                         onclick="if(window.generateAiDescriptionForItem) window.generateAiDescriptionForItem({ mode: 'modal', btn: this });"
                         style="display:inline-flex; align-items:center; gap:0.35rem; background:rgba(168,85,247,0.22); border:1px solid rgba(168,85,247,0.58); color:#e9d5ff; border-radius:7px; padding:0.3rem 0.7rem; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap;"
@@ -2120,6 +2296,35 @@
                 </div>
             </div>
             <div id="modal-desc" class="modal-desc">Book description...</div>
+
+            <!-- Magazine Table of Contents Section (for Periodicals / Magazines) -->
+            <div id="modal-magazine-toc-section" style="display:none; margin-bottom:1.25rem;">
+            <!-- Table of Contents Section (for all item types: Books, Conference Proceedings, Paper Collections & Periodicals) -->
+            <div id="modal-magazine-toc-section" style="display:block; margin-bottom:1.25rem;">
+                <div
+                    style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.45rem;">
+                    <div class="modal-section-title" style="margin-bottom:0;">
+                        <i class="fa-solid fa-list-ol" style="color:#38bdf8; margin-right:0.35rem;"></i>Table of
+                        Contents
+                        <span id="modal-mag-toc-badge"
+                            style="font-size:0.72rem; font-weight:600; color:#6ee7b7; margin-left:0.4rem;"></span>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                        <span id="modal-mag-toc-status" style="font-size:0.74rem; color:#4ade80; display:none;"></span>
+                        <button type="button" id="modal-btn-extract-toc"
+                            onclick="if(window.extractMagazineTocForItem) window.extractMagazineTocForItem({ mode: 'modal', btn: this, forceRefresh: true });"
+                            style="display:inline-flex; align-items:center; gap:0.35rem; background:linear-gradient(135deg, rgba(14,165,233,0.28), rgba(168,85,247,0.26)); border:1px solid rgba(56,189,248,0.62); color:#e0f2fe; border-radius:7px; padding:0.3rem 0.72rem; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap;"
+                            title="Extract this magazine's Table of Contents (stories, articles, authors &amp; page numbers) using Gemini AI and store in catalog_periodical_toc + synopsis">
+                            <i class="fa-solid fa-list-ol"></i> AI Extract Table of Contents
+                            title="Extract Table of Contents (papers, chapters, stories, articles, authors &amp; page numbers) and store in catalog_periodical_toc + synopsis">
+                            <i class="fa-solid fa-list-ol"></i> Extract Table of Contents
+                        </button>
+                    </div>
+                </div>
+                <div id="modal-mag-toc-body"
+                    style="background:rgba(15,23,42,0.78); border:1px solid rgba(56,189,248,0.28); border-radius:10px; padding:0.7rem 0.9rem; max-height:290px; overflow-y:auto; font-size:0.81rem; color:#e2e8f0;">
+                </div>
+            </div>
 
             <div class="modal-section-title">Physical & Digital Files</div>
             <ul id="modal-files-list" class="modal-files-list"></ul>
@@ -2447,36 +2652,45 @@
                 style="grid-column:1 / -1; background:rgba(30,41,59,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.75rem 0.9rem;">
                 <strong
                     style="color:#38bdf8; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem;">1.
-                    Web Catalog, Search Keywords, Virtual Shelves, Cover Intelligence &amp; On-Demand
+                    Web Catalog, Search Keywords, Table of Contents (TOC DB), Virtual Shelves &amp; On-Demand
                     Enrichment</strong>
                 • <strong>Structured Search Keywords &amp; Operators:</strong> Combine free text with
-                <code>author:</code>, <code>title:</code>, <code>cat:</code>, <code>tag:</code>, <code>pub:</code>,
-                <code>isbn:</code>, <code>format:epub</code>, <code>year:2024..2026</code>, <code>is:enriched</code>,
-                <code>is:unenriched</code>, <code>is:interesting</code>, <code>is:badmeta</code>,
-                <code>missing:cover</code>, <code>-exclude</code>, and <code>sort:newest</code> (click <strong>Keywords
-                    Guide</strong> under the search bar for all operators).<br>
-                • <strong>Virtual Bookshelves:</strong> Browse <em>Interesting Books</em>, <em>Bad Metadata</em>,
-                <em>Bookmarked &amp; Reading</em> (with <code>100% Read</code>, <code>Unread &lt;100%</code>,
-                <code>Reading 1–99%</code> pills), <em>Highlights &amp; Notes (.an)</em>, <em>Enriched Books</em>,
-                <em>Missing / Text Cover</em>, <em>Enriched Duplicates</em>, <em>Needs Enriching</em>, <em>In
-                    Review</em>, <em>Removed Protection (nodrm)</em>, <em>Packt Books</em>
-                (<code>Computer Mags &amp; FAQ/978</code> sorted by most recent file modification date first), <em>Moved
-                    to toMags</em>, <em>Recently Published (1 Yr)</em>, and <em>Amazon / Kindle+ / Audible</em>
-                shelves.<br>
+                <code>author:</code>, <code>title:</code>, <code>toc:</code> (searches extracted Table of Contents
+                articles, stories, conference papers &amp; contributor authors), <code>cat:</code>, <code>tag:</code>,
+                <code>pub:</code>, <code>isbn:</code>, <code>format:epub</code>, <code>year:2024..2026</code> (or
+                <code>@2026@</code>), <code>is:enriched</code>, <code>is:unenriched</code>, <code>is:interesting</code>,
+                <code>is:badmeta</code>, <code>missing:cover</code>, <code>-exclude</code>, and <code>sort:newest</code>
+                (click <strong>Keywords Guide</strong> under the search bar for all operators).Plain author searches
+                (<code>author:"Connie Willis"</code>) also match contributor authors in
+                <code>catalog_periodical_toc</code>.<br>
+                • <strong>Table of Contents Extraction (Magazines, Conference Proceedings &amp; Books):</strong>
+                Extracts article/paper/story titles, sections/tracks, contributor authors, and page numbers into
+                <code>catalog_periodical_toc</code> and appends a bulleted <code>Table of Contents:</code> to the item's
+                synopsis. Trigger on demand via <strong>📑 TOC</strong> on any periodical or conference proceedings card,
+                via <strong>Extract Table of Contents</strong> inside <strong>View Details</strong> (available for all
+                item types), by checking <strong>AI Extract TOC</strong> before enriching, or in bulk on Periodicals via
+                <strong>📑 Batch AI Extract TOCs</strong> (with <strong>∞ Auto-Loop</strong>). Any AI invocation on a
+                magazine or enrichment of an <em>International Conference / Proceedings / Workshop / Symposium</em> book
+                automatically extracts its Table of Contents.<br>
+                • <strong>Virtual Bookshelves &amp; Batch Review Tools:</strong> Browse <em>Interesting Books</em>,
+                <em>Bad Metadata</em>, <em>Bookmarked &amp; Reading</em> (with <code>100% Read</code>,
+                <code>Unread &lt;100%</code>, <code>Reading 1–99%</code> pills), <em>Highlights &amp; Notes (.an)</em>,
+                <em>Enriched Books</em>, <em>Missing / Text Cover</em>, <em>Enriched Duplicates</em>, <em>Needs
+                    Enriching</em>, <em>In Review</em> &amp; <em>No Match</em> (with <strong>⇄ Check &amp; Fix
+                    Switched</strong> to auto-detect &amp; enrich swapped Title/Author records and <strong>✨ Batch AI
+                    Expand &amp; Synopsis</strong>, both auto-refreshing the shelf upon completion), <em>Removed
+                    Protection (nodrm)</em>, <em>Packt Books</em>, <em>Moved to toMags</em>, <em>Recently Published (1
+                    Yr)</em>, and <em>Amazon / Kindle+ / Audible</em> shelves.<br>
                 • <strong>Interactive Card &amp; Modal Actions:</strong> Click <strong>✨ Enrich Now</strong> (or
-                <strong>✨ Enrich Page</strong> to batch-enrich the current page), <strong>✨ AI Generate Description from
-                    Content</strong> (reads the book's actual front matter, TOC &amp; opening pages via Gemini AI to
-                write &amp; save a 2–4 sentence synopsis), <strong>☆ Interesting</strong> (bookmarks books to
-                read/download next; auto-clears on download), <strong>⚑ Bad Metadata</strong>, <strong>📖 Peek
-                    Inside</strong> (inspect front-matter pages, detected ISBNs &amp; run <em>AI Re-Evaluate from
-                    Image(s)</em>), <strong>🖼 Find Cover</strong> (searches Web Images, Goodreads, Apple Books, Google
-                Books &amp; Open Library; prefers <strong>full-color covers</strong> over grayscale scans, generates
-                custom AI covers via <strong>✨ Generate Cover</strong>, and auto-heals partial top-banner or textless
-                background PDF covers + excessive white margins on the fly), or <strong>📰 toMag</strong>. Read-only
-                <strong>Tags</strong> are displayed at the bottom of both the Book Details and Review modals.<br>
-                • <strong>Enriched Duplicates Manager (<code>/mylibrary/duplicates/</code>):</strong> Detects duplicate
-                copies of the same format and verified content, automatically scoring the best copy to keep while
-                protecting unfinished Moon+ Reader bookmarks.<br>
+                <strong>✨ Enrich Page</strong> + <strong>∞ Auto-Loop</strong>), <strong>✨ AI Generate Title &amp;
+                    Author</strong>, <strong>✨ AI Generate Description from Content</strong>, <strong>Extract Table of
+                    Contents</strong>, <strong>☆ Interesting</strong>, <strong>⚑ Bad Metadata</strong>, <strong>📖 Peek
+                    Inside</strong>, <strong>🖼 Find Cover</strong> (full-color cover preference, <strong>✨ Generate
+                    Cover</strong>, and on-the-fly composite PDF cover &amp; white-margin self-healing), or <strong>📰
+                    toMag</strong>.<br>
+                • <strong>Enriched Duplicates Manager (<code>/mylibrary/duplicates/</code>) &amp; Status Dashboard
+                    (<code>/mylibrary/status/</code>):</strong> Live pipeline status, time-series charts, Table of
+                Contents &amp; virtual shelf KPI counters, and safe duplicate resolution.<br>
                 • <strong>OPDS 1.2 &amp; Calibre Content Server (<code>/mylibrary/opds/?v=2</code>):</strong> Add
                 <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> in <strong>Moon+ Reader</strong> (includes
                 <code>/mylibrary/opds/packt/</code> for Packt Books). Downloading any unenriched book automatically
@@ -2545,8 +2759,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 <strong
                     style="color:#f472b6; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem; font-family:sans-serif;">5.
                     Key OPDS &amp; REST API Endpoints</strong>
-                POST /mylibrary/api/enrich/ (On-Demand Enrich)<br>
-                POST /mylibrary/api/ai-description/ (AI Synopsis)<br>
+                POST /mylibrary/api/enrich/ (Enrich, TOC &amp; Batch AI)<br>
+                POST /mylibrary/api/ai-description/ (AI Synopsis + TOC)<br>
                 POST /mylibrary/api/ai-title-author/ (AI Title &amp; Author)<br>
                 POST /mylibrary/api/wishlist/check/ (Wishlist/Book Check)<br>
                 POST /mylibrary/api/interesting/ (☆ Interesting)<br>
@@ -2705,11 +2919,173 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
         </div>
     </div>
 </div>
+
+<!-- Persistent Audiobook Server Player Dock + Sleep Timer ("Play for X Minutes") & Bookmarks Drawer -->
+<div id="audiobook-player-dock"
+    style="display:none; position:fixed; left:0; right:0; bottom:0; z-index:9998; background:rgba(15,23,42,0.97); backdrop-filter:blur(12px); border-top:1px solid rgba(192,132,252,0.55); box-shadow:0 -10px 35px rgba(0,0,0,0.65); color:#f8fafc;">
+    <!-- Expandable Drawer: Sleep Timer ("Play for X Minutes"), Bookmarks & Chapters List -->
+    <div id="ab-player-drawer"
+        style="display:none; max-width:1280px; margin:0 auto; padding:0.85rem 1.25rem; border-bottom:1px solid rgba(255,255,255,0.1); max-height:56vh; overflow-y:auto;">
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); gap:1rem;">
+            <!-- Column 1: Sleep Timer ("Play for X Minutes") & Saved Bookmarks -->
+            <div style="display:flex; flex-direction:column; gap:0.75rem;">
+                <!-- Sleep Timer Box -->
+                <div style="background:rgba(30,41,59,0.78); border:1px solid rgba(168,85,247,0.45); border-radius:10px; padding:0.75rem 0.9rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.5rem;">
+                        <strong style="font-size:0.78rem; color:#e9d5ff; text-transform:uppercase;"><i class="fa-solid fa-moon" style="color:#c084fc;"></i> Sleep Timer — Play for X Minutes</strong>
+                        <span id="ab-sleep-countdown-pill"
+                            style="display:none; background:rgba(168,85,247,0.28); border:1px solid rgba(192,132,252,0.75); color:#f3e8ff; border-radius:999px; padding:0.12rem 0.55rem; font-size:0.73rem; font-weight:700;"></span>
+                    </div>
+                    <div style="font-size:0.73rem; color:#94a3b8; margin-bottom:0.5rem;">
+                        Automatically fades out, pauses playback, saves your stopping position to the server, and drops a bookmark pin in case you fall asleep.
+                    </div>
+                    <div style="display:flex; flex-wrap:wrap; gap:0.35rem; margin-bottom:0.55rem;">
+                        <button type="button" onclick="window.setAudiobookSleepTimer(15)"
+                            style="background:rgba(168,85,247,0.18); border:1px solid rgba(192,132,252,0.45); color:#e9d5ff; border-radius:6px; padding:0.25rem 0.55rem; font-size:0.74rem; font-weight:700; cursor:pointer;">15m</button>
+                        <button type="button" onclick="window.setAudiobookSleepTimer(30)"
+                            style="background:rgba(168,85,247,0.18); border:1px solid rgba(192,132,252,0.45); color:#e9d5ff; border-radius:6px; padding:0.25rem 0.55rem; font-size:0.74rem; font-weight:700; cursor:pointer;">30m</button>
+                        <button type="button" onclick="window.setAudiobookSleepTimer(45)"
+                            style="background:rgba(168,85,247,0.18); border:1px solid rgba(192,132,252,0.45); color:#e9d5ff; border-radius:6px; padding:0.25rem 0.55rem; font-size:0.74rem; font-weight:700; cursor:pointer;">45m</button>
+                        <button type="button" onclick="window.setAudiobookSleepTimer(60)"
+                            style="background:rgba(168,85,247,0.18); border:1px solid rgba(192,132,252,0.45); color:#e9d5ff; border-radius:6px; padding:0.25rem 0.55rem; font-size:0.74rem; font-weight:700; cursor:pointer;">60m</button>
+                        <button type="button" onclick="window.setAudiobookSleepTimer(90)"
+                            style="background:rgba(168,85,247,0.18); border:1px solid rgba(192,132,252,0.45); color:#e9d5ff; border-radius:6px; padding:0.25rem 0.55rem; font-size:0.74rem; font-weight:700; cursor:pointer;">90m</button>
+                        <button type="button" onclick="window.setAudiobookSleepTimer('chapter')"
+                            style="background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.45); color:#7dd3fc; border-radius:6px; padding:0.25rem 0.55rem; font-size:0.74rem; font-weight:700; cursor:pointer;">End of Chapter</button>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                        <span style="font-size:0.75rem; color:#cbd5e1; font-weight:600;">Play for</span>
+                        <input type="number" id="ab-custom-sleep-mins" min="1" max="480" value="30"
+                            onkeydown="if(event.key==='Enter'){event.preventDefault(); window.applyCustomAudiobookSleepTimer();}"
+                            style="width:64px; background:#0f172a; border:1px solid rgba(192,132,252,0.55); border-radius:6px; padding:0.26rem 0.45rem; color:#f8fafc; font-size:0.8rem; font-weight:700; text-align:center;">
+                        <span style="font-size:0.75rem; color:#cbd5e1; font-weight:600;">minutes</span>
+                        <button type="button" onclick="window.applyCustomAudiobookSleepTimer()"
+                            style="background:linear-gradient(135deg, rgba(168,85,247,0.35), rgba(14,165,233,0.3)); border:1px solid rgba(192,132,252,0.75); color:#f3e8ff; border-radius:6px; padding:0.26rem 0.65rem; font-size:0.75rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-hourglass-start"></i> Start Timer
+                        </button>
+                        <button type="button" id="ab-btn-add-10m-sleep" onclick="window.extendAudiobookSleepTimer(10)"
+                            style="display:none; background:rgba(52,211,153,0.2); border:1px solid rgba(52,211,153,0.55); color:#6ee7b7; border-radius:6px; padding:0.26rem 0.55rem; font-size:0.73rem; font-weight:700; cursor:pointer;">+10m</button>
+                        <button type="button" id="ab-btn-cancel-sleep" onclick="window.cancelAudiobookSleepTimer()"
+                            style="display:none; background:rgba(244,63,94,0.2); border:1px solid rgba(244,63,94,0.55); color:#fda4af; border-radius:6px; padding:0.26rem 0.55rem; font-size:0.73rem; font-weight:700; cursor:pointer;">Cancel Timer</button>
+                    </div>
+                </div>
+
+                <!-- Saved Bookmarks Box -->
+                <div style="background:rgba(30,41,59,0.78); border:1px solid rgba(56,189,248,0.35); border-radius:10px; padding:0.75rem 0.9rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.5rem;">
+                        <strong style="font-size:0.78rem; color:#38bdf8; text-transform:uppercase;"><i class="fa-solid fa-bookmark"></i> Saved Bookmarks &amp; Sleep Pins (<span id="ab-bookmarks-count">0</span>)</strong>
+                        <span id="ab-save-pos-status" style="font-size:0.71rem; color:#4ade80;">Auto-saving position</span>
+                    </div>
+                    <div style="display:flex; gap:0.4rem; margin-bottom:0.55rem;">
+                        <input type="text" id="ab-bookmark-note-input" placeholder="Optional bookmark label (e.g. Before falling asleep)..."
+                            onkeydown="if(event.key==='Enter'){event.preventDefault(); window.addManualAudiobookBookmark();}"
+                            style="flex:1; background:#0f172a; border:1px solid rgba(255,255,255,0.16); border-radius:6px; padding:0.32rem 0.6rem; color:#f8fafc; font-size:0.78rem;">
+                        <button type="button" onclick="window.addManualAudiobookBookmark()"
+                            style="background:rgba(56,189,248,0.24); border:1px solid rgba(56,189,248,0.6); color:#7dd3fc; border-radius:6px; padding:0.32rem 0.7rem; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap;">
+                            <i class="fa-solid fa-bookmark"></i> Save Bookmark
+                        </button>
+                    </div>
+                    <div id="ab-bookmarks-list" style="max-height:175px; overflow-y:auto; display:flex; flex-direction:column; gap:0.32rem;"></div>
+                </div>
+            </div>
+
+            <!-- Column 2: Chapters List & Companion PDFs -->
+            <div style="background:rgba(30,41,59,0.78); border:1px solid rgba(255,255,255,0.1); border-radius:10px; padding:0.75rem 0.9rem; display:flex; flex-direction:column;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.5rem;">
+                    <strong style="font-size:0.78rem; color:#f8fafc; text-transform:uppercase;"><i class="fa-solid fa-list-ol" style="color:#38bdf8;"></i> Chapters (<span id="ab-chapters-total">0</span>) &bull; Total: <span id="ab-total-duration-lbl" style="color:#6ee7b7;">0:00</span></strong>
+                    <div id="ab-companion-pdfs-wrap" style="display:flex; gap:0.35rem; flex-wrap:wrap;"></div>
+                </div>
+                <div id="ab-chapters-list" style="max-height:285px; overflow-y:auto; display:flex; flex-direction:column; gap:0.28rem;"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Compact Always-Visible Bottom Transport Bar -->
+    <div style="max-width:1280px; margin:0 auto; padding:0.65rem 1.25rem; display:flex; align-items:center; justify-content:space-between; gap:0.9rem; flex-wrap:wrap;">
+        <!-- Book Cover, Title, Active Chapter -->
+        <div style="display:flex; align-items:center; gap:0.7rem; min-width:220px; max-width:340px; flex:1;">
+            <img id="ab-player-cover" src="" alt="Audiobook Cover"
+                style="width:46px; height:46px; border-radius:7px; object-fit:cover; border:1px solid rgba(255,255,255,0.15); background:#020617; flex-shrink:0;">
+            <div style="min-width:0; flex:1;">
+                <div id="ab-player-title" style="font-size:0.86rem; font-weight:700; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Audiobook Title</div>
+                <div id="ab-player-chapter" style="font-size:0.75rem; color:#38bdf8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Chapter 1</div>
+                <div id="ab-player-overall-pct" style="font-size:0.69rem; color:#94a3b8;">0% of book</div>
+            </div>
+        </div>
+
+        <!-- Transport Buttons & Scrubber -->
+        <div style="display:flex; flex-direction:column; align-items:center; gap:0.32rem; flex:2; min-width:290px;">
+            <div style="display:flex; align-items:center; gap:0.45rem;">
+                <button type="button" onclick="window.abPrevChapter()" title="Previous Chapter"
+                    style="background:rgba(30,41,59,0.9); border:1px solid rgba(255,255,255,0.16); color:#cbd5e1; border-radius:7px; padding:0.3rem 0.55rem; font-size:0.76rem; cursor:pointer;">
+                    <i class="fa-solid fa-backward-step"></i>
+                </button>
+                <button type="button" onclick="window.abSeekRelative(-30)" title="Rewind 30 seconds"
+                    style="background:rgba(30,41,59,0.9); border:1px solid rgba(255,255,255,0.16); color:#cbd5e1; border-radius:7px; padding:0.3rem 0.5rem; font-size:0.73rem; font-weight:700; cursor:pointer;">-30s</button>
+                <button type="button" onclick="window.abSeekRelative(-15)" title="Rewind 15 seconds"
+                    style="background:rgba(30,41,59,0.9); border:1px solid rgba(255,255,255,0.16); color:#cbd5e1; border-radius:7px; padding:0.3rem 0.5rem; font-size:0.73rem; font-weight:700; cursor:pointer;">-15s</button>
+                <button type="button" id="ab-btn-play-pause" onclick="window.abTogglePlayPause()" title="Play / Pause"
+                    style="background:linear-gradient(135deg, #a855f7, #0ea5e9); border:none; color:#fff; border-radius:999px; width:38px; height:38px; display:inline-flex; align-items:center; justify-content:center; font-size:0.95rem; cursor:pointer; box-shadow:0 4px 12px rgba(168,85,247,0.45);">
+                    <i class="fa-solid fa-play"></i>
+                </button>
+                <button type="button" onclick="window.abSeekRelative(15)" title="Forward 15 seconds"
+                    style="background:rgba(30,41,59,0.9); border:1px solid rgba(255,255,255,0.16); color:#cbd5e1; border-radius:7px; padding:0.3rem 0.5rem; font-size:0.73rem; font-weight:700; cursor:pointer;">+15s</button>
+                <button type="button" onclick="window.abSeekRelative(30)" title="Forward 30 seconds"
+                    style="background:rgba(30,41,59,0.9); border:1px solid rgba(255,255,255,0.16); color:#cbd5e1; border-radius:7px; padding:0.3rem 0.5rem; font-size:0.73rem; font-weight:700; cursor:pointer;">+30s</button>
+                <button type="button" onclick="window.abNextChapter()" title="Next Chapter"
+                    style="background:rgba(30,41,59,0.9); border:1px solid rgba(255,255,255,0.16); color:#cbd5e1; border-radius:7px; padding:0.3rem 0.55rem; font-size:0.76rem; cursor:pointer;">
+                    <i class="fa-solid fa-forward-step"></i>
+                </button>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.55rem; width:100%; max-width:540px;">
+                <span id="ab-cur-time" style="font-family:monospace; font-size:0.73rem; color:#cbd5e1; min-width:48px; text-align:right;">0:00</span>
+                <input type="range" id="ab-scrubber" min="0" max="100" step="0.5" value="0"
+                    oninput="window.abOnScrubInput(this.value)" onchange="window.abOnScrubChange(this.value)"
+                    style="flex:1; accent-color:#c084fc; cursor:pointer; height:5px;">
+                <span id="ab-dur-time" style="font-family:monospace; font-size:0.73rem; color:#94a3b8; min-width:48px;">0:00</span>
+            </div>
+        </div>
+
+        <!-- Speed, Quick Sleep Timer Pill, Bookmark Button & Expand Drawer Toggle -->
+        <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+            <select id="ab-speed-select" onchange="window.abSetPlaybackRate(this.value)" title="Playback Speed"
+                style="background:#1e293b; border:1px solid rgba(255,255,255,0.18); color:#f8fafc; border-radius:7px; padding:0.28rem 0.45rem; font-size:0.75rem; font-weight:700; cursor:pointer;">
+                <option value="0.75">0.75x</option>
+                <option value="0.9">0.9x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.15">1.15x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="1.75">1.75x</option>
+                <option value="2">2.0x</option>
+            </select>
+            <button type="button" id="ab-bar-sleep-btn" onclick="window.abToggleDrawer('sleep')"
+                title="Play for X Minutes Sleep Timer (click to configure or view countdown)"
+                style="background:rgba(168,85,247,0.22); border:1px solid rgba(192,132,252,0.58); color:#e9d5ff; border-radius:7px; padding:0.3rem 0.62rem; font-size:0.75rem; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:0.32rem;">
+                <i class="fa-solid fa-moon"></i> <span id="ab-bar-sleep-label">Sleep Timer</span>
+            </button>
+            <button type="button" onclick="window.addManualAudiobookBookmark('Quick Bookmark')"
+                title="Save a bookmark pin at this exact timestamp"
+                style="background:rgba(56,189,248,0.2); border:1px solid rgba(56,189,248,0.55); color:#7dd3fc; border-radius:7px; padding:0.3rem 0.6rem; font-size:0.75rem; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:0.3rem;">
+                <i class="fa-solid fa-bookmark"></i> Bookmark
+            </button>
+            <button type="button" id="ab-btn-toggle-drawer" onclick="window.abToggleDrawer()"
+                title="Show / Hide Chapters, Bookmarks &amp; Sleep Timer Drawer"
+                style="background:rgba(30,41,59,0.9); border:1px solid rgba(255,255,255,0.2); color:#f8fafc; border-radius:7px; padding:0.3rem 0.62rem; font-size:0.75rem; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:0.3rem;">
+                <i class="fa-solid fa-chevron-up" id="ab-drawer-chevron"></i> Chapters &amp; Timer
+            </button>
+            <button type="button" onclick="window.abClosePlayer()" title="Save position and close player"
+                style="background:rgba(244,63,94,0.18); border:1px solid rgba(244,63,94,0.45); color:#fda4af; border-radius:7px; padding:0.3rem 0.52rem; font-size:0.78rem; font-weight:700; cursor:pointer;">✕</button>
+        </div>
+    </div>
+    <audio id="ab-audio-element" preload="metadata" style="display:none;"></audio>
+</div>
 {% endblock %}
 
 {% block extra_js %}
-<script>window.VX_UNLOCKED = {% if vx_unlocked %}true{% else %} false{% endif %};</script>
-<script src="{% static 'js/search.js' %}?v=20261124d"></script>
+<script>window.VX_UNLOCKED = {% if vx_unlocked %}true{% else %}false{% endif %};</script>
+<script src="{% static 'js/search.js' %}?v=20261129c"></script>
+<script src="{% static 'js/search.js' %}?v=20261129d"></script>
 <script>
     (function () {
         const BASE_PREFIX = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';
@@ -3452,6 +3828,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
         };
 
         let _switchedPollTimer = null;
+        let _switchedWasRunning = false;
+        const SWITCHED_ACTIVE_KEY = 'mylibrary_switched_batch_active';
 
         function renderSwitchedBatchBanner(st) {
             const banner = document.getElementById('switched-batch-banner');
@@ -3469,11 +3847,13 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             const fixes = Array.isArray(st.recent_fixes) ? st.recent_fixes.slice(0, 5) : [];
             const fixesHtml = fixes.length
                 ? `<div style="margin-top:0.4rem; font-size:0.73rem; color:#cbd5e1; display:flex; flex-wrap:wrap; gap:0.35rem;">` +
-                  fixes.map(fx => `<span style="background:rgba(16,185,129,0.16); border:1px solid rgba(52,211,153,0.4); border-radius:6px; padding:0.1rem 0.45rem; color:#a7f3d0;">✓ <strong>${(fx.new_title || '').replace(/</g, '&lt;')}</strong> by ${(fx.new_authors || '').replace(/</g, '&lt;')}</span>`).join('') +
-                  `</div>`
+                fixes.map(fx => `<span style="background:rgba(16,185,129,0.16); border:1px solid rgba(52,211,153,0.4); border-radius:6px; padding:0.1rem 0.45rem; color:#a7f3d0;">✓ <strong>${(fx.new_title || '').replace(/</g, '&lt;')}</strong> by ${(fx.new_authors || '').replace(/</g, '&lt;')}</span>`).join('') +
+                `</div>`
                 : '';
 
             if (st.running) {
+                _switchedWasRunning = true;
+                try { sessionStorage.setItem(SWITCHED_ACTIVE_KEY, '1'); } catch (_) { }
                 if (btn) {
                     btn.disabled = true;
                     btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Checking (${checked.toLocaleString()}/${total.toLocaleString()} • Fixed ${fixed.toLocaleString()})</span>`;
@@ -3495,6 +3875,14 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                     ${fixesHtml}
                 `;
             } else {
+                let shouldAutoReload = _switchedWasRunning;
+                try {
+                    if (sessionStorage.getItem(SWITCHED_ACTIVE_KEY) === '1') {
+                        shouldAutoReload = true;
+                        sessionStorage.removeItem(SWITCHED_ACTIVE_KEY);
+                    }
+                } catch (_) { }
+                _switchedWasRunning = false;
                 if (btn) {
                     btn.disabled = false;
                     btn.innerHTML = `<i class="fa-solid fa-right-left"></i> <span>Check &amp; Fix Switched</span>`;
@@ -3510,11 +3898,14 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                         </div>
                         <button type="button" onclick="window.location.reload()"
                             style="background:rgba(56,189,248,0.2); border:1px solid rgba(56,189,248,0.55); color:#7dd3fc; border-radius:7px; padding:0.2rem 0.58rem; font-size:0.72rem; font-weight:700; cursor:pointer;">
-                            <i class="fa-solid fa-arrows-rotate"></i> Refresh Shelf
+                            <i class="fa-solid fa-arrows-rotate${shouldAutoReload ? ' fa-spin' : ''}"></i> ${shouldAutoReload ? 'Refreshing Shelf...' : 'Refresh Shelf'}
                         </button>
                     </div>
                     ${fixesHtml}
                 `;
+                if (shouldAutoReload) {
+                    setTimeout(() => window.location.reload(), 900);
+                }
             }
         }
 
@@ -3570,24 +3961,530 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             setTimeout(pollSwitchedNoMatchBatch, 300);
         }
 
+        let _aiNoMatchPollTimer = null;
+        let _aiNoMatchWasRunning = false;
+        const AI_NOMATCH_ACTIVE_KEY = 'mylibrary_ai_nomatch_batch_active';
+
+        function renderAiNoMatchBatchBanner(st) {
+            const banner = document.getElementById('ai-nomatch-batch-banner');
+            const btn = document.getElementById('btn-ai-expand-nomatch');
+            if (!banner) return;
+            if (!st || (!st.running && !st.finished && !(st.checked > 0))) {
+                banner.style.display = 'none';
+                return;
+            }
+            banner.style.display = 'block';
+            const checked = Number(st.checked || 0);
+            const total = Number(st.candidates_total || 0);
+            const expanded = Number(st.expanded_count || 0);
+            const isbns = Number(st.isbn_found_count || 0);
+            const catUp = Number(st.catalog_upgraded_count || 0);
+            const covUp = Number(st.cover_upgraded_count || 0);
+            if (st.live_no_match_count != null) {
+                const sbNm = document.getElementById('sidebar-no-match-count');
+                if (sbNm) sbNm.textContent = Number(st.live_no_match_count).toLocaleString();
+                const hdNm = document.getElementById('header-no-match-count');
+                if (hdNm) hdNm.textContent = Number(st.live_no_match_count).toLocaleString();
+            }
+            if (st.live_in_review_count != null) {
+                const sbIr = document.getElementById('sidebar-needs-review-count');
+                if (sbIr) sbIr.textContent = Number(st.live_in_review_count).toLocaleString();
+                const hdIr = document.getElementById('header-in-review-count');
+                if (hdIr) hdIr.textContent = Number(st.live_in_review_count).toLocaleString();
+                const hdAll = document.getElementById('header-all-review-count');
+                if (hdAll && st.live_no_match_count != null) {
+                    hdAll.textContent = (Number(st.live_in_review_count) + Number(st.live_no_match_count)).toLocaleString();
+                }
+            }
+            if (st.live_enriched_count != null) {
+                const sbEn = document.getElementById('sidebar-enriched-count');
+                if (sbEn) sbEn.textContent = Number(st.live_enriched_count).toLocaleString();
+            }
+            const pct = total > 0 ? Math.min(100, Math.round((checked / total) * 100)) : 0;
+            const recents = Array.isArray(st.recent_items) ? st.recent_items.slice(0, 5) : [];
+            const recentsHtml = recents.length
+                ? `<div style="margin-top:0.42rem; font-size:0.73rem; color:#cbd5e1; display:flex; flex-wrap:wrap; gap:0.35rem;">` +
+                recents.map(it => {
+                    const badges = [];
+                    if (it.isbn_found) badges.push(`ISBN ${it.isbn}`);
+                    if (it.catalog_upgraded) badges.push('Catalog Match');
+                    if (it.cover_upgraded) badges.push('Cover');
+                    const bStr = badges.length ? ` <span style="color:#38bdf8;">[${badges.join(' • ')}]</span>` : '';
+                    return `<span style="background:rgba(168,85,247,0.16); border:1px solid rgba(192,132,252,0.45); border-radius:6px; padding:0.12rem 0.48rem; color:#f3e8ff;" title="${(it.synopsis_preview || '').replace(/"/g, '&quot;')}">✨ <strong>${(it.title || '').replace(/</g, '&lt;')}</strong> by ${(it.authors || '').replace(/</g, '&lt;')}${bStr}</span>`;
+                }).join('') +
+                `</div>`
+                : '';
+
+            if (st.running) {
+                _aiNoMatchWasRunning = true;
+                try { sessionStorage.setItem(AI_NOMATCH_ACTIVE_KEY, '1'); } catch (_) { }
+                if (btn) {
+                    btn.disabled = true;
+                    btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>AI Expanding (${checked.toLocaleString()}/${total.toLocaleString()} • ${expanded.toLocaleString()} done)</span>`;
+                }
+                banner.innerHTML = `
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
+                        <div>
+                            <i class="fa-solid fa-spinner fa-spin" style="color:#c084fc;"></i>
+                            <strong>Batch AI Expand &amp; Synopsis Running:</strong>
+                            Processed <strong>${checked.toLocaleString()}</strong> / <strong>${total.toLocaleString()}</strong> (${pct}%) &bull;
+                            <span style="color:#e9d5ff; font-weight:700;">Expanded: ${expanded.toLocaleString()}</span> &bull;
+                            <span style="color:#38bdf8; font-weight:700;">New ISBNs: ${isbns.toLocaleString()}</span> &bull;
+                            <span style="color:#4ade80; font-weight:700;">Catalog/Cover Upgraded: ${catUp.toLocaleString()} / ${covUp.toLocaleString()}</span>
+                            ${st.current_item ? `<span style="color:#94a3b8; margin-left:0.4rem;">(${String(st.current_item).replace(/</g, '&lt;')})</span>` : ''}
+                        </div>
+                        <button type="button" onclick="window.stopAiNoMatchBatch()"
+                            style="background:rgba(239,68,68,0.2); border:1px solid rgba(239,68,68,0.55); color:#fca5a5; border-radius:7px; padding:0.2rem 0.58rem; font-size:0.72rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-stop"></i> Stop
+                        </button>
+                    </div>
+                    ${recentsHtml}
+                `;
+            } else {
+                let shouldAutoReload = _aiNoMatchWasRunning;
+                try {
+                    if (sessionStorage.getItem(AI_NOMATCH_ACTIVE_KEY) === '1') {
+                        shouldAutoReload = true;
+                        sessionStorage.removeItem(AI_NOMATCH_ACTIVE_KEY);
+                    }
+                } catch (_) { }
+                _aiNoMatchWasRunning = false;
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i> <span>Batch AI Expand &amp; Synopsis</span>`;
+                }
+                banner.innerHTML = `
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
+                        <div>
+                            <i class="fa-solid fa-circle-check" style="color:#c084fc;"></i>
+                            <strong>Batch AI Expand &amp; Synopsis ${st.stop_requested ? 'Stopped' : 'Complete'}:</strong>
+                            Processed <strong>${checked.toLocaleString()}</strong> / <strong>${total.toLocaleString()}</strong> &bull;
+                            <span style="color:#e9d5ff; font-weight:700;">Expanded: ${expanded.toLocaleString()}</span> &bull;
+                            <span style="color:#38bdf8; font-weight:700;">New ISBNs Found: ${isbns.toLocaleString()}</span> &bull;
+                            <span style="color:#4ade80; font-weight:700;">Catalog/Cover Upgraded: ${catUp.toLocaleString()} / ${covUp.toLocaleString()}</span>
+                            ${st.error ? `<span style="color:#f87171; margin-left:0.4rem;">(${String(st.error).replace(/</g, '&lt;')})</span>` : ''}
+                        </div>
+                        <button type="button" onclick="window.location.reload()"
+                            style="background:rgba(168,85,247,0.25); border:1px solid rgba(192,132,252,0.65); color:#f3e8ff; border-radius:7px; padding:0.2rem 0.58rem; font-size:0.72rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-arrows-rotate${shouldAutoReload ? ' fa-spin' : ''}"></i> ${shouldAutoReload ? 'Refreshing Shelf...' : 'Refresh Shelf'}
+                        </button>
+                    </div>
+                    ${recentsHtml}
+                `;
+                if (shouldAutoReload) {
+                    setTimeout(() => window.location.reload(), 900);
+                }
+            }
+        }
+
+        async function pollAiNoMatchBatch() {
+            let keepPolling = false;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'ai_nomatch_status' })
+                });
+                const st = await r.json();
+                renderAiNoMatchBatchBanner(st);
+                if (st && st.running) {
+                    keepPolling = true;
+                }
+            } catch (_) {
+                // Retry on transient worker reload or network blip so polling never stops while a batch is running
+                keepPolling = true;
+            }
+            if (keepPolling) {
+                if (_aiNoMatchPollTimer) clearTimeout(_aiNoMatchPollTimer);
+                _aiNoMatchPollTimer = setTimeout(pollAiNoMatchBatch, 2500);
+            }
+        }
+
+        window.startAiNoMatchBatch = async function () {
+            const btn = document.getElementById('btn-ai-expand-nomatch');
+            const sel = document.getElementById('ai-nomatch-batch-limit');
+            const limitVal = (sel && sel.value !== '') ? Number(sel.value) : 100;
+            const urlP = new URLSearchParams(window.location.search || '');
+            const curShelf = (urlP.get('shelf') || urlP.get('enrich_status') || '').toLowerCase();
+            const revType = (urlP.get('review_type') || '').toLowerCase();
+            let targetScope = 'all';
+            if (revType === 'all') {
+                targetScope = 'all';
+            } else if (curShelf === 'needs_review' || curShelf === 'in_review') {
+                targetScope = 'in_review';
+            } else if (curShelf === 'no_match' || curShelf === 'no_isbn' || curShelf === 'not_found') {
+                const nmEl = document.getElementById('header-no-match-count');
+                const nmCnt = nmEl ? parseInt((nmEl.textContent || '0').replace(/,/g, ''), 10) : 0;
+                targetScope = nmCnt > 0 ? 'no_match' : 'all';
+            }
+            if (btn) btn.disabled = true;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'batch_ai_nomatch',
+                        sub_action: 'start',
+                        limit: limitVal,
+                        mark_enriched: true,
+                        only_missing_desc: true,
+                        target_scope: targetScope
+                    })
+                });
+                const st = await r.json();
+                renderAiNoMatchBatchBanner(st);
+                if (st && st.running) {
+                    if (_aiNoMatchPollTimer) clearTimeout(_aiNoMatchPollTimer);
+                    _aiNoMatchPollTimer = setTimeout(pollAiNoMatchBatch, 1500);
+                }
+            } catch (err) {
+                if (btn) btn.disabled = false;
+            }
+        };
+
+        window.stopAiNoMatchBatch = async function () {
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'stop_ai_nomatch' })
+                });
+                const st = await r.json();
+                renderAiNoMatchBatchBanner(st);
+            } catch (_) { }
+        };
+
+        if (document.getElementById('btn-ai-expand-nomatch')) {
+            setTimeout(pollAiNoMatchBatch, 400);
+        }
+
+        let _magTocPollTimer = null;
+        let _magTocAutoLoopTimer = null;
+        let _magTocWasRunning = false;
+        const MAG_TOC_AUTO_LOOP_KEY = 'mylibrary_auto_loop_mag_toc';
+        const MAG_TOC_AUTO_LOOP_STATS_KEY = 'mylibrary_auto_loop_mag_toc_stats';
+
+        function isAutoLoopMagTocEnabled() {
+            try { return sessionStorage.getItem(MAG_TOC_AUTO_LOOP_KEY) === '1'; } catch (_) { return false; }
+        }
+
+        function getAutoLoopMagTocStats() {
+            try {
+                const raw = sessionStorage.getItem(MAG_TOC_AUTO_LOOP_STATS_KEY);
+                if (raw) return JSON.parse(raw);
+            } catch (_) { }
+            return { batches: 0, extracted: 0, articles: 0 };
+        }
+
+        function saveAutoLoopMagTocStats(stats) {
+            try { sessionStorage.setItem(MAG_TOC_AUTO_LOOP_STATS_KEY, JSON.stringify(stats)); } catch (_) { }
+        }
+
+        function syncAutoLoopMagTocUI(customLabel) {
+            const chk = document.getElementById('chk-auto-loop-mag-toc');
+            const lbl = document.getElementById('lbl-auto-loop-mag-toc');
+            const txt = document.getElementById('auto-loop-mag-toc-text');
+            const on = isAutoLoopMagTocEnabled();
+            if (chk) chk.checked = on;
+            if (lbl) {
+                lbl.style.background = on
+                    ? 'linear-gradient(135deg, rgba(14,165,233,0.45), rgba(168,85,247,0.35))'
+                    : 'rgba(30,41,59,0.78)';
+                lbl.style.borderColor = on ? 'rgba(56,189,248,0.92)' : 'rgba(56,189,248,0.52)';
+                lbl.style.color = on ? '#f0f9ff' : '#7dd3fc';
+                lbl.style.boxShadow = on ? '0 0 10px rgba(56,189,248,0.35)' : 'none';
+            }
+            if (txt) {
+                if (customLabel) {
+                    txt.textContent = customLabel;
+                } else if (on) {
+                    const st = getAutoLoopMagTocStats();
+                    txt.textContent = st.batches > 0
+                        ? `Auto-Loop ON (${st.batches} batch${st.batches === 1 ? '' : 'es'} • +${Number(st.extracted || 0).toLocaleString()} TOCs)`
+                        : 'Auto-Loop ON';
+                } else {
+                    txt.textContent = 'Auto-Loop';
+                }
+            }
+        }
+
+        window.toggleAutoLoopMagToc = function (enabled) {
+            const on = Boolean(enabled);
+            try {
+                if (on) {
+                    sessionStorage.setItem(MAG_TOC_AUTO_LOOP_KEY, '1');
+                } else {
+                    sessionStorage.removeItem(MAG_TOC_AUTO_LOOP_KEY);
+                }
+            } catch (_) { }
+            if (_magTocAutoLoopTimer) {
+                clearTimeout(_magTocAutoLoopTimer);
+                _magTocAutoLoopTimer = null;
+            }
+            syncAutoLoopMagTocUI();
+            if (on) {
+                const btn = document.getElementById('btn-batch-mag-toc');
+                if (btn && !btn.disabled) {
+                    window.startMagazineTocBatch();
+                } else {
+                    pollMagazineTocBatch();
+                }
+            }
+        };
+
+        function renderMagazineTocBatchBanner(st) {
+            const banner = document.getElementById('mag-toc-batch-banner');
+            const btn = document.getElementById('btn-batch-mag-toc');
+            const cntLbl = document.getElementById('mag-toc-count-label');
+            if (cntLbl && st && st.items_with_toc != null) {
+                cntLbl.textContent = `${Number(st.items_with_toc || 0).toLocaleString()} TOCs (${Number(st.total_articles_in_db || 0).toLocaleString()} articles)`;
+            }
+            if (!banner) return;
+            if (!st || (!st.running && !st.finished && !(st.checked > 0))) {
+                banner.style.display = 'none';
+                return;
+            }
+            banner.style.display = 'block';
+            const checked = Number(st.checked || 0);
+            const total = Number(st.candidates_total || 0);
+            const extracted = Number(st.extracted_count || 0);
+            const articles = Number(st.articles_saved_count || 0);
+            const remaining = st.remaining_without_toc != null ? Number(st.remaining_without_toc) : null;
+            const pct = total > 0 ? Math.min(100, Math.round((checked / total) * 100)) : 0;
+            const autoOn = isAutoLoopMagTocEnabled();
+            const loopStats = getAutoLoopMagTocStats();
+            const loopBadgeHtml = autoOn
+                ? `<span style="background:rgba(14,165,233,0.25); border:1px solid rgba(56,189,248,0.75); color:#e0f2fe; border-radius:999px; padding:0.08rem 0.5rem; font-size:0.7rem; font-weight:700; margin-left:0.35rem;"><i class="fa-solid fa-infinity"></i> Auto-Loop Active${loopStats.batches > 0 ? ` • ${loopStats.batches} batch${loopStats.batches === 1 ? '' : 'es'} (+${Number(loopStats.extracted || 0).toLocaleString()} TOCs / +${Number(loopStats.articles || 0).toLocaleString()} articles)` : ''}</span>`
+                : '';
+            const recents = Array.isArray(st.recent_items) ? st.recent_items.slice(0, 5) : [];
+            const recentsHtml = recents.length
+                ? `<div style="margin-top:0.42rem; font-size:0.73rem; color:#cbd5e1; display:flex; flex-wrap:wrap; gap:0.35rem;">` +
+                recents.map(it => {
+                    return `<span style="background:rgba(14,165,233,0.16); border:1px solid rgba(56,189,248,0.45); border-radius:6px; padding:0.12rem 0.48rem; color:#e0f2fe;" title="${(it.preview || '').replace(/"/g, '&quot;')}">📑 <strong>${(it.title || '').replace(/</g, '&lt;')}</strong> <span style="color:#6ee7b7;">(${Number(it.articles_count || 0)} articles • ${(it.method || 'AI').replace(/</g, '&lt;')})</span></span>`;
+                }).join('') +
+                `</div>`
+                : '';
+
+            if (st.running) {
+                _magTocWasRunning = true;
+                if (btn) {
+                    btn.disabled = true;
+                    btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Extracting TOCs (${checked.toLocaleString()}/${total.toLocaleString()} • ${extracted.toLocaleString()} done)</span>`;
+                }
+                banner.innerHTML = `
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
+                        <div>
+                            <i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i>
+                            <strong>Batch AI Magazine TOC Extraction Running:</strong>
+                            Inspected <strong>${checked.toLocaleString()}</strong> / <strong>${total.toLocaleString()}</strong> (${pct}%) &bull;
+                            <span style="color:#7dd3fc; font-weight:700;">Magazines Extracted: ${extracted.toLocaleString()}</span> &bull;
+                            <span style="color:#4ade80; font-weight:700;">Articles &amp; Authors Saved: ${articles.toLocaleString()}</span>
+                            ${remaining !== null ? ` &bull; <span style="color:#cbd5e1;">Remaining in view: <strong>${remaining.toLocaleString()}</strong></span>` : ''}
+                            ${loopBadgeHtml}
+                            ${st.current_item ? `<span style="color:#94a3b8; margin-left:0.4rem;">(${String(st.current_item).replace(/</g, '&lt;')})</span>` : ''}
+                        </div>
+                        <button type="button" onclick="window.stopMagazineTocBatch()"
+                            style="background:rgba(239,68,68,0.2); border:1px solid rgba(239,68,68,0.55); color:#fca5a5; border-radius:7px; padding:0.2rem 0.58rem; font-size:0.72rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-stop"></i> Stop
+                        </button>
+                    </div>
+                    ${recentsHtml}
+                `;
+            } else {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = `<i class="fa-solid fa-list-ol"></i> <span>Batch AI Extract TOCs</span>`;
+                }
+                let shouldAutoReloadMagToc = false;
+                if (_magTocWasRunning && st.finished) {
+                    _magTocWasRunning = false;
+                    if (autoOn && !st.stop_requested) {
+                        const s = getAutoLoopMagTocStats();
+                        s.batches = Number(s.batches || 0) + 1;
+                        s.extracted = Number(s.extracted || 0) + extracted;
+                        s.articles = Number(s.articles || 0) + articles;
+                        saveAutoLoopMagTocStats(s);
+                        syncAutoLoopMagTocUI();
+                        if (total === 0 || remaining === 0) {
+                            shouldAutoReloadMagToc = true;
+                        }
+                    } else {
+                        shouldAutoReloadMagToc = true;
+                    }
+                }
+                banner.innerHTML = `
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
+                        <div>
+                            <i class="fa-solid fa-circle-check" style="color:#38bdf8;"></i>
+                            <strong>Batch AI Magazine TOC Extraction ${st.stop_requested ? 'Stopped' : 'Complete'}:</strong>
+                            Processed <strong>${checked.toLocaleString()}</strong> / <strong>${total.toLocaleString()}</strong> &bull;
+                            <span style="color:#7dd3fc; font-weight:700;">Magazines Extracted: ${extracted.toLocaleString()}</span> &bull;
+                            <span style="color:#4ade80; font-weight:700;">Articles &amp; Authors Saved: ${articles.toLocaleString()}</span>
+                            ${remaining !== null ? ` &bull; <span style="color:#cbd5e1;">Remaining in view: <strong>${remaining.toLocaleString()}</strong></span>` : ''}
+                            ${loopBadgeHtml}
+                            ${st.error ? `<span style="color:#f87171; margin-left:0.4rem;">(${String(st.error).replace(/</g, '&lt;')})</span>` : ''}
+                        </div>
+                        <button type="button" onclick="window.location.reload()"
+                            style="background:rgba(14,165,233,0.25); border:1px solid rgba(56,189,248,0.65); color:#e0f2fe; border-radius:7px; padding:0.2rem 0.58rem; font-size:0.72rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-arrows-rotate${shouldAutoReloadMagToc ? ' fa-spin' : ''}"></i> ${shouldAutoReloadMagToc ? 'Refreshing View...' : 'Refresh View'}
+                        </button>
+                    </div>
+                    ${recentsHtml}
+                `;
+                if (shouldAutoReloadMagToc) {
+                    setTimeout(() => window.location.reload(), 900);
+                }
+            }
+        }
+
+        async function pollMagazineTocBatch() {
+            let keepPolling = false;
+            try {
+                const urlP = new URLSearchParams(window.location.search || '');
+                const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'magazine_toc_status',
+                        folder: urlP.get('folder') || 'Periodicals',
+                        series: urlP.get('series') || ''
+                    })
+                });
+                const st = await r.json();
+                renderMagazineTocBatchBanner(st);
+                if (st && st.running) {
+                    keepPolling = true;
+                } else if (isAutoLoopMagTocEnabled() && st) {
+                    const totalCands = Number(st.candidates_total || 0);
+                    const rem = st.remaining_without_toc != null ? Number(st.remaining_without_toc) : null;
+                    if (st.stop_requested || st.error) {
+                        try { sessionStorage.removeItem(MAG_TOC_AUTO_LOOP_KEY); } catch (_) { }
+                        syncAutoLoopMagTocUI();
+                    } else if (st.finished && (totalCands === 0 || rem === 0)) {
+                        try { sessionStorage.removeItem(MAG_TOC_AUTO_LOOP_KEY); } catch (_) { }
+                        syncAutoLoopMagTocUI('✓ All TOCs Extracted');
+                    } else {
+                        if (_magTocAutoLoopTimer) clearTimeout(_magTocAutoLoopTimer);
+                        _magTocAutoLoopTimer = setTimeout(() => {
+                            if (isAutoLoopMagTocEnabled()) {
+                                window.startMagazineTocBatch();
+                            }
+                        }, 1800);
+                    }
+                }
+            } catch (_) {
+                keepPolling = true;
+            }
+            if (keepPolling) {
+                if (_magTocPollTimer) clearTimeout(_magTocPollTimer);
+                _magTocPollTimer = setTimeout(pollMagazineTocBatch, 2500);
+            }
+        }
+
+        window.startMagazineTocBatch = async function () {
+            const btn = document.getElementById('btn-batch-mag-toc');
+            const sel = document.getElementById('mag-toc-batch-limit');
+            const limitVal = (sel && sel.value !== '') ? Number(sel.value) : 100;
+            const urlP = new URLSearchParams(window.location.search || '');
+            const curFolder = urlP.get('folder') || 'Periodicals';
+            const curSeries = urlP.get('series') || '';
+            const curQ = urlP.get('q') || '';
+            if (btn) btn.disabled = true;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'batch_magazine_toc',
+                        sub_action: 'start',
+                        limit: limitVal,
+                        folder: curFolder,
+                        series: curSeries,
+                        q: curQ,
+                        only_missing_toc: true,
+                        use_batch_api: true
+                    })
+                });
+                const st = await r.json();
+                renderMagazineTocBatchBanner(st);
+                if (st && st.running) {
+                    _magTocWasRunning = true;
+                    if (_magTocPollTimer) clearTimeout(_magTocPollTimer);
+                    _magTocPollTimer = setTimeout(pollMagazineTocBatch, 1500);
+                } else if (isAutoLoopMagTocEnabled() && st && st.finished && Number(st.candidates_total || 0) === 0) {
+                    try { sessionStorage.removeItem(MAG_TOC_AUTO_LOOP_KEY); } catch (_) { }
+                    syncAutoLoopMagTocUI('✓ All TOCs Extracted');
+                }
+            } catch (err) {
+                if (btn) btn.disabled = false;
+            }
+        };
+
+        window.stopMagazineTocBatch = async function () {
+            try { sessionStorage.removeItem(MAG_TOC_AUTO_LOOP_KEY); } catch (_) { }
+            if (_magTocAutoLoopTimer) {
+                clearTimeout(_magTocAutoLoopTimer);
+                _magTocAutoLoopTimer = null;
+            }
+            syncAutoLoopMagTocUI();
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'stop_magazine_toc' })
+                });
+                const st = await r.json();
+                renderMagazineTocBatchBanner(st);
+            } catch (_) { }
+        };
+
+        if (document.getElementById('btn-batch-mag-toc')) {
+            syncAutoLoopMagTocUI();
+            setTimeout(pollMagazineTocBatch, 450);
+        }
+
         window.processToBooksNow = async function (btnEl) {
             if (btnEl) btnEl.disabled = true;
-            showKindleStatus('<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Ingesting books in <code>/toBooks</code> and relinking against Amazon library (including newer editions)...', 'rgba(56,189,248,0.55)');
+            const urlParams = new URLSearchParams(window.location.search || '');
+            const curShelf = (urlParams.get('shelf') || '').toLowerCase();
+            const isQuarShelf = curShelf.indexOf('quarantined') !== -1 || !!document.getElementById('quarantined-replacement-toolbar');
+            if (isQuarShelf) {
+                showKindleStatus('<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Ingesting books in <code>/toBooks</code> and re-checking quarantined books against your library...', 'rgba(56,189,248,0.55)');
+            } else {
+                showKindleStatus('<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Ingesting books in <code>/toBooks</code> and relinking against Amazon library (including newer editions)...', 'rgba(56,189,248,0.55)');
+            }
             try {
                 const r = await fetch(`${BASE_PREFIX}/api/kindle-pc/`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'ingest_tobooks' })
+                    body: JSON.stringify({ action: 'ingest_tobooks', shelf: curShelf || (isQuarShelf ? 'quarantined_missing' : '') })
                 });
-                const data = await r.json();
+                const rawText = await r.text();
+                let data = null;
+                try {
+                    data = JSON.parse(rawText);
+                } catch (_) {
+                    data = { ok: false, error: `Server returned HTTP ${r.status}` };
+                }
                 if (btnEl) btnEl.disabled = false;
-                if (data && data.ok) {
+                if (r.ok && data && data.ok) {
                     const ing = data.ingest || {};
                     const cnts = data.counts || {};
-                    showKindleStatus(
-                        `<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Processed <strong>${ing.processed_count || 0}</strong> file(s) from <code>/toBooks</code>! Matched to NAS: <strong>${cnts.amazon_matched || 0}</strong> (Amazon Only remaining: <strong>${cnts.amazon_only || 0}</strong>). Reloading...`,
-                        'rgba(74,222,128,0.55)'
-                    );
+                    const qcnts = data.quarantined_counts || {};
+                    if (isQuarShelf) {
+                        const purgedCnt = (qcnts.purged_files || qcnts.purged_db_rows || 0);
+                        const purgedMsg = purgedCnt > 0 ? ` &middot; Deleted <strong>${purgedCnt}</strong> replaced corrupt file(s) from quarantine!` : '';
+                        showKindleStatus(
+                            `<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Processed <strong>${ing.processed_count || 0}</strong> file(s) from <code>/toBooks</code>! Quarantined Missing: <strong>${qcnts.missing != null ? qcnts.missing : '?'}</strong> &middot; Have Valid Copy: <strong>${qcnts.covered != null ? qcnts.covered : '?'}</strong>. Reloading...`,
+                            `<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Processed <strong>${ing.processed_count || 0}</strong> file(s) from <code>/toBooks</code>! Quarantined Missing remaining: <strong>${qcnts.missing != null ? qcnts.missing : '?'}</strong>${purgedMsg} Reloading...`,
+                            'rgba(74,222,128,0.55)'
+                        );
+                    } else {
+                        showKindleStatus(
+                            `<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Processed <strong>${ing.processed_count || 0}</strong> file(s) from <code>/toBooks</code>! Matched to NAS: <strong>${cnts.amazon_matched || 0}</strong> (Amazon Only remaining: <strong>${cnts.amazon_only || 0}</strong>). Reloading...`,
+                            'rgba(74,222,128,0.55)'
+                        );
+                    }
                     setTimeout(() => window.location.reload(), 900);
                 } else {
                     showKindleStatus(`<i class="fa-solid fa-triangle-exclamation" style="color:#f87171;"></i> ${(data && data.error) || 'Failed to ingest /toBooks.'}`, 'rgba(248,113,113,0.55)');
@@ -3739,6 +4636,525 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 );
             }
         };
+
+        // =========================================================================
+        // Built-In Audiobook Server Player, Persistent Bookmarks & Sleep Timer
+        // =========================================================================
+        const abState = {
+            itemId: null,
+            title: '',
+            authors: '',
+            coverUrl: '',
+            dirPath: '',
+            totalDurationSec: 0,
+            chapters: [],
+            companionPdfs: [],
+            chapterIndex: 0,
+            playbackRate: 1.0,
+            sleepTimerMinutes: 30,
+            bookmarks: [],
+            isScrubbing: false,
+            lastSavedAtMs: 0,
+            sleepMode: null, // null | 'minutes' | 'chapter'
+            sleepEndsAtMs: 0,
+            sleepStartedMinutes: 0,
+            sleepIntervalId: null
+        };
+
+        function fmtHms(secVal) {
+            const s = Math.max(0, Math.floor(Number(secVal || 0)));
+            const hh = Math.floor(s / 3600);
+            const mm = Math.floor((s % 3600) / 60);
+            const ss = s % 60;
+            if (hh > 0) {
+                return `${hh}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+            }
+            return `${mm}:${String(ss).padStart(2, '0')}`;
+        }
+
+        function getAbAudio() {
+            return document.getElementById('ab-audio-element');
+        }
+
+        function computeTotalElapsedSec(chIdx, posSec) {
+            const ch = abState.chapters[chIdx];
+            const startOff = ch ? Number(ch.start_offset_sec || 0) : 0;
+            return startOff + Math.max(0, Number(posSec || 0));
+        }
+
+        function updateAbProgressUI() {
+            const audio = getAbAudio();
+            if (!audio || !abState.itemId) return;
+            const curSec = Number(audio.currentTime || 0);
+            const ch = abState.chapters[abState.chapterIndex] || {};
+            const durSec = Number(audio.duration || ch.duration_sec || 0);
+            if (!abState.isScrubbing) {
+                const scrub = document.getElementById('ab-scrubber');
+                if (scrub) {
+                    scrub.max = durSec > 0 ? durSec : 100;
+                    scrub.value = curSec;
+                }
+            }
+            const curEl = document.getElementById('ab-cur-time');
+            const durEl = document.getElementById('ab-dur-time');
+            if (curEl) curEl.textContent = fmtHms(curSec);
+            if (durEl) durEl.textContent = fmtHms(durSec);
+
+            const totEl = computeTotalElapsedSec(abState.chapterIndex, curSec);
+            const totDur = Number(abState.totalDurationSec || 0);
+            const pct = totDur > 0 ? Math.min(100, (totEl / totDur) * 100) : 0;
+            const pctEl = document.getElementById('ab-player-overall-pct');
+            if (pctEl) {
+                pctEl.textContent = `Ch. ${abState.chapterIndex + 1}/${abState.chapters.length} • ${pct.toFixed(1)}% of book (${fmtHms(totEl)} / ${fmtHms(totDur)})`;
+            }
+        }
+
+        async function saveAbPositionToServer(autoBookmarkLabel = '') {
+            if (!abState.itemId) return;
+            const audio = getAbAudio();
+            const posSec = audio ? Number(audio.currentTime || 0) : 0;
+            const ch = abState.chapters[abState.chapterIndex] || {};
+            const totEl = computeTotalElapsedSec(abState.chapterIndex, posSec);
+            abState.lastSavedAtMs = Date.now();
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/audiobook/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: autoBookmarkLabel ? 'add_bookmark' : 'save_position',
+                        item_id: abState.itemId,
+                        chapter_index: abState.chapterIndex,
+                        chapter_title: ch.title || `Chapter ${abState.chapterIndex + 1}`,
+                        position_sec: posSec,
+                        total_elapsed_sec: totEl,
+                        total_duration_sec: abState.totalDurationSec,
+                        playback_rate: abState.playbackRate,
+                        sleep_timer_minutes: abState.sleepTimerMinutes,
+                        file_path: abState.dirPath,
+                        label: autoBookmarkLabel
+                    })
+                });
+                const data = await r.json();
+                if (data && data.ok && data.bookmark_state) {
+                    abState.bookmarks = data.bookmark_state.bookmarks || [];
+                    renderAbBookmarksList();
+                    const stEl = document.getElementById('ab-save-pos-status');
+                    if (stEl) {
+                        const pct = Number(data.bookmark_state.progress_pct || 0).toFixed(1);
+                        stEl.textContent = `✓ Saved Ch.${abState.chapterIndex + 1} @ ${fmtHms(posSec)} (${pct}%)`;
+                    }
+                    // Update card button text if visible on grid
+                    document.querySelectorAll(`.btn-listen-audiobook-card[data-item-id="${abState.itemId}"]`).forEach(btn => {
+                        const pctRound = Math.round(Number(data.bookmark_state.progress_pct || 0));
+                        btn.innerHTML = `<i class="fa-solid fa-headphones"></i> <span>Resume Ch.${abState.chapterIndex + 1} (${pctRound}%)</span>`;
+                    });
+                }
+            } catch (_) { }
+        }
+
+        function renderAbChaptersList() {
+            const listEl = document.getElementById('ab-chapters-list');
+            const cntEl = document.getElementById('ab-chapters-total');
+            const durEl = document.getElementById('ab-total-duration-lbl');
+            if (cntEl) cntEl.textContent = String(abState.chapters.length);
+            if (durEl) durEl.textContent = fmtHms(abState.totalDurationSec);
+            if (!listEl) return;
+            listEl.innerHTML = abState.chapters.map((ch, idx) => {
+                const active = idx === abState.chapterIndex;
+                return `<button type="button" onclick="window.abLoadChapter(${idx}, 0, true)"
+                    style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; width:100%; text-align:left; padding:0.38rem 0.6rem; border-radius:7px; cursor:pointer; font-size:0.77rem; background:${active ? 'rgba(168,85,247,0.28)' : 'rgba(15,23,42,0.65)'}; border:1px solid ${active ? 'rgba(192,132,252,0.75)' : 'rgba(255,255,255,0.06)'}; color:${active ? '#f3e8ff' : '#cbd5e1'}; font-weight:${active ? '700' : '500'};">
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${active ? '<i class="fa-solid fa-volume-high" style="color:#c084fc; margin-right:0.35rem;"></i>' : ''}${idx + 1}. ${(ch.title || '').replace(/</g, '&lt;')}</span>
+                    <span style="font-family:monospace; font-size:0.72rem; color:#94a3b8; flex-shrink:0;">${ch.formatted_duration || fmtHms(ch.duration_sec)}</span>
+                </button>`;
+            }).join('');
+        }
+
+        function renderAbBookmarksList() {
+            const listEl = document.getElementById('ab-bookmarks-list');
+            const cntEl = document.getElementById('ab-bookmarks-count');
+            const bms = Array.isArray(abState.bookmarks) ? abState.bookmarks : [];
+            if (cntEl) cntEl.textContent = String(bms.length);
+            if (!listEl) return;
+            if (bms.length === 0) {
+                listEl.innerHTML = `<div style="font-size:0.75rem; color:#64748b; font-style:italic; padding:0.3rem 0;">No bookmark pins yet. Click <strong>Save Bookmark</strong> or start a <strong>Sleep Timer</strong> to drop a pin.</div>`;
+                return;
+            }
+            listEl.innerHTML = bms.map(bm => {
+                const chIdx = Number(bm.chapter_index || 0);
+                const posSec = Number(bm.position_sec || 0);
+                const lbl = (bm.label || 'Bookmark').replace(/</g, '&lt;');
+                const chTitle = (bm.chapter_title || `Ch. ${chIdx + 1}`).replace(/</g, '&lt;');
+                const idEsc = String(bm.id || '').replace(/'/g, "\\'");
+                return `<div style="display:flex; align-items:center; justify-content:space-between; gap:0.45rem; background:rgba(15,23,42,0.75); border:1px solid rgba(56,189,248,0.28); border-radius:7px; padding:0.35rem 0.55rem; font-size:0.75rem;">
+                    <button type="button" onclick="window.abLoadChapter(${chIdx}, ${posSec}, true)"
+                        style="background:none; border:none; color:#f8fafc; text-align:left; cursor:pointer; flex:1; min-width:0; padding:0;"
+                        title="Click to jump to Ch. ${chIdx + 1} @ ${fmtHms(posSec)}">
+                        <div style="font-weight:700; color:#7dd3fc; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🔖 ${lbl} <span style="color:#4ade80; font-family:monospace;">(${fmtHms(posSec)})</span></div>
+                        <div style="font-size:0.7rem; color:#94a3b8; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Ch. ${chIdx + 1}: ${chTitle} &bull; ${bm.created_at || ''}</div>
+                    </button>
+                    <button type="button" onclick="window.deleteAudiobookBookmark('${idEsc}')" title="Delete bookmark"
+                        style="background:rgba(244,63,94,0.16); border:1px solid rgba(244,63,94,0.4); color:#fda4af; border-radius:5px; padding:0.15rem 0.42rem; font-size:0.7rem; cursor:pointer; flex-shrink:0;">✕</button>
+                </div>`;
+            }).join('');
+        }
+
+        window.abLoadChapter = function (chIdx, startSec = 0, autoPlay = true) {
+            const audio = getAbAudio();
+            if (!audio || !abState.chapters.length) return;
+            const targetIdx = Math.max(0, Math.min(Number(chIdx || 0), abState.chapters.length - 1));
+            abState.chapterIndex = targetIdx;
+            const ch = abState.chapters[targetIdx];
+            const chEl = document.getElementById('ab-player-chapter');
+            if (chEl) chEl.textContent = `Ch. ${targetIdx + 1}/${abState.chapters.length}: ${ch.title || ch.file_name}`;
+            renderAbChaptersList();
+
+            audio.src = ch.stream_url;
+            audio.playbackRate = abState.playbackRate;
+            const onMeta = () => {
+                audio.removeEventListener('loadedmetadata', onMeta);
+                audio.playbackRate = abState.playbackRate;
+                if (startSec > 0 && startSec < (audio.duration || ch.duration_sec || 999999)) {
+                    try { audio.currentTime = startSec; } catch (_) { }
+                }
+                updateAbProgressUI();
+                if (autoPlay) {
+                    audio.play().catch(() => { });
+                }
+            };
+            audio.addEventListener('loadedmetadata', onMeta);
+            audio.load();
+        };
+
+        window.openAudiobookPlayer = async function (itemId) {
+            if (!itemId) return;
+            const dock = document.getElementById('audiobook-player-dock');
+            if (dock) dock.style.display = 'block';
+            const titleEl = document.getElementById('ab-player-title');
+            const chEl = document.getElementById('ab-player-chapter');
+            if (titleEl) titleEl.textContent = 'Loading Audiobook...';
+            if (chEl) chEl.textContent = 'Reading chapters & saved position...';
+
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/audiobook/?item_id=${encodeURIComponent(itemId)}`);
+                const data = await r.json();
+                if (!data || !data.ok) {
+                    alert((data && data.error) || 'Failed to load audiobook.');
+                    return;
+                }
+                abState.itemId = data.item_id;
+                abState.title = data.title || 'Audiobook';
+                abState.authors = data.authors || '';
+                abState.coverUrl = data.cover_url || '';
+                abState.dirPath = data.dir_path || '';
+                abState.totalDurationSec = Number(data.total_duration_sec || 0);
+                abState.chapters = Array.isArray(data.chapters) ? data.chapters : [];
+                abState.companionPdfs = Array.isArray(data.companion_pdfs) ? data.companion_pdfs : [];
+
+                const bm = data.bookmark_state || {};
+                abState.chapterIndex = Math.max(0, Math.min(Number(bm.chapter_index || 0), Math.max(0, abState.chapters.length - 1)));
+                const resumeSec = Number(bm.position_sec || 0);
+                abState.playbackRate = Number(bm.playback_rate || 1.0);
+                abState.sleepTimerMinutes = Number(bm.sleep_timer_minutes || 30);
+                abState.bookmarks = Array.isArray(bm.bookmarks) ? bm.bookmarks : [];
+
+                const covEl = document.getElementById('ab-player-cover');
+                if (covEl) covEl.src = abState.coverUrl;
+                if (titleEl) titleEl.textContent = `${abState.title}${abState.authors ? ' — ' + abState.authors : ''}`;
+
+                const spdEl = document.getElementById('ab-speed-select');
+                if (spdEl) spdEl.value = String(abState.playbackRate);
+                const slpInp = document.getElementById('ab-custom-sleep-mins');
+                if (slpInp) slpInp.value = String(abState.sleepTimerMinutes);
+
+                const pdfWrap = document.getElementById('ab-companion-pdfs-wrap');
+                if (pdfWrap) {
+                    pdfWrap.innerHTML = abState.companionPdfs.map(p =>
+                        `<a href="${p.pdf_url}" target="_blank" style="background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.45); color:#7dd3fc; border-radius:6px; padding:0.15rem 0.5rem; font-size:0.71rem; font-weight:700; text-decoration:none;"><i class="fa-solid fa-file-pdf"></i> ${(p.file_name || 'Companion PDF').replace(/</g, '&lt;')}</a>`
+                    ).join('');
+                }
+
+                renderAbChaptersList();
+                renderAbBookmarksList();
+                window.abLoadChapter(abState.chapterIndex, resumeSec, true);
+            } catch (err) {
+                alert('Error loading audiobook: ' + err);
+            }
+        };
+
+        window.abTogglePlayPause = function () {
+            const audio = getAbAudio();
+            if (!audio || !abState.itemId) return;
+            if (audio.paused) {
+                audio.volume = 1.0;
+                audio.play().catch(() => { });
+            } else {
+                audio.pause();
+                saveAbPositionToServer();
+            }
+        };
+
+        window.abSeekRelative = function (deltaSec) {
+            const audio = getAbAudio();
+            if (!audio || !abState.itemId) return;
+            const dur = Number(audio.duration || 999999);
+            audio.currentTime = Math.max(0, Math.min(dur, Number(audio.currentTime || 0) + Number(deltaSec)));
+            updateAbProgressUI();
+            saveAbPositionToServer();
+        };
+
+        window.abPrevChapter = function () {
+            const audio = getAbAudio();
+            if (audio && audio.currentTime > 10) {
+                audio.currentTime = 0;
+                saveAbPositionToServer();
+                return;
+            }
+            if (abState.chapterIndex > 0) {
+                window.abLoadChapter(abState.chapterIndex - 1, 0, true);
+                saveAbPositionToServer();
+            }
+        };
+
+        window.abNextChapter = function () {
+            if (abState.chapterIndex + 1 < abState.chapters.length) {
+                window.abLoadChapter(abState.chapterIndex + 1, 0, true);
+                saveAbPositionToServer();
+            }
+        };
+
+        window.abOnScrubInput = function (val) {
+            abState.isScrubbing = true;
+            const curEl = document.getElementById('ab-cur-time');
+            if (curEl) curEl.textContent = fmtHms(val);
+        };
+
+        window.abOnScrubChange = function (val) {
+            const audio = getAbAudio();
+            abState.isScrubbing = false;
+            if (audio) {
+                audio.currentTime = Number(val || 0);
+                updateAbProgressUI();
+                saveAbPositionToServer();
+            }
+        };
+
+        window.abSetPlaybackRate = function (rateVal) {
+            const r = Math.max(0.5, Math.min(3.0, Number(rateVal || 1.0)));
+            abState.playbackRate = r;
+            const audio = getAbAudio();
+            if (audio) audio.playbackRate = r;
+            saveAbPositionToServer();
+        };
+
+        window.abToggleDrawer = function (focusSection) {
+            const dr = document.getElementById('ab-player-drawer');
+            const chev = document.getElementById('ab-drawer-chevron');
+            if (!dr) return;
+            const isHidden = dr.style.display === 'none' || !dr.style.display;
+            if (focusSection === 'sleep' && !isHidden) {
+                const inp = document.getElementById('ab-custom-sleep-mins');
+                if (inp) inp.focus();
+                return;
+            }
+            dr.style.display = isHidden ? 'block' : 'none';
+            if (chev) chev.className = isHidden ? 'fa-solid fa-chevron-down' : 'fa-solid fa-chevron-up';
+        };
+
+        window.abClosePlayer = function () {
+            const audio = getAbAudio();
+            if (audio && !audio.paused) {
+                audio.pause();
+            }
+            saveAbPositionToServer();
+            window.cancelAudiobookSleepTimer();
+            const dock = document.getElementById('audiobook-player-dock');
+            if (dock) dock.style.display = 'none';
+        };
+
+        window.addManualAudiobookBookmark = function (defaultLabel) {
+            const inp = document.getElementById('ab-bookmark-note-input');
+            const lbl = (inp && inp.value.trim()) ? inp.value.trim() : (defaultLabel || 'Bookmarked Position');
+            if (inp) inp.value = '';
+            saveAbPositionToServer(lbl);
+        };
+
+        window.deleteAudiobookBookmark = async function (bmId) {
+            if (!abState.itemId || !bmId) return;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/audiobook/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'delete_bookmark',
+                        item_id: abState.itemId,
+                        bookmark_id: bmId
+                    })
+                });
+                const data = await r.json();
+                if (data && data.ok && data.bookmark_state) {
+                    abState.bookmarks = data.bookmark_state.bookmarks || [];
+                    renderAbBookmarksList();
+                }
+            } catch (_) { }
+        };
+
+        // Sleep Timer ("Play for X Minutes") Implementation
+        function updateSleepTimerBadges() {
+            const pill = document.getElementById('ab-sleep-countdown-pill');
+            const barLbl = document.getElementById('ab-bar-sleep-label');
+            const add10Btn = document.getElementById('ab-btn-add-10m-sleep');
+            const cancelBtn = document.getElementById('ab-btn-cancel-sleep');
+            const audio = getAbAudio();
+
+            if (!abState.sleepMode) {
+                if (pill) { pill.style.display = 'none'; pill.textContent = ''; }
+                if (barLbl) barLbl.textContent = 'Sleep Timer';
+                if (add10Btn) add10Btn.style.display = 'none';
+                if (cancelBtn) cancelBtn.style.display = 'none';
+                if (audio) audio.volume = 1.0;
+                return;
+            }
+
+            if (add10Btn) add10Btn.style.display = abState.sleepMode === 'minutes' ? 'inline-block' : 'none';
+            if (cancelBtn) cancelBtn.style.display = 'inline-block';
+
+            if (abState.sleepMode === 'chapter') {
+                const txt = '💤 Stops at End of Chapter';
+                if (pill) { pill.style.display = 'inline-block'; pill.textContent = txt; }
+                if (barLbl) barLbl.textContent = 'End of Ch.';
+                return;
+            }
+
+            const remMs = abState.sleepEndsAtMs - Date.now();
+            if (remMs <= 0) {
+                // Timer expired! Pause playback, restore volume, save position & drop a Sleep Timer Stopped bookmark pin!
+                const minsPlayed = abState.sleepStartedMinutes || abState.sleepTimerMinutes || 30;
+                window.cancelAudiobookSleepTimer();
+                if (audio && !audio.paused) {
+                    audio.pause();
+                }
+                if (audio) audio.volume = 1.0;
+                saveAbPositionToServer(`💤 Sleep Timer Stopped (after ${minsPlayed}m)`);
+                if (pill) {
+                    pill.style.display = 'inline-block';
+                    pill.textContent = `💤 Stopped after ${minsPlayed}m (Position & Bookmark Saved)`;
+                }
+                return;
+            }
+
+            const remSec = Math.ceil(remMs / 1000);
+            // Smooth volume fade over final 10 seconds before sleep stop
+            if (audio && !audio.paused) {
+                if (remSec <= 10) {
+                    audio.volume = Math.max(0.08, remSec / 10.0);
+                } else {
+                    audio.volume = 1.0;
+                }
+            }
+            const fmt = fmtHms(remSec);
+            if (pill) {
+                pill.style.display = 'inline-block';
+                pill.textContent = `💤 Stops in ${fmt}`;
+            }
+            if (barLbl) {
+                barLbl.textContent = `💤 ${fmt}`;
+            }
+        }
+
+        window.setAudiobookSleepTimer = function (modeOrMinutes) {
+            if (abState.sleepIntervalId) {
+                clearInterval(abState.sleepIntervalId);
+                abState.sleepIntervalId = null;
+            }
+            const audio = getAbAudio();
+            if (audio) audio.volume = 1.0;
+
+            if (modeOrMinutes === 'chapter') {
+                abState.sleepMode = 'chapter';
+                abState.sleepEndsAtMs = 0;
+                saveAbPositionToServer('🕒 Sleep Timer Started (End of Chapter)');
+                updateSleepTimerBadges();
+                return;
+            }
+
+            const mins = Math.max(1, Math.min(480, Number(modeOrMinutes || 30)));
+            abState.sleepTimerMinutes = mins;
+            abState.sleepStartedMinutes = mins;
+            abState.sleepMode = 'minutes';
+            abState.sleepEndsAtMs = Date.now() + (mins * 60 * 1000);
+            const inp = document.getElementById('ab-custom-sleep-mins');
+            if (inp) inp.value = String(mins);
+
+            // Automatically drop a bookmark pin where the sleep timer started in case user falls asleep right away
+            saveAbPositionToServer(`🕒 Sleep Timer Started (${mins}m)`);
+            updateSleepTimerBadges();
+            abState.sleepIntervalId = setInterval(updateSleepTimerBadges, 1000);
+            if (audio && audio.paused) {
+                audio.play().catch(() => { });
+            }
+        };
+
+        window.applyCustomAudiobookSleepTimer = function () {
+            const inp = document.getElementById('ab-custom-sleep-mins');
+            const mins = inp ? Number(inp.value || 30) : 30;
+            window.setAudiobookSleepTimer(mins);
+        };
+
+        window.extendAudiobookSleepTimer = function (extraMinutes) {
+            if (abState.sleepMode !== 'minutes') return;
+            const addMs = Number(extraMinutes || 10) * 60 * 1000;
+            abState.sleepEndsAtMs = Math.max(Date.now(), abState.sleepEndsAtMs) + addMs;
+            abState.sleepStartedMinutes += Number(extraMinutes || 10);
+            updateSleepTimerBadges();
+        };
+
+        window.cancelAudiobookSleepTimer = function () {
+            if (abState.sleepIntervalId) {
+                clearInterval(abState.sleepIntervalId);
+                abState.sleepIntervalId = null;
+            }
+            abState.sleepMode = null;
+            abState.sleepEndsAtMs = 0;
+            updateSleepTimerBadges();
+        };
+
+        // Bind HTML5 <audio> events once on load
+        (function initAudiobookAudioEvents() {
+            const audio = getAbAudio();
+            if (!audio) return;
+            const playBtn = document.getElementById('ab-btn-play-pause');
+
+            audio.addEventListener('play', () => {
+                if (playBtn) playBtn.innerHTML = '<i class="fa-solid fa-pause"></i>';
+            });
+            audio.addEventListener('pause', () => {
+                if (playBtn) playBtn.innerHTML = '<i class="fa-solid fa-play"></i>';
+            });
+            audio.addEventListener('timeupdate', () => {
+                updateAbProgressUI();
+                if (Date.now() - abState.lastSavedAtMs >= 5000 && !audio.paused) {
+                    saveAbPositionToServer();
+                }
+            });
+            audio.addEventListener('ended', () => {
+                if (abState.sleepMode === 'chapter') {
+                    window.cancelAudiobookSleepTimer();
+                    saveAbPositionToServer('💤 Sleep Timer Stopped (End of Chapter)');
+                    return;
+                }
+                if (abState.chapterIndex + 1 < abState.chapters.length) {
+                    window.abLoadChapter(abState.chapterIndex + 1, 0, true);
+                    saveAbPositionToServer();
+                } else {
+                    saveAbPositionToServer();
+                }
+            });
+            window.addEventListener('beforeunload', () => {
+                if (abState.itemId && audio && !audio.paused) {
+                    saveAbPositionToServer();
+                }
+            });
+        })();
     })();
 </script>
 {% endblock %}

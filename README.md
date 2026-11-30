@@ -1,6 +1,6 @@
 # MyLibrary — Unified Ebook & Media Catalog, Enricher, OPDS/Calibre Server, CLI & MCP Server
 
-**MyLibrary** is a full-stack digital library catalog, automated metadata enrichment pipeline (`epubmeta`), **OPDS 1.2 & Calibre Content Server emulator**, REST API, Command-Line Interface ([`mylibrary_cli.py`](file:///c:/Users/oscar/Repo_Pers/notgithub/MyLibrary/mylibrary_cli.py)), Model Context Protocol server ([`mylibrary_mcp.py`](file:///c:/Users/oscar/Repo_Pers/notgithub/MyLibrary/mylibrary_mcp.py)), and Calibre/Moon+ Reader sync suite ([`calibre_moon_sync.py`](file:///c:/Users/oscar/Repo_Pers/notgithub/MyLibrary/calibre_moon_sync.py)) managing **1,152,640+ catalog items** and **1,518,702+ physical files** on your NAS.
+**MyLibrary** is a full-stack digital library catalog, automated metadata enrichment pipeline (`epubmeta`), **Table of Contents (`catalog_periodical_toc`) extraction & contributor search engine**, **OPDS 1.2 & Calibre Content Server emulator**, REST API, Command-Line Interface ([`mylibrary_cli.py`](file:///c:/Users/oscar/Repo_Pers/notgithub/MyLibrary/mylibrary_cli.py)), Model Context Protocol server ([`mylibrary_mcp.py`](file:///c:/Users/oscar/Repo_Pers/notgithub/MyLibrary/mylibrary_mcp.py)), and Calibre/Moon+ Reader sync suite ([`calibre_moon_sync.py`](file:///c:/Users/oscar/Repo_Pers/notgithub/MyLibrary/calibre_moon_sync.py)) managing **1,334,850+ catalog items** and **1,542,000+ physical files** on your NAS.
 
 ---
 
@@ -8,8 +8,8 @@
 
 | Interface | URL / Entrypoint | Purpose |
 | :--- | :--- | :--- |
-| **Web Catalog Search** | `http://192.168.1.43:8080/mylibrary/` | Search all 1.15M+ books, magazines, Kindle & Audible titles by title, author, ISBN, ASIN, publisher, or filename, with one-click **✨ Enrich Now** on-demand enrichment |
-| **Pipeline & Status Dashboard** | `http://192.168.1.43:8080/mylibrary/status/` | Live scanner status, next-scan countdown, remaining queues, interactive time-series charts, and `epubmeta` review explorer |
+| **Web Catalog Search** | `http://192.168.1.43:8080/mylibrary/` | Search all 1.33M+ books, magazines, conference proceedings, Kindle & Audible titles by title, author, Table of Contents (`toc:`), ISBN, ASIN, publisher, or filename, with one-click **✨ Enrich Now** and **📑 TOC** extraction |
+| **Pipeline & Status Dashboard** | `http://192.168.1.43:8080/mylibrary/status/` | Live scanner status, next-scan countdown, Table of Contents (TOC DB) & virtual shelf counters, remaining queues, interactive time-series charts, and `epubmeta` review explorer |
 | **OPDS 1.2 & Calibre Content Server** | `http://192.168.1.43:8080/mylibrary/opds/?v=2` | Native e-reader catalog for **Moon+ Reader**, KOReader, Calibre Sync, and PocketBook with **automatic on-demand enrichment on download** and Moon+ WebDAV bookmark migration |
 | **Enriched Duplicates Manager** | `http://192.168.1.43:8080/mylibrary/duplicates/` | Finds duplicate copies of the same format and verified content, automatically scoring the best copy to keep while protecting unfinished Moon+ Reader bookmarks |
 | **Chrome Extension (Book Sites, Wishlists & Anna's Archive)** | [`chrome_wishlist_extension/`](file:///c:/Users/jpbr230/Repo_Pers/notgithub/MyLibrary/chrome_wishlist_extension) | Checks Amazon Wishlists (highlighting `🏷️ ON SALE` price drops) & Book Pages across Amazon, Barnes & Noble, Simon & Schuster, Springer Link, Goodreads, O'Reilly, No Starch Press, and custom sites against MyLibrary and Anna's Archive |
@@ -25,14 +25,19 @@
 ## 1. Web Dashboards & External Security
 
 ### A. Catalog Search & On-Demand Enrichment (`/mylibrary/`)
-- **Full-Catalog Search Across All Books:** Search across titles, authors, ISBN/ASINs, publishers, and physical filenames (`files__file_name`) with instant autocomplete (`/mylibrary/api/suggest/`) and structured search operators (`author:`, `title:`, `cat:`, `tag:`, `pub:`, `isbn:`, `format:`, `year:`, `is:enriched`, `is:unenriched`, `is:interesting`, `is:badmeta`, `missing:cover`, `-exclude`, `sort:newest`).
-- **One-Click On-Demand Enrichment (`✨ Enrich Now`):**
-- **One-Click On-Demand Enrichment (`✨ Enrich Now`) & AI Description Generation (`✨ AI Generate Description from Content`):**
-  - Click **`✨ Enrich Now`** directly on any book card or inside **View Details** (or click **`✨ Enrich File`** on a specific file location) to run `epubmeta` on demand (`POST /mylibrary/api/enrich/`).
+- **Full-Catalog Search Across All Books, Periodicals & Conference Papers:** Search across titles, authors, Table of Contents articles/papers/contributors (`toc:`), ISBN/ASINs, publishers, and physical filenames (`files__file_name`) with instant autocomplete (`/mylibrary/api/suggest/`) and structured search operators (`author:`, `title:`, `toc:`, `cat:`, `tag:`, `pub:`, `isbn:`, `format:`, `year:` / `@2026@`, `is:enriched`, `is:unenriched`, `is:interesting`, `is:badmeta`, `missing:cover`, `-exclude`, `sort:newest`). Plain `author:` queries also match contributor authors in `catalog_periodical_toc` (such as *Asimov's Science Fiction* story authors or conference paper co-authors).
+- **Table of Contents Extraction (`catalog_periodical_toc`) for Magazines, Conference Proceedings & Paper Collections:**
+  - Extracts article/story/paper titles, section/session headings, all contributor authors, and page numbers into PostgreSQL (`catalog_periodical_toc`) and appends a bulleted `Table of Contents:` to the item's synopsis while preserving the overview paragraph.
+  - **Ways to Trigger TOC Extraction:**
+    1. **Inside View Details (All Types):** Click **`Extract Table of Contents`** in the Synopsis header or Table of Contents panel inside **View Details** on any book, periodical, or media item.
+    2. **On Book & Magazine Cards (`📑 TOC`):** Displayed automatically on Periodicals/Magazines and Conference Proceedings / Paper Collection books (`"International Conference"`, `"Proceedings"`, `"Workshop"`, `"Symposium"`, Springer `LNCS`/`LNAI`/`LNBIP`/`CCIS`, etc.).
+    3. **Automatic During Enrichment & AI Calls:** Any AI invocation on a magazine automatically expands its Table of Contents, and enriching any Conference Proceedings / Paper Collection book (or checking **`AI Extract TOC`** before clicking **Enrich**) automatically extracts its Table of Contents.
+    4. **Batch AI Extract TOCs + `∞ Auto-Loop`:** When browsing Periodicals (or a specific magazine series), use the **`📑 Batch AI Extract TOCs`** control (`25`, `100`, `500`, or `All in View / Series`) and toggle **`∞ Auto-Loop`** to continuously extract TOCs across batches.
+- **One-Click On-Demand Enrichment (`✨ Enrich Now`), AI Title/Author & AI Description Generation:**
+  - Click **`✨ Enrich Now`** directly on any book card or inside **View Details** (or click **`✨ Enrich Page`** + **`∞ Auto-Loop`**) to run `epubmeta` on demand (`POST /mylibrary/api/enrich/`).
   - Or check **"Enrich search results on demand"** beneath the search bar (or append `+enrich` to your search query) to automatically enrich top unenriched search results as you search!
-  - Rewrites the `.epub` OPF / `.pdf` XMP metadata on the NAS (with backup in `/books_bad/bak`), records `SUCCESS` in `scanner_state.db`, and updates the card's title, author, ISBN, cover, and synopsis in-place.
-- **Cover Intelligence & White-Border Auto-Crop:**
-  - **AI Generate Description from Content (`POST /mylibrary/api/ai-description/`):** Click **`✨ AI Generate Description from Content`** on a book card, inside **View Details**, or inside the **Review Modal** to read the book's actual front-matter text, table of contents, and opening pages and generate a factual 2–4 sentence synopsis via Gemini AI (saving directly to `BookDB` and `scanner_state.db`).
+  - **Batch In-Review & No-Match Repair (`⇄ Check & Fix Switched` & `✨ Batch AI Expand & Synopsis`):** On the **In Review** and **No Match** shelves, run **`⇄ Check & Fix Switched`** to automatically detect and enrich items with swapped Title/Author metadata, or run **`✨ Batch AI Expand & Synopsis`** to extract metadata, ISBNs, covers, and synopses via Gemini AI. Both batch tools automatically refresh the shelf upon completion.
+  - **AI Generate Description from Content (`POST /mylibrary/api/ai-description/`) & AI Generate Title & Author (`POST /mylibrary/api/ai-title-author/`):** Read the book's actual front-matter text, table of contents, and opening pages via Gemini AI to generate a factual 2–4 sentence synopsis or repair title/author metadata directly in `BookDB`.
 - **Cover Intelligence, Auto-Healing Composite PDF Covers & White-Border Auto-Crop:**
   - Automatically detects and crops excessive white/light borders around book covers in PDFs, EPUBs, and downloaded web covers (with background batch repair available via `GET /mylibrary/api/suggest/?repair_covers=start`).
   - Automatically prefers **full-color covers** over grayscale/black-and-white scans during Web Cover Search (`🖼 Find Cover`) and `epubmeta` enrichment.

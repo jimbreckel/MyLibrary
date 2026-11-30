@@ -101,7 +101,12 @@ const initCatalogSearch = () => {
                                         searchInput.value = item.title;
                                     }
                                     suggestionsDropdown.style.display = 'none';
-                                    searchInput.closest('form').submit();
+                                    const form = searchInput.closest('form');
+                                    if (form) {
+                                        // Clear any active enrich_status/shelf/type/format filters when clicking a specific book suggestion so the clicked item is guaranteed to appear
+                                        form.querySelectorAll('input[name="enrich_status"], input[name="shelf"], input[name="type"], input[name="format"], input[name="folder"], input[name="tag"], input[name="series"]').forEach(el => el.remove());
+                                        form.submit();
+                                    }
                                 });
                             }
 
@@ -704,6 +709,207 @@ const initCatalogSearch = () => {
         overlay.style.display = 'flex';
         overlay.offsetHeight;
         overlay.classList.add('active');
+
+        // Always show Table of Contents section in View Details for all item types (Books, Periodicals, Kindle, etc.)
+        const playAbBtn = document.getElementById('modal-btn-play-audiobook');
+        if (playAbBtn) {
+            const isAb = String(type || '').toUpperCase() === 'AUDIOBOOK' ||
+                filesData.some(f => String(f.file_path || '').startsWith('/audiobooks/') || /^(M4B|MP3|M4A|OPUS|OGG|FLAC|WAV|AAC)$/i.test(String(f.file_format || f.format || '')));
+            playAbBtn.style.display = isAb ? 'inline-flex' : 'none';
+        }
+        const magTocSec = document.getElementById('modal-magazine-toc-section');
+        if (magTocSec) {
+            magTocSec.style.display = 'block';
+            if (itemId && typeof window.loadMagazineTocIntoModal === 'function') {
+                window.loadMagazineTocIntoModal(itemId);
+            }
+        }
+        const synExtractTocBtn = document.getElementById('modal-btn-synopsis-extract-toc');
+        if (synExtractTocBtn) {
+            synExtractTocBtn.disabled = false;
+            synExtractTocBtn.innerHTML = `<i class="fa-solid fa-list-ol"></i> Extract Table of Contents`;
+        }
+        const secExtractTocBtn = document.getElementById('modal-btn-extract-toc');
+        if (secExtractTocBtn) {
+            secExtractTocBtn.disabled = false;
+            secExtractTocBtn.innerHTML = `<i class="fa-solid fa-list-ol"></i> Extract Table of Contents`;
+        }
+    };
+
+    window.syncMagTocCheckbox = function (checked) {
+        const val = Boolean(checked);
+        document.querySelectorAll('.chk-ai-mag-toc').forEach(cb => {
+            cb.checked = val;
+        });
+        const topLbl = document.getElementById('lbl-ai-mag-toc-top');
+        if (topLbl) {
+            topLbl.style.background = val ? 'rgba(14,165,233,0.28)' : 'rgba(30,41,59,0.78)';
+            topLbl.style.borderColor = val ? 'rgba(56,189,248,0.85)' : 'rgba(56,189,248,0.45)';
+        }
+    };
+
+    window.renderMagazineTocEntriesHtml = function (entries, isBook = false) {
+        if (!Array.isArray(entries) || entries.length === 0) {
+            if (isBook) {
+                return '';
+            }
+            return `<div style="color:#94a3b8; font-style:italic; font-size:0.8rem;">No Table of Contents extracted yet for this issue. Click <strong>AI Extract Table of Contents</strong> above to extract articles, stories &amp; contributor authors into <code>catalog_periodical_toc</code> and update the synopsis.</div>`;
+        }
+        return `<div style="display:flex; flex-direction:column; gap:0.35rem;">` +
+            entries.map(ent => {
+                const sec = (ent.section || '').trim();
+                const title = (ent.title || '').trim();
+                const authors = (ent.authors || '').trim();
+                const page = (ent.page || '').trim();
+                const summary = (ent.summary || '').trim();
+                const secBadge = sec
+                    ? `<span style="background:rgba(56,189,248,0.14); border:1px solid rgba(56,189,248,0.35); color:#7dd3fc; border-radius:5px; padding:0.06rem 0.4rem; font-size:0.68rem; font-weight:700; text-transform:uppercase; flex-shrink:0;">${escapeHtml(sec)}</span>`
+                    : '';
+                const authLink = authors
+                    ? ` <span style="color:#cbd5e1; font-size:0.78rem;">by <a href="?q=${encodeURIComponent('toc:"' + authors + '"')}" style="color:#a78bfa; font-weight:600; text-decoration:none;" title="Search all magazines &amp; books for contributor ${escapeHtml(authors)}">${escapeHtml(authors)}</a></span>`
+                    : '';
+                const pageBadge = page
+                    ? `<span style="margin-left:auto; color:#94a3b8; font-family:monospace; font-size:0.74rem; flex-shrink:0;">p. ${escapeHtml(page.replace(/^p\.?\s*/i, ''))}</span>`
+                    : '';
+                const sumDiv = (summary && summary.toLowerCase() !== title.toLowerCase())
+                    ? `<div style="color:#94a3b8; font-size:0.74rem; margin-top:0.12rem; padding-left:0.2rem;">${escapeHtml(summary)}</div>`
+                    : '';
+                return `<div style="padding:0.32rem 0.5rem; border-radius:7px; background:rgba(30,41,59,0.55); border:1px solid rgba(255,255,255,0.06);">
+                    <div style="display:flex; align-items:baseline; gap:0.45rem; flex-wrap:wrap;">
+                        ${secBadge}
+                        <a href="?q=${encodeURIComponent('toc:"' + title.slice(0, 60) + '"')}" style="color:#f8fafc; font-weight:600; text-decoration:none;" title="Search catalog for '${escapeHtml(title)}'">${escapeHtml(title)}</a>${authLink}
+                        ${pageBadge}
+                    </div>
+                    ${sumDiv}
+                </div>`;
+            }).join('') +
+            `</div>`;
+    };
+
+    window.loadMagazineTocIntoModal = function (itemId) {
+        const bodyEl = document.getElementById('modal-mag-toc-body');
+        const badgeEl = document.getElementById('modal-mag-toc-badge');
+        const statusEl = document.getElementById('modal-mag-toc-status');
+        if (statusEl) { statusEl.style.display = 'none'; statusEl.textContent = ''; }
+        if (!bodyEl || !itemId) return;
+        const active = window._activeModalItem || {};
+        const isBook = String(active.type || '').toUpperCase() !== 'MAGAZINE';
+        bodyEl.innerHTML = isBook ? '' : `<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Loading Table of Contents...`;
+        if (badgeEl) badgeEl.textContent = '';
+
+        fetch(`${BASE_PREFIX}/api/enrich/`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': getCookie('csrftoken')
+            },
+            body: JSON.stringify({ action: 'get_magazine_toc', item_id: itemId })
+        })
+            .then(r => r.json())
+            .then(res => {
+                const entries = (res && Array.isArray(res.toc_entries)) ? res.toc_entries : [];
+                if (badgeEl) {
+                    badgeEl.textContent = entries.length > 0 ? `(${entries.length} papers/articles in DB)` : '';
+                }
+                const html = window.renderMagazineTocEntriesHtml(entries, isBook);
+                bodyEl.innerHTML = html;
+                bodyEl.style.display = html ? 'block' : 'none';
+            })
+            .catch(() => {
+                const html = window.renderMagazineTocEntriesHtml([], isBook);
+                bodyEl.innerHTML = html;
+                bodyEl.style.display = html ? 'block' : 'none';
+            });
+    };
+
+    window.extractMagazineTocForItem = function ({ itemId = '', mode = 'modal', btn = null, forceRefresh = true } = {}) {
+        const active = window._activeModalItem || {};
+        const targetId = itemId || active.itemId || '';
+        if (!targetId) return;
+        const origHtml = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${mode === 'card' ? 'TOC...' : 'Extracting TOC with Gemini AI...'}`;
+        }
+        const statusEl = document.getElementById('modal-mag-toc-status');
+        if (mode === 'modal' && statusEl) {
+            statusEl.style.display = 'inline';
+            statusEl.style.color = '#38bdf8';
+            statusEl.textContent = 'Reading front pages & extracting TOC...';
+        }
+        fetch(`${BASE_PREFIX}/api/enrich/`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': getCookie('csrftoken')
+            },
+            body: JSON.stringify({
+                action: 'extract_magazine_toc',
+                item_id: targetId,
+                force_refresh: Boolean(forceRefresh)
+            })
+        })
+            .then(r => r.json())
+            .then(res => {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = (res && res.ok)
+                        ? `<i class="fa-solid fa-check"></i> ${mode === 'card' ? `TOC (${res.toc_count || 0})` : `Extracted (${res.toc_count || 0} articles)`}`
+                        : origHtml;
+                }
+                if (!res || !res.ok) {
+                    if (mode === 'modal' && statusEl) {
+                        statusEl.style.display = 'inline';
+                        statusEl.style.color = '#f87171';
+                        statusEl.textContent = (res && res.error) || 'Failed to extract TOC.';
+                    } else {
+                        alert((res && res.error) || 'Could not extract Table of Contents for this magazine.');
+                    }
+                    return;
+                }
+                const entries = Array.isArray(res.toc_entries) ? res.toc_entries : [];
+                if (mode === 'modal' || (window._activeModalItem && String(window._activeModalItem.itemId) === String(targetId))) {
+                    const bodyEl = document.getElementById('modal-mag-toc-body');
+                    const badgeEl = document.getElementById('modal-mag-toc-badge');
+                    if (badgeEl) badgeEl.textContent = `(${entries.length} papers/articles in DB)`;
+                    if (bodyEl) {
+                        bodyEl.innerHTML = window.renderMagazineTocEntriesHtml(entries, false);
+                        bodyEl.style.display = 'block';
+                    }
+                    if (statusEl) {
+                        statusEl.style.display = 'inline';
+                        statusEl.style.color = '#4ade80';
+                        statusEl.textContent = `✓ Saved ${entries.length} articles to DB & updated synopsis`;
+                    }
+                    if (res.description) {
+                        const descEl = document.getElementById('modal-desc');
+                        if (descEl) descEl.textContent = res.description;
+                    }
+                }
+                // Also update card description & data-desc on the grid card
+                const cardEl = document.getElementById(`card-${targetId}`);
+                if (cardEl && res.description) {
+                    const cardDesc = cardEl.querySelector('.card-desc');
+                    if (cardDesc) {
+                        cardDesc.textContent = res.description;
+                        cardDesc.classList.remove('text-muted');
+                        cardDesc.style.fontStyle = 'normal';
+                    }
+                    const detBtn = cardEl.querySelector('.btn-details');
+                    if (detBtn) detBtn.setAttribute('data-desc', res.description);
+                }
+            })
+            .catch(err => {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = origHtml;
+                }
+                if (mode === 'modal' && statusEl) {
+                    statusEl.style.display = 'inline';
+                    statusEl.style.color = '#f87171';
+                    statusEl.textContent = 'Network error: ' + err.message;
+                }
+            });
     };
 
     if (modalOverlay && modalClose) {
@@ -5114,9 +5320,17 @@ const initCatalogSearch = () => {
             if (resCountEl) {
                 const strongEls = resCountEl.querySelectorAll('strong');
                 if (strongEls.length >= 2) {
+                    const showingEl = strongEls[0];
                     const totalEl = strongEls[1];
+                    const curShowing = parseCount(showingEl.textContent) || 0;
                     const curTot = parseCount(totalEl.textContent);
-                    if (curTot !== null) totalEl.textContent = fmtCount(curTot + activeShelfDelta);
+                    if (curTot !== null) {
+                        const nxtTot = Math.max(0, curTot + activeShelfDelta);
+                        totalEl.textContent = fmtCount(nxtTot);
+                        if (nxtTot < curShowing) {
+                            showingEl.textContent = fmtCount(nxtTot);
+                        }
+                    }
                 }
             }
         }
@@ -5652,6 +5866,8 @@ const initCatalogSearch = () => {
             if (btn.disabled) return false;
             if (btn.getAttribute('data-force') === 'true') return false;
             if (btn._reviewData) return false;
+            const stAttr = (btn.getAttribute('data-enrich-status') || '').trim().toUpperCase();
+            if (stAttr) return false;
             if (btn.dataset.batchTouched === 'true') return false;
             return true;
         });
@@ -5661,13 +5877,272 @@ const initCatalogSearch = () => {
         return Array.from(document.querySelectorAll('.btn-enrich-card')).filter(btn => {
             if (btn.disabled) return false;
             if (!btn._reviewData) return false;
+            if (btn.getAttribute('data-force') === 'true') return false;
+            const stAttr = (btn.getAttribute('data-enrich-status') || '').trim().toUpperCase();
+            if (!btn._reviewData && !stAttr) return false;
             if (btn.dataset.batchTouched === 'true') return false;
             return true;
         });
     }
 
+    const AUTO_LOOP_STORAGE_KEY = 'mylibrary_auto_loop_enrich';
+    const AUTO_LOOP_PAGES_KEY = 'mylibrary_auto_loop_pages_done';
+    let autoLoopReloadTimer = null;
+
+    function isAutoLoopEnrichEnabled() {
+        try {
+            return sessionStorage.getItem(AUTO_LOOP_STORAGE_KEY) === 'true';
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function installAutoLoopErrorPageRecovery() {
+        if (!isAutoLoopEnrichEnabled()) return;
+        // If a page reload hit a temporary 500/502/504 error page (e.g. NAS reboot or DB restart) where the catalog grid is missing,
+        // wait 15 seconds and automatically reload so Auto-Loop self-heals when the server is back up!
+        const hasCatalogControls = Boolean(document.getElementById('enrich-page-controls-top') || document.querySelector('.catalog-grid'));
+        if (!hasCatalogControls) {
+            setTimeout(() => {
+                if (isAutoLoopEnrichEnabled()) {
+                    window.location.reload();
+                }
+            }, 15000);
+        }
+    }
+
+    function getAutoLoopPagesDone() {
+        try {
+            return parseInt(sessionStorage.getItem(AUTO_LOOP_PAGES_KEY) || '0', 10) || 0;
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    function syncAutoLoopToggleUI() {
+        const enabled = isAutoLoopEnrichEnabled();
+        const pagesDone = getAutoLoopPagesDone();
+        const toggles = document.querySelectorAll('.auto-loop-enrich-toggle');
+        const remainingCards = getUnenrichedCardButtons();
+        const reviewCards = getReviewCardButtons();
+        const inFlight = activeEnrichCount + enrichQueue.length;
+        const sp = new URLSearchParams(window.location.search);
+        const enrichStatus = (sp.get('enrich_status') || '').toLowerCase();
+        const shelf = (sp.get('shelf') || '').toLowerCase();
+        const onEnrichableView = (
+            enrichStatus === 'needs_enriching'
+            || enrichStatus === 'needs_review'
+            || enrichStatus === 'no_match'
+            || shelf === 'needs_enriching'
+            || shelf === 'needs_review'
+            || shelf === 'in_review'
+            || shelf === 'no_match'
+            || shelf === 'no_isbn'
+            || shelf === 'not_found'
+        );
+        const shouldShow = enabled || onEnrichableView || batchPageTotal > 0 || inFlight > 0 || remainingCards.length > 0 || reviewCards.length > 0;
+
+        toggles.forEach(lbl => {
+            lbl.style.display = shouldShow ? 'inline-flex' : 'none';
+            const chk = lbl.querySelector('.chk-auto-loop-enrich');
+            if (chk) chk.checked = enabled;
+            const txt = lbl.querySelector('.auto-loop-enrich-text');
+            if (enabled) {
+                lbl.style.background = 'rgba(168,85,247,0.26)';
+                lbl.style.borderColor = 'rgba(192,132,252,0.85)';
+                lbl.style.color = '#f3e8ff';
+                lbl.style.boxShadow = '0 0 12px rgba(168,85,247,0.35)';
+                if (txt) {
+                    txt.textContent = pagesDone > 0 ? `Auto-Loop ON (${pagesDone} pg)` : 'Auto-Loop ON';
+                }
+            } else {
+                lbl.style.background = 'rgba(30,41,59,0.78)';
+                lbl.style.borderColor = 'rgba(168,85,247,0.45)';
+                lbl.style.color = '#d8b4fe';
+                lbl.style.boxShadow = 'none';
+                if (txt) txt.textContent = 'Auto-Loop';
+            }
+        });
+    }
+
+    function stopAutoLoopWithZeroMessage(reasonText = '0 Remaining — Auto-Loop Stopped') {
+        if (autoLoopReloadTimer) {
+            clearTimeout(autoLoopReloadTimer);
+            autoLoopReloadTimer = null;
+        }
+        try {
+            sessionStorage.removeItem(AUTO_LOOP_STORAGE_KEY);
+            sessionStorage.removeItem(AUTO_LOOP_PAGES_KEY);
+        } catch (e) { }
+        syncAutoLoopToggleUI();
+        updateEnrichPageButtons();
+        const toggles = document.querySelectorAll('.auto-loop-enrich-toggle');
+        toggles.forEach(lbl => {
+            const chk = lbl.querySelector('.chk-auto-loop-enrich');
+            if (chk) chk.checked = false;
+            const txt = lbl.querySelector('.auto-loop-enrich-text');
+            if (txt) txt.textContent = reasonText;
+        });
+    }
+
+    function navigateNextAutoLoopPage() {
+        const sp = new URLSearchParams(window.location.search);
+        const enrichStatus = (sp.get('enrich_status') || '').toLowerCase();
+        const shelf = (sp.get('shelf') || '').toLowerCase();
+        const isQueueShelf = (
+            enrichStatus === 'needs_enriching'
+            || shelf === 'needs_enriching'
+        );
+        const totalCardsOnPage = document.querySelectorAll('article.media-card').length;
+        if (totalCardsOnPage === 0) {
+            stopAutoLoopWithZeroMessage('0 Results — Auto-Loop Done');
+            return;
+        }
+        const nextLink = Array.from(document.querySelectorAll('.pagination a.page-link')).find(a =>
+            (a.textContent || '').includes('Next')
+        );
+        const prevLink = Array.from(document.querySelectorAll('.pagination a.page-link')).find(a =>
+            (a.textContent || '').includes('Previous')
+        );
+        // If we are on the final page (no Next link) and no Previous link (single page), check whether all cards on this page
+        // either finished enriching or remained in review:
+        if (!isQueueShelf) {
+            // On In Review / No Match / general shelves, if we reached the last page (no Next link), stop auto-loop
+            // unless all items on this single page were converted out of review and we want one final check.
+            const stillHasReviewOnPage = document.querySelectorAll('.btn-reenrich-card').length > 0;
+            if (nextLink && nextLink.href) {
+                fetchNextAutoLoopPageOrNavigate(nextLink.href);
+                return;
+            }
+            if (stillHasReviewOnPage || !prevLink) {
+                stopAutoLoopWithZeroMessage('Finished Page — Auto-Loop Done');
+                return;
+            }
+        } else {
+            // On Needs Enriching queue shelf: if this was the only page (< 24 cards and no Next link) and every card on it
+            // was just processed, there are 0 unenriched items left after this batch — stop right here without reloading!
+            if (!nextLink && !prevLink && totalCardsOnPage < 24) {
+                stopAutoLoopWithZeroMessage('0 Left — Auto-Loop Done');
+                return;
+            }
+        }
+        fetchNextAutoLoopPageOrNavigate(window.location.href);
+    }
+
+    function fetchNextAutoLoopPageOrNavigate(targetUrl, retryAttempt = 1) {
+        if (!isAutoLoopEnrichEnabled()) return;
+        const pageBtns = document.querySelectorAll('.btn-enrich-page');
+        // Pre-check that the server responds with HTTP 200 before navigating the browser tab,
+        // so a momentary Gunicorn worker restart or 502/504 never replaces the live UI with an Nginx 502 error screen!
+        fetch(targetUrl, {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store'
+        })
+            .then(resp => {
+                if (resp.ok) {
+                    if (targetUrl === window.location.href) {
+                        window.location.reload();
+                    } else {
+                        window.location.href = targetUrl;
+                    }
+                    return;
+                }
+                throw new Error(`HTTP ${resp.status}`);
+            })
+            .catch(err => {
+                if (!isAutoLoopEnrichEnabled()) return;
+                const delayMs = Math.min(12000, retryAttempt * 3000);
+                pageBtns.forEach(b => {
+                    b.style.display = 'inline-flex';
+                    b.disabled = true;
+                    b.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Server busy (${err.message || '502'}) — retrying in ${Math.round(delayMs / 1000)}s...`;
+                });
+                autoLoopReloadTimer = setTimeout(() => {
+                    autoLoopReloadTimer = null;
+                    fetchNextAutoLoopPageOrNavigate(targetUrl, retryAttempt + 1);
+                }, delayMs);
+            });
+    }
+
+    function scheduleAutoLoopReloadIfFinished() {
+        if (!isAutoLoopEnrichEnabled()) return;
+        const inFlight = activeEnrichCount + enrichQueue.length;
+        if (inFlight > 0) return;
+
+        // Check if there are still untouched cards on this page first
+        const remainingCards = getUnenrichedCardButtons();
+        const reviewCards = getReviewCardButtons();
+        if (remainingCards.length > 0 || reviewCards.length > 0) {
+            if (!autoLoopReloadTimer) {
+                autoLoopReloadTimer = setTimeout(() => {
+                    autoLoopReloadTimer = null;
+                    if (isAutoLoopEnrichEnabled() && (activeEnrichCount + enrichQueue.length) === 0) {
+                        window.enrichAllOnPage();
+                    }
+                }, 400);
+            }
+            return;
+        }
+
+        // All cards on this page have been processed! Increment page counter and refresh after a brief pause.
+        if (batchPageTotal > 0 && !autoLoopReloadTimer) {
+            try {
+                sessionStorage.setItem(AUTO_LOOP_PAGES_KEY, String(getAutoLoopPagesDone() + 1));
+            } catch (e) { }
+            syncAutoLoopToggleUI();
+            const pageBtns = document.querySelectorAll('.btn-enrich-page');
+            pageBtns.forEach(b => {
+                b.style.display = 'inline-flex';
+                b.disabled = true;
+                b.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Auto-Loop: Refreshing next batch...`;
+            });
+            autoLoopReloadTimer = setTimeout(() => {
+                autoLoopReloadTimer = null;
+                if (isAutoLoopEnrichEnabled()) {
+                    navigateNextAutoLoopPage();
+                }
+            }, 1400);
+        }
+    }
+
+    window.toggleAutoLoopEnrich = function (enabled) {
+        if (autoLoopReloadTimer) {
+            clearTimeout(autoLoopReloadTimer);
+            autoLoopReloadTimer = null;
+        }
+        try {
+            if (enabled) {
+                sessionStorage.setItem(AUTO_LOOP_STORAGE_KEY, 'true');
+            } else {
+                sessionStorage.removeItem(AUTO_LOOP_STORAGE_KEY);
+                sessionStorage.removeItem(AUTO_LOOP_PAGES_KEY);
+            }
+        } catch (e) { }
+        syncAutoLoopToggleUI();
+        updateEnrichPageButtons();
+        if (enabled) {
+            const inFlight = activeEnrichCount + enrichQueue.length;
+            if (inFlight === 0) {
+                const remainingCards = getUnenrichedCardButtons();
+                const reviewCards = getReviewCardButtons();
+                const totalCards = document.querySelectorAll('article.media-card').length;
+                if (totalCards === 0 || (remainingCards.length === 0 && reviewCards.length === 0 && batchPageTotal === 0)) {
+                    stopAutoLoopWithZeroMessage('0 Items to Enrich');
+                    return;
+                }
+                if (remainingCards.length > 0 || reviewCards.length > 0) {
+                    window.enrichAllOnPage();
+                } else if (batchPageTotal > 0) {
+                    scheduleAutoLoopReloadIfFinished();
+                }
+            }
+        }
+    };
+
     function updateEnrichPageButtons() {
         const pageBtns = document.querySelectorAll('.btn-enrich-page');
+        syncAutoLoopToggleUI();
         if (!pageBtns.length) return;
         const remainingCards = getUnenrichedCardButtons();
         const reviewCards = getReviewCardButtons();
@@ -5684,7 +6159,9 @@ const initCatalogSearch = () => {
                 b.style.background = 'rgba(74,222,128,0.18)';
                 b.style.borderColor = 'rgba(74,222,128,0.5)';
                 b.style.color = '#4ade80';
-                b.innerHTML = `<i class="fa-solid fa-check-double"></i> Page Enriched (${batchPageDone}/${batchPageTotal})`;
+                b.innerHTML = isAutoLoopEnrichEnabled()
+                    ? `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Auto-Loop: Refreshing (${batchPageDone}/${batchPageTotal})...`
+                    : `<i class="fa-solid fa-check-double"></i> Page Enriched (${batchPageDone}/${batchPageTotal})`;
             } else if (remainingCards.length > 0) {
                 b.style.display = 'inline-flex';
                 b.disabled = false;
@@ -5738,6 +6215,9 @@ const initCatalogSearch = () => {
                 }
                 pumpEnrichQueue();
                 updateEnrichPageButtons();
+                if (activeEnrichCount === 0 && enrichQueue.length === 0) {
+                    scheduleAutoLoopReloadIfFinished();
+                }
             });
         }
     }
@@ -5782,10 +6262,16 @@ const initCatalogSearch = () => {
         }
 
         const optAiDescNoMatch = document.getElementById('opt-ai-desc-no-match');
+        const optAiMagToc = document.getElementById('opt-ai-mag-toc');
+        const anyMagTocChecked = Boolean(
+            (optAiMagToc && optAiMagToc.checked)
+            || Array.from(document.querySelectorAll('.chk-ai-mag-toc')).some(el => el.checked)
+        );
         const payload = {
             force: Boolean(force),
             re_enrich: Boolean(reEnrich),
             ai_describe_no_match: Boolean(optAiDescNoMatch && optAiDescNoMatch.checked),
+            extract_toc_ai: anyMagTocChecked,
         };
         if (fileId) payload.file_id = fileId;
         else if (itemId) {
@@ -5861,12 +6347,13 @@ const initCatalogSearch = () => {
                 try {
                     return JSON.parse(rawText);
                 } catch (parseErr) {
-                    if (resp.status === 502 || resp.status === 504 || resp.status === 524) {
+                    if (resp.status === 500 || resp.status === 502 || resp.status === 503 || resp.status === 504 || resp.status === 524) {
                         const recovered = await checkIfAlreadyEnrichedOnBackend();
                         if (recovered) return recovered;
                     }
-                    if (attempt < 2 && (resp.status >= 500 || resp.status === 0)) {
-                        await new Promise(res => setTimeout(res, 1500));
+                    const maxAttempts = isAutoLoopEnrichEnabled() ? 4 : 2;
+                    if (attempt < maxAttempts && (resp.status >= 500 || resp.status === 0)) {
+                        await new Promise(res => setTimeout(res, attempt * 2500));
                         return doFetchEnrich(attempt + 1);
                     }
                     throw new Error(`Server returned HTTP ${resp.status}`);
@@ -5876,8 +6363,9 @@ const initCatalogSearch = () => {
                 if (fetchErr && fetchErr.name === 'AbortError') throw fetchErr;
                 const recovered = await checkIfAlreadyEnrichedOnBackend();
                 if (recovered) return recovered;
-                if (attempt < 2) {
-                    await new Promise(res => setTimeout(res, 1500));
+                const maxAttempts = isAutoLoopEnrichEnabled() ? 4 : 2;
+                if (attempt < maxAttempts) {
+                    await new Promise(res => setTimeout(res, attempt * 2500));
                     return doFetchEnrich(attempt + 1);
                 }
                 throw fetchErr;
@@ -5891,7 +6379,7 @@ const initCatalogSearch = () => {
                     reBtn.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> Re-Enrich`;
                 }
                 if (data.ok && data.moved_to_tomags) {
-                    const targetId = data.item_id || itemId;
+                    const targetId = itemId || data.requested_item_id || data.item_id;
                     transitionCardEnrichBucket(targetId, 'tomags', wasInReview ? 'needs_review' : 'needs_enriching');
                     adjustTomagsCounter(1);
                     setCardMovedToMagsState(targetId, data.file_id || '', data.moved_files || [], data.message, data);
@@ -5924,6 +6412,37 @@ const initCatalogSearch = () => {
                         errBanner.innerHTML = '';
                     }
                     applyCardMetadataUpdate(targetId, data, updateModal);
+
+                    // If enriching this item also merged duplicate CatalogItems that are rendered on the current page,
+                    // immediately mark those sibling cards as Enriched and remove them from the pending enrichQueue!
+                    if (Array.isArray(data.merged_item_ids) && data.merged_item_ids.length > 0) {
+                        data.merged_item_ids.forEach(mId => {
+                            if (!mId || mId === targetId) return;
+                            for (let qi = enrichQueue.length - 1; qi >= 0; qi--) {
+                                if (enrichQueue[qi] && enrichQueue[qi].itemId === mId) {
+                                    enrichQueue.splice(qi, 1);
+                                }
+                            }
+                            const mCard = document.getElementById(`card-${mId}`);
+                            if (!mCard) return;
+                            transitionCardEnrichBucket(mId, 'enriched', 'needs_enriching');
+                            const mBtn = mCard.querySelector('.btn-enrich-card');
+                            if (mBtn) {
+                                mBtn.disabled = false;
+                                mBtn._wasInReview = false;
+                                mBtn._reviewData = null;
+                                mBtn.removeAttribute('data-review-json');
+                                mBtn.innerHTML = `<i class="fa-solid fa-check"></i> Enriched (Merged)`;
+                                mBtn.style.background = 'rgba(74,222,128,0.18)';
+                                mBtn.style.borderColor = 'rgba(74,222,128,0.5)';
+                                mBtn.style.color = '#4ade80';
+                                mBtn.setAttribute('data-force', 'true');
+                            }
+                            const mReBtn = mCard.querySelector('.btn-reenrich-card');
+                            if (mReBtn) mReBtn.style.display = 'none';
+                            applyCardMetadataUpdate(mId, data, false);
+                        });
+                    }
                 } else if (data.status === 'NEEDS_REVIEW' && !force) {
                     const targetId = itemId || data.item_id;
                     transitionCardEnrichBucket(targetId, 'needs_review', wasInReview ? 'needs_review' : 'needs_enriching');
@@ -6044,14 +6563,36 @@ const initCatalogSearch = () => {
                 }
                 if (err && err.name === 'AbortError') return;
                 btn.disabled = false;
-                delete btn.dataset.batchTouched;
+                const retryCnt = parseInt(btn.dataset.autoLoopRetries || '0', 10) + 1;
+                btn.dataset.autoLoopRetries = String(retryCnt);
+                // During Auto-Loop, retry a transient connection drop once per card; if it still fails,
+                // keep batchTouched='true' so Auto-Loop can advance to the next page instead of stalling on one error card.
+                if (!isAutoLoopEnrichEnabled() || retryCnt < 2) {
+                    delete btn.dataset.batchTouched;
+                }
                 btn.innerHTML = `<i class="fa-solid fa-rotate-right"></i> Retry Enrich`;
                 btn.title = `Temporary connection error (${err.message || 'server busy'}) — Click to retry`;
                 console.error('Error during on-demand enrichment:', err);
             });
     }
 
+    installAutoLoopErrorPageRecovery();
     updateEnrichPageButtons();
+    if (isAutoLoopEnrichEnabled()) {
+        const totalCards = document.querySelectorAll('article.media-card').length;
+        const initRemaining = getUnenrichedCardButtons();
+        const initReview = getReviewCardButtons();
+        if (totalCards > 0 && (initRemaining.length > 0 || initReview.length > 0)) {
+            setTimeout(() => {
+                if (isAutoLoopEnrichEnabled() && (activeEnrichCount + enrichQueue.length) === 0) {
+                    window.enrichAllOnPage();
+                }
+            }, 650);
+        } else {
+            // 0 results on page or 0 enrichable items remaining — automatically stop Auto-Loop
+            stopAutoLoopWithZeroMessage(totalCards === 0 ? '0 Results — Auto-Loop Stopped' : '0 Remaining — Auto-Loop Done');
+        }
+    }
 
     // Helper functions
     function escapeHtml(str) {
