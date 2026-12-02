@@ -13,25 +13,27 @@ MONTHS_PATTERN = (
 
 DATE_PATTERNS = [
     # DD Month YYYY or DD_Month_YYYY or DD.Month.YYYY
-    (re.compile(rf'(?<![a-zA-Z0-9])(0?[1-9]|[12]\d|3[01])[-_\s\.]+({MONTHS_PATTERN})[-_\s\.]+(19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "dd-month-yyyy"),
+    (re.compile(rf'(?<![a-zA-Z0-9])(0?[1-9]|[12]\d|3[01])[-_\s\.]+({MONTHS_PATTERN})[-_\s\.]+(18\d\d|19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "dd-month-yyyy"),
     # Month DD YYYY or Month_DD_YYYY or Month.DD.YYYY
-    (re.compile(rf'(?<![a-zA-Z0-9])({MONTHS_PATTERN})[-_\s\.,]+(0?[1-9]|[12]\d|3[01])[-_\s\.,]+(19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "month-dd-yyyy"),
+    (re.compile(rf'(?<![a-zA-Z0-9])({MONTHS_PATTERN})[-_\s\.,]+(0?[1-9]|[12]\d|3[01])[-_\s\.,]+(18\d\d|19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "month-dd-yyyy"),
     # YYYY-MM-DD or YYYY_MM_DD or YYYY.MM.DD or YYYYMMDD
-    (re.compile(r'(?<![a-zA-Z0-9])(19\d\d|20\d\d)[-_\.]?(0[1-9]|1[0-2])[-_\.]?(0[1-9]|[12]\d|3[01])(?![0-9])', re.IGNORECASE), "yyyy-mm-dd"),
+    (re.compile(r'(?<![a-zA-Z0-9])(18\d\d|19\d\d|20\d\d)[-_\.]?(0[1-9]|1[0-2])[-_\.]?(0[1-9]|[12]\d|3[01])(?![0-9])', re.IGNORECASE), "yyyy-mm-dd"),
     # DD-MM-YYYY or DD_MM_YYYY or DD.MM.YYYY
-    (re.compile(r'(?<![a-zA-Z0-9])(0[1-9]|[12]\d|3[01])[-_\.](0[1-9]|1[0-2])[-_\.](19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "dd-mm-yyyy"),
+    (re.compile(r'(?<![a-zA-Z0-9])(0[1-9]|[12]\d|3[01])[-_\.](0[1-9]|1[0-2])[-_\.](18\d\d|19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "dd-mm-yyyy"),
     # YYYY-MM or YYYY_MM or YYYY.MM or YYYY - MM or YYYY MM
-    (re.compile(r'(?<![a-zA-Z0-9])(19\d\d|20\d\d)(?:\s*[-_\.]\s*|\s+)(0?[1-9]|1[0-2])(?![a-zA-Z0-9])', re.IGNORECASE), "yyyy-mm"),
+    (re.compile(r'(?<![a-zA-Z0-9])(18\d\d|19\d\d|20\d\d)(?:\s*[-_\.]\s*|\s+)(0?[1-9]|1[0-2])(?![a-zA-Z0-9])', re.IGNORECASE), "yyyy-mm"),
     # MM-YYYY or MM_YYYY or MM.YYYY or MM YYYY or - MM YYYY
-    (re.compile(r'(?<![a-zA-Z0-9])(0?[1-9]|1[0-2])(?:\s*[-_\.]\s*|\s+)(19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "mm-yyyy"),
+    (re.compile(r'(?<![a-zA-Z0-9])(0?[1-9]|1[0-2])(?:\s*[-_\.]\s*|\s+)(18\d\d|19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "mm-yyyy"),
+    # Double-Month YYYY (e.g. January February 2027, Jan-Feb 2027, Nov/Dec 2026)
+    (re.compile(rf'(?<![a-zA-Z0-9])({MONTHS_PATTERN})[-_\s\./,]+({MONTHS_PATTERN})[-_\s\.,]+(18\d\d|19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "month2-yyyy"),
     # Month YYYY or Month_YYYY or Month.YYYY
-    (re.compile(rf'(?<![a-zA-Z0-9])({MONTHS_PATTERN})[-_\s\.]+(19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "month-yyyy"),
+    (re.compile(rf'(?<![a-zA-Z0-9])({MONTHS_PATTERN})[-_\s\.]+(18\d\d|19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "month-yyyy"),
     # YYYY Month or YYYY_Month or YYYY.Month
-    (re.compile(rf'(?<![a-zA-Z0-9])(19\d\d|20\d\d)[-_\s\.]+({MONTHS_PATTERN})(?![a-zA-Z0-9])', re.IGNORECASE), "yyyy-month"),
+    (re.compile(rf'(?<![a-zA-Z0-9])(18\d\d|19\d\d|20\d\d)[-_\s\.]+({MONTHS_PATTERN})(?![a-zA-Z0-9])', re.IGNORECASE), "yyyy-month"),
     # Month YY (2-digit year after month name, e.g. Dec_06, Feb-07)
     (re.compile(rf'(?<![a-zA-Z0-9])({MONTHS_PATTERN})[-_\s\.]+(\d{{2}})(?![a-zA-Z0-9])', re.IGNORECASE), "month-yy"),
     # YYYY (Single Year)
-    (re.compile(r'(?<![a-zA-Z0-9])(19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "yyyy")
+    (re.compile(r'(?<![a-zA-Z0-9])(18\d\d|19\d\d|20\d\d)(?![a-zA-Z0-9])', re.IGNORECASE), "yyyy")
 ]
 
 
@@ -77,8 +79,9 @@ def clean_title(title: str) -> str:
     for jp in junk_patterns:
         title = re.sub(jp, '', title, flags=re.IGNORECASE)
 
-    # Strip trailing standalone issue words or 2-digit issue numbers (except known titles like INFO 64 / Commodore 64 / 2600)
-    title = re.sub(r'\s+\b(?:no|nr|issue|iss|vol|volume|heft|ausgabe)\b\s*#?\d*\s*$', '', title, flags=re.IGNORECASE)
+    # Strip trailing standalone month names and/or issue designators (e.g. 'Issue 204, January')
+    title = re.sub(rf'(?:[\s,]+{MONTHS_PATTERN})+\s*$', '', title, flags=re.IGNORECASE)
+    title = re.sub(r'[\s,]+\b(?:no|nr|issue|iss|vol|volume|heft|ausgabe)\b\s*#?\d*\s*$', '', title, flags=re.IGNORECASE)
     if not re.search(r'\b(?:info|commodore|atari|amiga|nintendo)\s+64$', title, re.IGNORECASE):
         title = re.sub(r'\s+(?:0[1-9]|1[0-2]|#\d+|\d{3})\s*$', '', title)
         
@@ -109,7 +112,7 @@ def parse_filename(filename: str) -> Tuple[Optional[str], Optional[int]]:
             # Determine which group is the year based on pattern type
             if pat_type in ("yyyy-mm-dd", "yyyy-mm", "yyyy-month", "yyyy"):
                 year_val = int(match.group(1))
-            elif pat_type in ("dd-mm-yyyy", "dd-month-yyyy", "month-dd-yyyy"):
+            elif pat_type in ("dd-mm-yyyy", "dd-month-yyyy", "month-dd-yyyy", "month2-yyyy"):
                 year_val = int(match.group(3))
             elif pat_type in ("mm-yyyy", "month-yyyy"):
                 year_val = int(match.group(2))
@@ -118,7 +121,7 @@ def parse_filename(filename: str) -> Tuple[Optional[str], Optional[int]]:
             else:
                 continue
                 
-            if not (1900 <= year_val <= 2099):
+            if not (1800 <= year_val <= 2099):
                 continue
                 
             # Extract title from the parts around the match

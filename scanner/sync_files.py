@@ -28,12 +28,9 @@ def process_file_metadata(args):
         return abspath, None, str(e)
 
 
-def process_drop_folders_with_orgperiodicals(epubmeta_config=None, server_url=None, api_token=None):
+def process_tobooks_drop_folder():
     """
-    Pre-Stage 0: Automatically organize incoming periodicals from `/toMags` into `/periodicals`
-    (or `/xAdult` when classified as 'Adult Periodicals'), `/xtoAdult` into `/xAdult`,
-    and incoming books from `/toBooks` into `/books/<Category>/<Shard>/`.
-    Immediately syncs newly organized `/toBooks` files to the catalog server so they appear in Recently Added right away.
+    Priority 1 Pre-Stage: Automatically organize incoming books from `/toBooks` into `/books/<Category>/<Shard>/`.
     """
     try:
         from pathlib import Path
@@ -47,23 +44,19 @@ def process_drop_folders_with_orgperiodicals(epubmeta_config=None, server_url=No
                 for r in tb_res:
                     if r.get('ok'):
                         print(f"  [OrgBooks] {r.get('status_msg')}", flush=True)
-                        dest_p = r.get('target_path')
-                        if dest_p and Path(dest_p).exists() and server_url and api_token:
-                            try:
-                                os.utime(str(dest_p), None)
-                                abspath = os.path.abspath(str(dest_p))
-                                stat = os.stat(abspath)
-                                meta = extract_metadata(abspath, item_type='BOOK')
-                                meta['item_type'] = 'BOOK'
-                                if send_to_server(server_url, api_token, meta):
-                                    update_cached_state(abspath, str(stat.st_mtime), stat.st_size, meta.get('file_hash'))
-                            except Exception as sync_err:
-                                print(f"  [OrgBooks] Immediate sync warning for {dest_p}: {sync_err}", flush=True)
                     else:
                         print(f"  [OrgBooks] Error: {r.get('error')}", flush=True)
     except Exception as e_tb:
-        print(f"Warning: Pre-Stage 0 OrgBooks check failed: {e_tb}", flush=True)
+        print(f"Warning: OrgBooks check failed: {e_tb}", flush=True)
 
+
+def process_periodicals_drop_folder(drop_path_str='/toMags', force_adult=False, epubmeta_config=None, server_url=None, api_token=None):
+    """
+    Priority 2/3 Pre-Stage: Organize incoming periodicals from `/toMags` into `/periodicals`
+    (or `/xtoAdult` into `/xAdult` when `force_adult=True`), and immediately sync newly
+    moved files to BookDB so daily periodicals don't wait behind multi-hour `/books` runs.
+    """
+    organized_targets = []
     try:
         from pathlib import Path
         from orgperiodicals.crawler import find_files
@@ -74,33 +67,72 @@ def process_drop_folders_with_orgperiodicals(epubmeta_config=None, server_url=No
         periodicals_dir = Path('/periodicals')
         adult_dir = Path('/xAdult')
 
-        for drop_path_str, force_adult in [('/toMags', False), ('/xtoAdult', True)]:
-            drop_dir = Path(drop_path_str)
-            if not drop_dir.exists() or not drop_dir.is_dir():
-                continue
-            files = list(find_files(drop_dir, max_depth=3))
-            if not files:
-                continue
-            print(f"\n[OrgPeriodicals] Organizing {len(files)} incoming file(s) from {drop_dir}...", flush=True)
-            for fp in files:
-                try:
-                    res = identify_and_organize_periodical(
-                        file_path=fp,
-                        periodicals_dir=periodicals_dir if periodicals_dir.exists() else None,
-                        adult_dir=adult_dir if adult_dir.exists() else None,
-                        gemini_key=gemini_key,
-                        move_file=True,
-                        force_adult=force_adult,
-                    )
-                    print(f"  [OrgPeriodicals] {res.get('status_msg')}", flush=True)
-                except Exception as f_err:
-                    print(f"  [OrgPeriodicals] Error organizing {fp.name}: {f_err}", flush=True)
+        drop_dir = Path(drop_path_str)
+        if not drop_dir.exists() or not drop_dir.is_dir():
+            return organized_targets
+        files = list(find_files(drop_dir, max_depth=3))
+        if not files:
+            return organized_targets
+        moved_old_paths = []
+        print(f"\n[OrgPeriodicals] Organizing {len(files)} incoming file(s) from {drop_dir}...", flush=True)
+        for fp in files:
+            old_abspath = os.path.abspath(str(fp))
             try:
-                clean_empty_dirs(drop_dir, periodicals_dir)
-            except Exception:
-                pass
+                res = identify_and_organize_periodical(
+                    file_path=fp,
+                    periodicals_dir=periodicals_dir if periodicals_dir.exists() else None,
+                    adult_dir=adult_dir if adult_dir.exists() else None,
+                    gemini_key=gemini_key,
+                    move_file=True,
+                    force_adult=force_adult,
+                )
+                status_msg = str(res.get('status_msg') or '')
+                print(f"  [OrgPeriodicals] {status_msg}", flush=True)
+                target_path = res.get('target_path')
+                if target_path and status_msg.startswith('SUCCESS:') and Path(target_path).exists():
+                    new_abspath = os.path.abspath(str(target_path))
+                    organized_targets.append(new_abspath)
+                    if old_abspath != new_abspath and not os.path.exists(old_abspath):
+                        moved_old_paths.append(old_abspath)
+            except Exception as f_err:
+                print(f"  [OrgPeriodicals] Error organizing {fp.name}: {f_err}", flush=True)
+        try:
+            clean_empty_dirs(drop_dir, adult_dir if force_adult else periodicals_dir)
+        except Exception:
+            pass
+
+        if organized_targets and server_url and api_token:
+            init_local_db()
+            synced_batch = []
+            print(f"[OrgPeriodicals] Immediately syncing {len(organized_targets)} organized periodical(s) to BookDB...", flush=True)
+            for abspath in organized_targets:
+                try:
+                    st = os.stat(abspath)
+                    modified_at = str(st.st_mtime)
+                    size = st.st_size
+                    _, meta, err = process_file_metadata((abspath, 'MAGAZINE'))
+                    if err or not meta:
+                        print(f"  [OrgPeriodicals] Metadata warning for {os.path.basename(abspath)}: {err}", flush=True)
+                        continue
+                    if send_to_server(server_url, api_token, meta):
+                        synced_batch.append((abspath, modified_at, size, meta.get('file_hash')))
+                except Exception as s_err:
+                    print(f"  [OrgPeriodicals] Immediate sync warning for {os.path.basename(abspath)}: {s_err}", flush=True)
+            if synced_batch:
+                update_cached_states_batch(synced_batch)
+            if moved_old_paths:
+                if send_deleted_paths_to_server(server_url, api_token, moved_old_paths):
+                    remove_cached_states_batch(moved_old_paths)
     except Exception as e:
-        print(f"Warning: Pre-Stage 0 OrgPeriodicals check failed: {e}", flush=True)
+        print(f"Warning: OrgPeriodicals check failed for {drop_path_str}: {e}", flush=True)
+    return organized_targets
+
+
+def process_drop_folders_with_orgperiodicals(epubmeta_config=None, server_url=None, api_token=None):
+    """Execute Books -> Magazines -> Adult drop folders and immediately sync organized periodicals."""
+    process_tobooks_drop_folder()
+    process_periodicals_drop_folder('/toMags', force_adult=False, epubmeta_config=epubmeta_config, server_url=server_url, api_token=api_token)
+    process_periodicals_drop_folder('/xtoAdult', force_adult=True, epubmeta_config=epubmeta_config, server_url=server_url, api_token=api_token)
 
 
 def upload_file_metadata(args):
@@ -132,7 +164,7 @@ def init_local_db():
 
 
 def load_all_cached_states(directory=None):
-    """Load cached file states for `directory` into a compact tuple dictionary `(modified_at, size, hash)`."""
+    """Load cached file states for `directory` into a compact tuple dictionary `(modified_at, size)`."""
     cache = {}
     try:
         conn = _connect_db()
@@ -141,18 +173,18 @@ def load_all_cached_states(directory=None):
             norm_dir = os.path.abspath(directory)
             dir_prefix = norm_dir if norm_dir.endswith(os.sep) else norm_dir + os.sep
             cursor.execute(
-                'SELECT filepath, modified_at, size, hash FROM file_states '
+                'SELECT filepath, modified_at, size FROM file_states '
                 'WHERE filepath LIKE ? OR filepath = ?',
                 (dir_prefix + '%', norm_dir)
             )
         else:
-            cursor.execute('SELECT filepath, modified_at, size, hash FROM file_states')
+            cursor.execute('SELECT filepath, modified_at, size FROM file_states')
         while True:
             rows = cursor.fetchmany(50000)
             if not rows:
                 break
             for row in rows:
-                cache[row[0]] = (row[1], row[2], row[3])
+                cache[row[0]] = (row[1], row[2])
         cursor.close()
         conn.close()
     except Exception as e:
@@ -312,7 +344,7 @@ def scan_directory(
 
     # 1. Load cached file states first and stream os.walk directly (avoiding a 1.48M-item scan_items list)
     files_to_parse = []  # list of (abspath, modified_at, size, name)
-    unchanged_for_enrich = []  # list of (abspath, cached_hash) only for enrich_allowed_exts
+    unchanged_for_enrich = []  # list of abspath strings only for enrich_allowed_exts
     cache = load_all_cached_states(directory)
 
     def _inspect_entry(abspath: str, name: str):
@@ -334,7 +366,7 @@ def scan_directory(
             if is_unchanged:
                 skipped_files += 1
                 if want_enrich and os.path.splitext(abspath)[1].lower() in enrich_allowed_exts:
-                    unchanged_for_enrich.append((abspath, cached[2]))
+                    unchanged_for_enrich.append(abspath)
                 return
 
             files_to_parse.append((abspath, modified_at, size, name))
@@ -342,15 +374,24 @@ def scan_directory(
             print(f"  Error reading stats for {name}: {e}")
             failed_files += 1
 
+    dirs_walked_count = 0
     if item_type == 'AUDIOBOOK':
+        dirs_walked_count = 1
+        print(f"  Walking directory: {directory} [dirs_walked={dirs_walked_count}]", flush=True)
         for name in os.listdir(directory):
             path = os.path.join(directory, name)
             if os.path.isdir(path):
                 _inspect_entry(os.path.abspath(path), name)
     else:
         for root, dirs, files in os.walk(directory):
-            dirs[:] = [d for d in dirs if d.lower() not in excluded_dirs and not d.startswith('._')]
-            print(f"  Walking directory: {root}", flush=True)
+            # Prioritize pure book folders ahead of magazine-like subfolders inside /books
+            dirs[:] = sorted(
+                [d for d in dirs if d.lower() not in excluded_dirs and not d.startswith('._')],
+                key=lambda d: (1 if ('mag' in d.lower() or 'periodical' in d.lower()) else 0, d.lower()),
+            )
+            dirs_walked_count += 1
+            if dirs_walked_count <= 5 or root.count('/') <= 2 or dirs_walked_count % 100 == 0:
+                print(f"  Walking directory: {root} [dirs_walked={dirs_walked_count}]", flush=True)
             if not recursive:
                 dirs.clear()
             for file in files:
@@ -361,6 +402,7 @@ def scan_directory(
                     continue
                 filepath = os.path.join(root, file)
                 _inspect_entry(os.path.abspath(filepath), file)
+        print(f"  Finished walking {directory} [dirs_walked={dirs_walked_count}] (discovered {total_files} files)", flush=True)
 
     # Compute deleted paths now from remaining cache entries and free 1.48M-entry cache BEFORE EnrichmentSession loads
     norm_dir = os.path.abspath(directory)
@@ -378,6 +420,7 @@ def scan_directory(
     enrich_session = None
     new_enrich_candidates = []
     backfill_enrich_candidates = []
+    total_backfill_eligible = 0
     if want_enrich:
         try:
             from epubmeta.scanner_integration import EnrichmentSession
@@ -388,12 +431,15 @@ def scan_directory(
                 epubmeta_config=epubmeta_config,
                 calibre_libraries=calibre_libraries,
             )
+            max_keep_backfill = max((enrich_session.max_files or 4000) * 4, 16000)
             for abspath, _, _, _ in files_to_parse:
                 if enrich_session.is_eligible_for_enrichment(abspath, cached_hash=None, force=force):
                     new_enrich_candidates.append(abspath)
-            for abspath, cached_hash in unchanged_for_enrich:
-                if enrich_session.is_eligible_for_enrichment(abspath, cached_hash=cached_hash, force=False):
-                    backfill_enrich_candidates.append(abspath)
+            for abspath in unchanged_for_enrich:
+                if enrich_session.is_eligible_for_enrichment(abspath, cached_hash=None, force=False):
+                    total_backfill_eligible += 1
+                    if len(backfill_enrich_candidates) < max_keep_backfill:
+                        backfill_enrich_candidates.append(abspath)
         except Exception as em_err:
             print(f"Warning: Could not initialize epubmeta enrichment session: {em_err}", flush=True)
             enrich_session = None
@@ -414,6 +460,7 @@ def scan_directory(
             new_candidates=new_enrich_candidates,
             backfill_candidates=backfill_enrich_candidates,
             scan_root=directory,
+            total_backfill_eligible=total_backfill_eligible,
         )
         enriched_synced_set = enrich_res.get("enriched_synced_paths", set())
         quarantined_paths = enrich_res.get("quarantined_paths", [])
@@ -595,8 +642,34 @@ if __name__ == '__main__':
         with ScannerLock(lock_file):
             print(f"Connecting to central server: {server_url}")
 
+            # Strictly prioritize scan folders: 1. Books (/books) -> 2. Magazines (/periodicals) -> 3. Adult (/xAdult) -> 4. Audiobooks
+            def _folder_priority_key(f_cfg):
+                p_str = str(f_cfg.get('path') or '').lower()
+                f_type = str(f_cfg.get('type') or 'BOOK').upper()
+                if f_type == 'BOOK' and 'adult' not in p_str:
+                    return 0
+                if f_type == 'MAGAZINE' and 'adult' not in p_str and 'xadult' not in p_str:
+                    return 1
+                if 'adult' in p_str or 'xadult' in p_str:
+                    return 2
+                return 3
+
+            folders_to_scan = sorted(folders_to_scan, key=_folder_priority_key)
+            did_tobooks = False
+
+            # Pre-stage all fast drop folders (`/toBooks`, `/toMags`, `/xtoAdult`) up front so daily
+            # newspapers/magazines are organized & synced immediately instead of waiting behind `/books` AI batches.
             if not args.dir:
-                process_drop_folders_with_orgperiodicals(epubmeta_config, server_url=server_url, api_token=api_token)
+                process_tobooks_drop_folder()
+                did_tobooks = True
+                process_periodicals_drop_folder(
+                    '/toMags', force_adult=False, epubmeta_config=epubmeta_config,
+                    server_url=server_url, api_token=api_token,
+                )
+                process_periodicals_drop_folder(
+                    '/xtoAdult', force_adult=True, epubmeta_config=epubmeta_config,
+                    server_url=server_url, api_token=api_token,
+                )
 
             total_dis = 0
             total_sync = 0
@@ -611,6 +684,23 @@ if __name__ == '__main__':
 
                 if not path:
                     continue
+
+                # Also re-check corresponding drop folder right before scanning its target library tier
+                if not args.dir:
+                    p_low = str(path).lower()
+                    if item_type == 'BOOK' and not did_tobooks:
+                        process_tobooks_drop_folder()
+                        did_tobooks = True
+                    elif item_type == 'MAGAZINE' and 'adult' not in p_low:
+                        process_periodicals_drop_folder(
+                            '/toMags', force_adult=False, epubmeta_config=epubmeta_config,
+                            server_url=server_url, api_token=api_token,
+                        )
+                    elif ('adult' in p_low or 'xadult' in p_low):
+                        process_periodicals_drop_folder(
+                            '/xtoAdult', force_adult=True, epubmeta_config=epubmeta_config,
+                            server_url=server_url, api_token=api_token,
+                        )
 
                 if not os.path.exists(path):
                     print(f"Error: Directory path does not exist: {path}. Skipping.")

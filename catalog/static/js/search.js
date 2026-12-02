@@ -1,3 +1,339 @@
+// ============================================================================
+// Background-Tab Unthrottled Timer (Web Worker) + Chromium WebRTC Media Keep-Awake
+// Prevents Chrome/Edge from throttling `setTimeout` (1/min) or freezing/discarding
+// unselected HTTP/HTTPS tabs while Auto-Loop Enrich or Batch Polling is active.
+// ============================================================================
+(function initBackgroundLoopScheduler() {
+    let _worker = null;
+    let _nextId = 1;
+    const _callbacks = new Map();
+    const _fallbackIds = new Map();
+
+    function _fireCallbackOnce(id) {
+        const fn = _callbacks.get(id);
+        const fb = _fallbackIds.get(id);
+        if (fb !== undefined) {
+            window.clearTimeout(fb);
+            _fallbackIds.delete(id);
+        }
+        if (_worker) {
+            try { _worker.postMessage({ cmd: 'clear', id }); } catch (_) { }
+        }
+        if (fn) {
+            _callbacks.delete(id);
+            try { fn(); } catch (err) { console.error('BgTimer callback error:', err); }
+        }
+    }
+
+    function _initWorker() {
+        if (_worker) return;
+        try {
+            const workerCode = [
+                "const timers = new Map();",
+                "self.onmessage = function(e) {",
+                "  const d = e.data || {};",
+                "  if (d.cmd === 'set') {",
+                "    const tid = setTimeout(function() {",
+                "      timers.delete(d.id);",
+                "      self.postMessage({ id: d.id });",
+                "    }, Math.max(0, Number(d.ms) || 0));",
+                "    timers.set(d.id, tid);",
+                "  } else if (d.cmd === 'clear') {",
+                "    const tid = timers.get(d.id);",
+                "    if (tid !== undefined) { clearTimeout(tid); timers.delete(d.id); }",
+                "  }",
+                "};"
+            ].join("\n");
+            const blob = new Blob([workerCode], { type: 'application/javascript' });
+            const blobUrl = URL.createObjectURL(blob);
+            _worker = new Worker(blobUrl);
+            _worker.onmessage = function (e) {
+                const id = e.data && e.data.id;
+                if (id) _fireCallbackOnce(id);
+            };
+            _worker.onerror = function () { _worker = null; };
+        } catch (_) {
+            _worker = null;
+        }
+    }
+    _initWorker();
+
+    window.mylibrarySetBgTimeout = function (fn, delayMs) {
+        const id = _nextId++;
+        const ms = Math.max(0, Number(delayMs) || 0);
+        _callbacks.set(id, fn);
+        if (!_worker) _initWorker();
+        if (_worker) {
+            try { _worker.postMessage({ cmd: 'set', id, ms }); } catch (_) { }
+        }
+        // Always arm a native fallback timer alongside the Blob Worker:
+        // If a tab is reloaded in the background without being selected, Chrome defers booting Dedicated Workers
+        // until first focus — the native timer still fires, and once in background the Worker beats 1-min throttling!
+        const nativeId = window.setTimeout(function () {
+            _fireCallbackOnce(id);
+        }, _worker ? (ms + 80) : ms);
+        _fallbackIds.set(id, nativeId);
+        return id;
+    };
+
+    window.mylibraryClearBgTimeout = function (id) {
+        if (!id) return;
+        _callbacks.delete(id);
+        if (_worker) {
+            try { _worker.postMessage({ cmd: 'clear', id }); } catch (_) { }
+        }
+        if (_fallbackIds.has(id)) {
+            window.clearTimeout(_fallbackIds.get(id));
+            _fallbackIds.delete(id);
+        }
+    };
+
+    const _heldLocks = new Map();
+    let _rtcGeneration = 0;
+    let _rtcPc1 = null;
+    let _rtcPc2 = null;
+    let _rtcChannel = null;
+    let _rtcCanvas = null;
+    let _rtcCanvasCtx = null;
+    let _rtcStream = null;
+    let _rtcVideoSink = null;
+    let _rtcPingId = null;
+    let _rtcReconnectId = null;
+    let _rtcFrameFlip = false;
+
+    function _teardownWebRtcLoopback() {
+        _rtcGeneration++;
+        if (_rtcPingId) {
+            window.mylibraryClearBgTimeout(_rtcPingId);
+            _rtcPingId = null;
+        }
+        if (_rtcReconnectId) {
+            window.mylibraryClearBgTimeout(_rtcReconnectId);
+            _rtcReconnectId = null;
+        }
+        try { if (_rtcChannel) _rtcChannel.close(); } catch (_) { }
+        try {
+            if (_rtcStream) {
+                _rtcStream.getTracks().forEach(t => { try { t.stop(); } catch (_) { } });
+            }
+        } catch (_) { }
+        try { if (_rtcVideoSink) { _rtcVideoSink.pause(); _rtcVideoSink.srcObject = null; } } catch (_) { }
+        try { if (_rtcPc1) _rtcPc1.close(); } catch (_) { }
+        try { if (_rtcPc2) _rtcPc2.close(); } catch (_) { }
+        _rtcChannel = null;
+        _rtcStream = null;
+        _rtcCanvas = null;
+        _rtcCanvasCtx = null;
+        _rtcPc1 = null;
+        _rtcPc2 = null;
+    }
+
+    function _scheduleWebRtcReconnect() {
+        if (_heldLocks.size === 0 || _rtcReconnectId) return;
+        _teardownWebRtcLoopback();
+        _rtcReconnectId = window.mylibrarySetBgTimeout(() => {
+            _rtcReconnectId = null;
+            if (_heldLocks.size > 0) {
+                _ensureWebRtcLoopback(true);
+            }
+        }, 1200);
+    }
+
+    function _ensureWebRtcLoopback(shouldRun) {
+        if (!shouldRun) {
+            _teardownWebRtcLoopback();
+            return;
+        }
+        if (_rtcPc1 || typeof RTCPeerConnection === 'undefined') return;
+
+        const gen = ++_rtcGeneration;
+        try {
+            // Offscreen 2x2 canvas -> live 1fps MediaStreamTrack (works on insecure HTTP without user gesture or audio icon!)
+            const canvas = document.createElement('canvas');
+            canvas.width = 2;
+            canvas.height = 2;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+                ctx.fillStyle = '#010203';
+                ctx.fillRect(0, 0, 2, 2);
+            }
+            _rtcCanvas = canvas;
+            _rtcCanvasCtx = ctx;
+            // captureStream(0) + manual requestFrame() pushes RTP frames even when a tab loaded hidden (no compositor paint needed!)
+            const stream = (typeof canvas.captureStream === 'function') ? canvas.captureStream(0) : null;
+            _rtcStream = stream;
+            if (stream) {
+                const initVt = stream.getVideoTracks()[0];
+                if (initVt && typeof initVt.requestFrame === 'function') {
+                    try { initVt.requestFrame(); } catch (_) { }
+                }
+            }
+
+            const pc1 = new RTCPeerConnection();
+            const pc2 = new RTCPeerConnection();
+            _rtcPc1 = pc1;
+            _rtcPc2 = pc2;
+
+            if (stream) {
+                stream.getTracks().forEach(track => {
+                    try { pc1.addTrack(track, stream); } catch (_) { }
+                });
+            }
+
+            pc2.ontrack = e => {
+                if (gen !== _rtcGeneration) return;
+                try {
+                    const remoteStream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+                    if (!_rtcVideoSink) {
+                        const v = document.createElement('video');
+                        v.muted = true;
+                        v.playsInline = true;
+                        v.setAttribute('muted', '');
+                        v.setAttribute('playsinline', '');
+                        v.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-99px;top:-99px;';
+                        if (document.body) document.body.appendChild(v);
+                        _rtcVideoSink = v;
+                    }
+                    _rtcVideoSink.srcObject = remoteStream;
+                    _rtcVideoSink.play().catch(() => { });
+                } catch (_) { }
+            };
+
+            // Queue ICE candidates until setRemoteDescription completes (prevents InvalidStateError dropping candidates!)
+            const pc2PendingIce = [];
+            const pc1PendingIce = [];
+            let pc2HasRemote = false;
+            let pc1HasRemote = false;
+
+            pc1.onicecandidate = e => {
+                if (gen !== _rtcGeneration || !e.candidate) return;
+                if (pc2HasRemote) {
+                    pc2.addIceCandidate(e.candidate).catch(() => { });
+                } else {
+                    pc2PendingIce.push(e.candidate);
+                }
+            };
+            pc2.onicecandidate = e => {
+                if (gen !== _rtcGeneration || !e.candidate) return;
+                if (pc1HasRemote) {
+                    pc1.addIceCandidate(e.candidate).catch(() => { });
+                } else {
+                    pc1PendingIce.push(e.candidate);
+                }
+            };
+
+            pc2.ondatachannel = e => {
+                e.channel.onmessage = () => { };
+            };
+            const ch = pc1.createDataChannel('mylibrary_keepawake');
+            _rtcChannel = ch;
+
+            const onStateChange = () => {
+                if (gen !== _rtcGeneration || _heldLocks.size === 0) return;
+                const st = pc1.connectionState || pc1.iceConnectionState || '';
+                if (st === 'failed' || st === 'closed' || st === 'disconnected') {
+                    _scheduleWebRtcReconnect();
+                }
+            };
+            pc1.onconnectionstatechange = onStateChange;
+            pc1.oniceconnectionstatechange = onStateChange;
+
+            const pingLoop = () => {
+                if (gen !== _rtcGeneration || !_rtcPc1 || _heldLocks.size === 0) return;
+                try {
+                    if (_rtcCanvasCtx) {
+                        _rtcFrameFlip = !_rtcFrameFlip;
+                        _rtcCanvasCtx.fillStyle = _rtcFrameFlip ? '#010203' : '#030201';
+                        _rtcCanvasCtx.fillRect(0, 0, 2, 2);
+                    }
+                    if (_rtcStream) {
+                        const vt = _rtcStream.getVideoTracks()[0];
+                        if (vt && vt.readyState === 'ended') {
+                            _scheduleWebRtcReconnect();
+                            return;
+                        }
+                        if (vt && typeof vt.requestFrame === 'function') {
+                            vt.requestFrame();
+                        }
+                    }
+                    if (_rtcChannel && _rtcChannel.readyState === 'open') {
+                        _rtcChannel.send('1');
+                    }
+                    const st = _rtcPc1.connectionState || _rtcPc1.iceConnectionState || '';
+                    if (st === 'failed' || st === 'closed') {
+                        _scheduleWebRtcReconnect();
+                        return;
+                    }
+                } catch (_) { }
+                _rtcPingId = window.mylibrarySetBgTimeout(pingLoop, 4000);
+            };
+
+            (async () => {
+                try {
+                    const offer = await pc1.createOffer();
+                    if (gen !== _rtcGeneration) return;
+                    await pc1.setLocalDescription(offer);
+                    if (gen !== _rtcGeneration) return;
+                    await pc2.setRemoteDescription(pc1.localDescription);
+                    if (gen !== _rtcGeneration) return;
+                    pc2HasRemote = true;
+                    while (pc2PendingIce.length > 0) {
+                        await pc2.addIceCandidate(pc2PendingIce.shift()).catch(() => { });
+                    }
+                    const answer = await pc2.createAnswer();
+                    if (gen !== _rtcGeneration) return;
+                    await pc2.setLocalDescription(answer);
+                    if (gen !== _rtcGeneration) return;
+                    await pc1.setRemoteDescription(pc2.localDescription);
+                    if (gen !== _rtcGeneration) return;
+                    pc1HasRemote = true;
+                    while (pc1PendingIce.length > 0) {
+                        await pc1.addIceCandidate(pc1PendingIce.shift()).catch(() => { });
+                    }
+                    pingLoop();
+                } catch (_) {
+                    if (gen === _rtcGeneration && _heldLocks.size > 0) {
+                        _scheduleWebRtcReconnect();
+                    }
+                }
+            })();
+        } catch (_) {
+            if (gen === _rtcGeneration && _heldLocks.size > 0) {
+                _scheduleWebRtcReconnect();
+            }
+        }
+    }
+
+    window.mylibrarySetKeepAwake = function (scopeKey, active) {
+        const key = String(scopeKey || 'default');
+        if (active) {
+            if (!_heldLocks.has(key)) {
+                if (navigator && navigator.locks && typeof navigator.locks.request === 'function') {
+                    let releaseFn = null;
+                    const holdPromise = new Promise(resolve => { releaseFn = resolve; });
+                    _heldLocks.set(key, releaseFn);
+                    try {
+                        navigator.locks.request(`mylibrary_keepawake_${key}`, () => holdPromise).catch(() => {
+                            _heldLocks.delete(key);
+                        });
+                    } catch (_) {
+                        _heldLocks.delete(key);
+                    }
+                } else {
+                    _heldLocks.set(key, () => { });
+                }
+            }
+        } else {
+            const releaseFn = _heldLocks.get(key);
+            if (releaseFn) {
+                _heldLocks.delete(key);
+                try { releaseFn(); } catch (_) { }
+            }
+        }
+        _ensureWebRtcLoopback(_heldLocks.size > 0);
+    };
+})();
+
 const initCatalogSearch = () => {
     const BASE_PREFIX = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';
 
@@ -88,6 +424,9 @@ const initCatalogSearch = () => {
                                             low.startsWith('folder:') ||
                                             low.startsWith('tag:') ||
                                             low.startsWith('year:') ||
+                                            low.startsWith('published:') ||
+                                            /^\d{4}\.\.\d{4}$/.test(low) ||
+                                            /^@\d{4}(?:(?:\.\.|-)\d{4})?@$/.test(low) ||
                                             low.startsWith('after:') ||
                                             low.startsWith('before:') ||
                                             low.startsWith('sort:') ||
@@ -913,11 +1252,15 @@ const initCatalogSearch = () => {
     };
 
     if (modalOverlay && modalClose) {
-        detailsButtons.forEach(btn => {
-            if (!btn.hasAttribute('onclick')) {
-                btn.addEventListener('click', () => window.openDetailsModal(btn));
-            }
-        });
+        function bindDetailsButtonsInScope(scopeEl) {
+            (scopeEl || document).querySelectorAll('.btn-details').forEach(btn => {
+                if (!btn.hasAttribute('onclick') && !btn.dataset.detailsBound) {
+                    btn.dataset.detailsBound = '1';
+                    btn.addEventListener('click', () => window.openDetailsModal(btn));
+                }
+            });
+        }
+        bindDetailsButtonsInScope(document);
 
         // Event delegation for Add to Calibre buttons
         const filesList = document.getElementById('modal-files-list');
@@ -1802,20 +2145,54 @@ const initCatalogSearch = () => {
             triggerOnDemandEnrich({ itemId, force: false, reEnrich: isAlreadyEnr, btn, updateModal: false });
         };
 
-        document.querySelectorAll('.btn-enrich-card').forEach(btn => {
-            const rawRevJson = btn.getAttribute('data-review-json') || '';
-            if (rawRevJson) {
-                try {
-                    btn._reviewData = JSON.parse(rawRevJson);
-                } catch (e) { }
+        window.bindCatalogCardButtons = function (scopeEl) {
+            const root = scopeEl || document;
+            if (typeof bindDetailsButtonsInScope === 'function') {
+                bindDetailsButtonsInScope(root);
             }
-            if (!btn.hasAttribute('onclick')) {
-                btn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    window.enrichCardNow(btn);
-                });
-            }
-        });
+            root.querySelectorAll('.btn-enrich-card').forEach(btn => {
+                const rawRevJson = btn.getAttribute('data-review-json') || '';
+                if (rawRevJson && !btn._reviewData) {
+                    try {
+                        btn._reviewData = JSON.parse(rawRevJson);
+                    } catch (e) { }
+                }
+                if (!btn.hasAttribute('onclick') && !btn.dataset.enrichBound) {
+                    btn.dataset.enrichBound = '1';
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.enrichCardNow(btn);
+                    });
+                }
+            });
+            root.querySelectorAll('.btn-reenrich-card').forEach(reBtn => {
+                if (!reBtn.hasAttribute('onclick') && !reBtn.dataset.reenrichBound) {
+                    reBtn.dataset.reenrichBound = '1';
+                    reBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.reEnrichCardNow(reBtn);
+                    });
+                }
+            });
+            root.querySelectorAll('.btn-move-tomag').forEach(btn => {
+                if (!btn.hasAttribute('onclick') && !btn.dataset.tomagBound) {
+                    btn.dataset.tomagBound = '1';
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.moveToMagNow(btn);
+                    });
+                }
+            });
+            root.querySelectorAll('.btn-move-tobook').forEach(btn => {
+                if (!btn.hasAttribute('onclick') && !btn.dataset.tobookBound) {
+                    btn.dataset.tobookBound = '1';
+                    btn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        window.moveToBookNow(btn);
+                    });
+                }
+            });
+        };
 
         window.reEnrichCardNow = function (reBtn) {
             if (!reBtn) return;
@@ -1832,29 +2209,11 @@ const initCatalogSearch = () => {
             });
         };
 
-        document.querySelectorAll('.btn-reenrich-card').forEach(reBtn => {
-            if (!reBtn.hasAttribute('onclick')) {
-                reBtn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    window.reEnrichCardNow(reBtn);
-                });
-            }
-        });
-
         window.moveToMagNow = function (btn, targetBucket) {
             if (!btn) return;
             const itemId = btn.getAttribute('data-item-id');
             triggerMoveToMags({ itemId, btn, targetBucket: targetBucket || '' });
         };
-
-        document.querySelectorAll('.btn-move-tomag').forEach(btn => {
-            if (!btn.hasAttribute('onclick')) {
-                btn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    window.moveToMagNow(btn);
-                });
-            }
-        });
 
         window.moveToBookNow = function (btn) {
             if (!btn) return;
@@ -1862,14 +2221,7 @@ const initCatalogSearch = () => {
             triggerMoveToBooks({ itemId, btn });
         };
 
-        document.querySelectorAll('.btn-move-tobook').forEach(btn => {
-            if (!btn.hasAttribute('onclick')) {
-                btn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    window.moveToBookNow(btn);
-                });
-            }
-        });
+        window.bindCatalogCardButtons(document);
 
         // Close modal handlers
         modalClose.addEventListener('click', closeModal);
@@ -5887,7 +6239,11 @@ const initCatalogSearch = () => {
 
     const AUTO_LOOP_STORAGE_KEY = 'mylibrary_auto_loop_enrich';
     const AUTO_LOOP_PAGES_KEY = 'mylibrary_auto_loop_pages_done';
+    const AUTO_LOOP_EMPTY_STREAK_KEY = 'mylibrary_auto_loop_empty_streak';
     let autoLoopReloadTimer = null;
+    let autoLoopNavInProgress = false;
+    let autoLoopWatchdogTimer = null;
+    let lastAutoLoopProgressAt = Date.now();
 
     function isAutoLoopEnrichEnabled() {
         try {
@@ -5897,13 +6253,53 @@ const initCatalogSearch = () => {
         }
     }
 
+    function ensureAutoLoopWatchdog() {
+        if (!isAutoLoopEnrichEnabled()) {
+            if (autoLoopWatchdogTimer) {
+                window.mylibraryClearBgTimeout(autoLoopWatchdogTimer);
+                autoLoopWatchdogTimer = null;
+            }
+            return;
+        }
+        if (autoLoopWatchdogTimer) return;
+        const tickWatchdog = () => {
+            autoLoopWatchdogTimer = null;
+            if (!isAutoLoopEnrichEnabled()) return;
+            if (window.mylibrarySetKeepAwake) {
+                window.mylibrarySetKeepAwake('enrich_autoloop', true);
+            }
+            const idleMs = Date.now() - lastAutoLoopProgressAt;
+            const inFlight = activeEnrichCount + enrichQueue.length;
+            if (inFlight === 0 && !autoLoopReloadTimer && !autoLoopNavInProgress && idleMs > 16000) {
+                lastAutoLoopProgressAt = Date.now();
+                const rem = getUnenrichedCardButtons();
+                const rev = getReviewCardButtons();
+                if (rem.length > 0 || rev.length > 0) {
+                    window.enrichAllOnPage();
+                } else if (batchPageTotal > 0) {
+                    scheduleAutoLoopReloadIfFinished();
+                } else {
+                    navigateNextAutoLoopPage();
+                }
+            } else if (inFlight > 0 && idleMs > 100000) {
+                // Force-abort any hung request so .finally() advances to the next card/page
+                lastAutoLoopProgressAt = Date.now();
+                activeEnrichControllers.forEach(ctrl => {
+                    try { ctrl.abort(); } catch (_) { }
+                });
+            }
+            autoLoopWatchdogTimer = window.mylibrarySetBgTimeout(tickWatchdog, 20000);
+        };
+        autoLoopWatchdogTimer = window.mylibrarySetBgTimeout(tickWatchdog, 20000);
+    }
+
     function installAutoLoopErrorPageRecovery() {
         if (!isAutoLoopEnrichEnabled()) return;
         // If a page reload hit a temporary 500/502/504 error page (e.g. NAS reboot or DB restart) where the catalog grid is missing,
         // wait 15 seconds and automatically reload so Auto-Loop self-heals when the server is back up!
         const hasCatalogControls = Boolean(document.getElementById('enrich-page-controls-top') || document.querySelector('.catalog-grid'));
         if (!hasCatalogControls) {
-            setTimeout(() => {
+            window.mylibrarySetBgTimeout(() => {
                 if (isAutoLoopEnrichEnabled()) {
                     window.location.reload();
                 }
@@ -5919,9 +6315,21 @@ const initCatalogSearch = () => {
         }
     }
 
+    const _baseDocTitle = document.title.replace(/^\[∞[^\]]*\]\s*/, '');
+
     function syncAutoLoopToggleUI() {
         const enabled = isAutoLoopEnrichEnabled();
         const pagesDone = getAutoLoopPagesDone();
+        if (window.mylibrarySetKeepAwake) {
+            window.mylibrarySetKeepAwake('enrich_autoloop', enabled);
+        }
+        ensureAutoLoopWatchdog();
+        if (enabled) {
+            const cardProg = batchPageTotal > 0 ? `${batchPageDone}/${batchPageTotal} • ` : '';
+            document.title = `[∞ ${cardProg}${pagesDone} pg] ${_baseDocTitle}`;
+        } else if (document.title.startsWith('[∞')) {
+            document.title = _baseDocTitle;
+        }
         const toggles = document.querySelectorAll('.auto-loop-enrich-toggle');
         const remainingCards = getUnenrichedCardButtons();
         const reviewCards = getReviewCardButtons();
@@ -5967,12 +6375,16 @@ const initCatalogSearch = () => {
 
     function stopAutoLoopWithZeroMessage(reasonText = '0 Remaining — Auto-Loop Stopped') {
         if (autoLoopReloadTimer) {
-            clearTimeout(autoLoopReloadTimer);
+            window.mylibraryClearBgTimeout(autoLoopReloadTimer);
             autoLoopReloadTimer = null;
+        }
+        if (window.mylibrarySetKeepAwake) {
+            window.mylibrarySetKeepAwake('enrich_autoloop', false);
         }
         try {
             sessionStorage.removeItem(AUTO_LOOP_STORAGE_KEY);
             sessionStorage.removeItem(AUTO_LOOP_PAGES_KEY);
+            sessionStorage.removeItem(AUTO_LOOP_EMPTY_STREAK_KEY);
         } catch (e) { }
         syncAutoLoopToggleUI();
         updateEnrichPageButtons();
@@ -6029,28 +6441,215 @@ const initCatalogSearch = () => {
         fetchNextAutoLoopPageOrNavigate(window.location.href);
     }
 
+    function applyAutoLoopNextPageHtml(htmlText, targetUrl) {
+        const parser = new DOMParser();
+        const newDoc = parser.parseFromString(htmlText, 'text/html');
+        const newMain = newDoc.querySelector('main.catalog-content');
+        const curMain = document.querySelector('main.catalog-content');
+        const newHasGridOrEmpty = Boolean(
+            newMain && (newMain.querySelector('.catalog-grid') || newMain.querySelector('.empty-state'))
+        );
+        if (!curMain || !newMain || !newHasGridOrEmpty) {
+            return false;
+        }
+
+        // 1. Update URL in-place so the Document & WebRTC keep-awake stream stay 100% uninterrupted (zero teardown gap!)
+        try {
+            if (targetUrl && targetUrl !== window.location.href) {
+                window.history.replaceState(null, '', targetUrl);
+            }
+        } catch (_) { }
+
+        // 2. Sync header & sidebar counters
+        const counterIds = [
+            'header-enriched-count',
+            'sidebar-enriched-count',
+            'sidebar-needs-enriching-count',
+            'sidebar-needs-review-count',
+            'sidebar-no-match-count',
+            'sidebar-missing-cover-count',
+            'sidebar-tomags-count',
+            'sidebar-quarantined-missing-count',
+            'sidebar-interesting-count',
+            'sidebar-bad-meta-count'
+        ];
+        counterIds.forEach(cid => {
+            const curEl = document.getElementById(cid);
+            const newEl = newDoc.getElementById(cid);
+            if (curEl && newEl) {
+                curEl.textContent = newEl.textContent;
+            }
+        });
+
+        // 3. Sync #top-enrich-status-select option labels without replacing its event listener
+        const curEnrSel = document.getElementById('top-enrich-status-select');
+        const newEnrSel = newDoc.getElementById('top-enrich-status-select');
+        if (curEnrSel && newEnrSel) {
+            const newOptsByVal = new Map();
+            Array.from(newEnrSel.options).forEach(opt => newOptsByVal.set(opt.value, opt.textContent));
+            Array.from(curEnrSel.options).forEach(opt => {
+                if (newOptsByVal.has(opt.value)) {
+                    opt.textContent = newOptsByVal.get(opt.value);
+                }
+            });
+        }
+
+        // 4. Sync .results-count while preserving any active batch banners & dropdown selections
+        const curResCount = curMain.querySelector('.results-count');
+        const newResCount = newMain.querySelector('.results-count');
+        if (curResCount && newResCount) {
+            const savedBanners = [];
+            ['switched-batch-banner', 'ai-nomatch-batch-banner', 'mag-toc-batch-banner'].forEach(bid => {
+                const oldB = document.getElementById(bid);
+                if (oldB && oldB.style.display && oldB.style.display !== 'none') {
+                    savedBanners.push({ id: bid, cssText: oldB.style.cssText, html: oldB.innerHTML });
+                }
+            });
+            const savedSelectVals = {};
+            ['ai-nomatch-batch-limit', 'mag-toc-batch-limit'].forEach(sid => {
+                const oldS = document.getElementById(sid);
+                if (oldS) savedSelectVals[sid] = oldS.value;
+            });
+            curResCount.innerHTML = newResCount.innerHTML;
+            savedBanners.forEach(sb => {
+                const nb = document.getElementById(sb.id);
+                if (nb) {
+                    nb.style.cssText = sb.cssText;
+                    nb.innerHTML = sb.html;
+                }
+            });
+            Object.keys(savedSelectVals).forEach(sid => {
+                const ns = document.getElementById(sid);
+                if (ns) ns.value = savedSelectVals[sid];
+            });
+        }
+
+        // 5. Swap .catalog-grid / .empty-state and <nav class="pagination">
+        const curGridOrEmpty = curMain.querySelector('.catalog-grid, .empty-state');
+        const newGridOrEmpty = newMain.querySelector('.catalog-grid, .empty-state');
+        if (curGridOrEmpty && newGridOrEmpty) {
+            const importedGrid = document.importNode(newGridOrEmpty, true);
+            if (importedGrid.classList && importedGrid.classList.contains('catalog-grid')) {
+                if ((localStorage.getItem('catalogView') || 'grid') === 'list') {
+                    importedGrid.classList.add('list-view');
+                }
+            }
+            curGridOrEmpty.replaceWith(importedGrid);
+        }
+
+        const curPag = curMain.querySelector('nav.pagination');
+        const newPag = newMain.querySelector('nav.pagination');
+        if (curPag && newPag) {
+            curPag.replaceWith(document.importNode(newPag, true));
+        } else if (curPag && !newPag) {
+            curPag.remove();
+        } else if (!curPag && newPag) {
+            curMain.appendChild(document.importNode(newPag, true));
+        }
+
+        // 6. Reset batch state & bind card handlers
+        abortAllEnrichRequests();
+        batchPageTotal = 0;
+        batchPageDone = 0;
+        lastAutoLoopProgressAt = Date.now();
+        if (typeof window.bindCatalogCardButtons === 'function') {
+            window.bindCatalogCardButtons(curMain);
+        }
+        syncAutoLoopToggleUI();
+        updateEnrichPageButtons();
+
+        // 7. Start enriching the newly swapped batch immediately
+        if (isAutoLoopEnrichEnabled()) {
+            const totalCards = curMain.querySelectorAll('article.media-card').length;
+            const nextRemaining = getUnenrichedCardButtons();
+            const nextReview = getReviewCardButtons();
+            if (totalCards > 0 && (nextRemaining.length > 0 || nextReview.length > 0)) {
+                try { sessionStorage.setItem(AUTO_LOOP_EMPTY_STREAK_KEY, '0'); } catch (_) { }
+                if ((activeEnrichCount + enrichQueue.length) === 0) {
+                    window.enrichAllOnPage();
+                }
+            } else if (totalCards > 0) {
+                const spNow = new URLSearchParams(window.location.search);
+                const isQNow = (
+                    (spNow.get('enrich_status') || '').toLowerCase() === 'needs_enriching'
+                    || (spNow.get('shelf') || '').toLowerCase() === 'needs_enriching'
+                );
+                const nxtLink = Array.from(curMain.querySelectorAll('.pagination a.page-link')).find(a =>
+                    (a.textContent || '').includes('Next')
+                );
+                const prvLink = Array.from(curMain.querySelectorAll('.pagination a.page-link')).find(a =>
+                    (a.textContent || '').includes('Previous')
+                );
+                let emptyStreak = 0;
+                try { emptyStreak = parseInt(sessionStorage.getItem(AUTO_LOOP_EMPTY_STREAK_KEY) || '0', 10) || 0; } catch (_) { }
+                if (!isQNow && nxtLink && nxtLink.href && emptyStreak < 30) {
+                    try {
+                        sessionStorage.setItem(AUTO_LOOP_EMPTY_STREAK_KEY, String(emptyStreak + 1));
+                        sessionStorage.setItem(AUTO_LOOP_PAGES_KEY, String(getAutoLoopPagesDone() + 1));
+                    } catch (_) { }
+                    syncAutoLoopToggleUI();
+                    window.mylibrarySetBgTimeout(() => {
+                        if (isAutoLoopEnrichEnabled()) {
+                            fetchNextAutoLoopPageOrNavigate(nxtLink.href);
+                        }
+                    }, 250);
+                } else if (isQNow && (nxtLink || prvLink) && emptyStreak < 5) {
+                    // Multi-tab collision where another tab/scanner just enriched these 24 items: re-fetch fresh batch
+                    try { sessionStorage.setItem(AUTO_LOOP_EMPTY_STREAK_KEY, String(emptyStreak + 1)); } catch (_) { }
+                    window.mylibrarySetBgTimeout(() => {
+                        if (isAutoLoopEnrichEnabled()) {
+                            fetchNextAutoLoopPageOrNavigate(window.location.href);
+                        }
+                    }, 1000);
+                } else {
+                    stopAutoLoopWithZeroMessage('0 Remaining — Auto-Loop Done');
+                }
+            } else {
+                stopAutoLoopWithZeroMessage('0 Results — Auto-Loop Stopped');
+            }
+        }
+        return true;
+    }
+
     function fetchNextAutoLoopPageOrNavigate(targetUrl, retryAttempt = 1) {
         if (!isAutoLoopEnrichEnabled()) return;
+        autoLoopNavInProgress = true;
+        lastAutoLoopProgressAt = Date.now();
         const pageBtns = document.querySelectorAll('.btn-enrich-page');
-        // Pre-check that the server responds with HTTP 200 before navigating the browser tab,
-        // so a momentary Gunicorn worker restart or 502/504 never replaces the live UI with an Nginx 502 error screen!
-        fetch(targetUrl, {
+        const navAbort = new AbortController();
+        const navTimeoutId = window.mylibrarySetBgTimeout(() => {
+            try { navAbort.abort(); } catch (_) { }
+        }, 30000);
+
+        let fetchUrl = targetUrl;
+        try {
+            const u = new URL(targetUrl, window.location.origin);
+            u.searchParams.set('v', String(Date.now()));
+            fetchUrl = u.toString();
+        } catch (_) { }
+
+        fetch(fetchUrl, {
             method: 'GET',
             credentials: 'same-origin',
-            cache: 'no-store'
+            cache: 'no-store',
+            signal: navAbort.signal
         })
-            .then(resp => {
-                if (resp.ok) {
-                    if (targetUrl === window.location.href) {
-                        window.location.reload();
-                    } else {
-                        window.location.href = targetUrl;
-                    }
-                    return;
+            .then(async resp => {
+                window.mylibraryClearBgTimeout(navTimeoutId);
+                if (!resp.ok) {
+                    throw new Error(`HTTP ${resp.status}`);
                 }
-                throw new Error(`HTTP ${resp.status}`);
+                const htmlText = await resp.text();
+                autoLoopNavInProgress = false;
+                if (!isAutoLoopEnrichEnabled()) return;
+                const swapped = applyAutoLoopNextPageHtml(htmlText, targetUrl);
+                if (!swapped) {
+                    throw new Error('Incomplete HTML page');
+                }
             })
             .catch(err => {
+                window.mylibraryClearBgTimeout(navTimeoutId);
+                autoLoopNavInProgress = false;
                 if (!isAutoLoopEnrichEnabled()) return;
                 const delayMs = Math.min(12000, retryAttempt * 3000);
                 pageBtns.forEach(b => {
@@ -6058,7 +6657,7 @@ const initCatalogSearch = () => {
                     b.disabled = true;
                     b.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Server busy (${err.message || '502'}) — retrying in ${Math.round(delayMs / 1000)}s...`;
                 });
-                autoLoopReloadTimer = setTimeout(() => {
+                autoLoopReloadTimer = window.mylibrarySetBgTimeout(() => {
                     autoLoopReloadTimer = null;
                     fetchNextAutoLoopPageOrNavigate(targetUrl, retryAttempt + 1);
                 }, delayMs);
@@ -6075,17 +6674,17 @@ const initCatalogSearch = () => {
         const reviewCards = getReviewCardButtons();
         if (remainingCards.length > 0 || reviewCards.length > 0) {
             if (!autoLoopReloadTimer) {
-                autoLoopReloadTimer = setTimeout(() => {
+                autoLoopReloadTimer = window.mylibrarySetBgTimeout(() => {
                     autoLoopReloadTimer = null;
                     if (isAutoLoopEnrichEnabled() && (activeEnrichCount + enrichQueue.length) === 0) {
                         window.enrichAllOnPage();
                     }
-                }, 400);
+                }, 350);
             }
             return;
         }
 
-        // All cards on this page have been processed! Increment page counter and refresh after a brief pause.
+        // All cards on this page have been processed! Increment page counter and advance via in-place AJAX swap.
         if (batchPageTotal > 0 && !autoLoopReloadTimer) {
             try {
                 sessionStorage.setItem(AUTO_LOOP_PAGES_KEY, String(getAutoLoopPagesDone() + 1));
@@ -6095,20 +6694,20 @@ const initCatalogSearch = () => {
             pageBtns.forEach(b => {
                 b.style.display = 'inline-flex';
                 b.disabled = true;
-                b.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Auto-Loop: Refreshing next batch...`;
+                b.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Auto-Loop: Loading next batch...`;
             });
-            autoLoopReloadTimer = setTimeout(() => {
+            autoLoopReloadTimer = window.mylibrarySetBgTimeout(() => {
                 autoLoopReloadTimer = null;
                 if (isAutoLoopEnrichEnabled()) {
                     navigateNextAutoLoopPage();
                 }
-            }, 1400);
+            }, 900);
         }
     }
 
     window.toggleAutoLoopEnrich = function (enabled) {
         if (autoLoopReloadTimer) {
-            clearTimeout(autoLoopReloadTimer);
+            window.mylibraryClearBgTimeout(autoLoopReloadTimer);
             autoLoopReloadTimer = null;
         }
         try {
@@ -6177,6 +6776,7 @@ const initCatalogSearch = () => {
     }
 
     window.enrichAllOnPage = function () {
+        lastAutoLoopProgressAt = Date.now();
         const unenrichedTargets = getUnenrichedCardButtons();
         if (unenrichedTargets.length > 0) {
             batchPageTotal = unenrichedTargets.length;
@@ -6207,9 +6807,11 @@ const initCatalogSearch = () => {
         while (activeEnrichCount < MAX_CONCURRENT_ENRICH && enrichQueue.length > 0) {
             const nextTask = enrichQueue.shift();
             activeEnrichCount++;
+            lastAutoLoopProgressAt = Date.now();
             updateEnrichPageButtons();
             executeOnDemandEnrich(nextTask).finally(() => {
                 activeEnrichCount = Math.max(0, activeEnrichCount - 1);
+                lastAutoLoopProgressAt = Date.now();
                 if (batchPageTotal > 0) {
                     batchPageDone = Math.min(batchPageTotal, batchPageDone + 1);
                 }
@@ -6294,11 +6896,18 @@ const initCatalogSearch = () => {
 
         const abortCtrl = new AbortController();
         activeEnrichControllers.add(abortCtrl);
+        let timedOutByWatchdog = false;
+        const perCardTimeoutId = isAutoLoopEnrichEnabled()
+            ? window.mylibrarySetBgTimeout(() => {
+                timedOutByWatchdog = true;
+                try { abortCtrl.abort(); } catch (_) { }
+            }, 85000)
+            : null;
 
         const checkIfAlreadyEnrichedOnBackend = async () => {
             if (!itemId) return null;
             for (const waitMs of [2200, 3500, 4500]) {
-                await new Promise(res => setTimeout(res, waitMs));
+                await new Promise(res => window.mylibrarySetBgTimeout(res, waitMs));
                 if (abortCtrl.signal.aborted) return null;
                 try {
                     const chkResp = await fetch(`${BASE_PREFIX}/api/catalog/${encodeURIComponent(itemId)}/`, {
@@ -6353,7 +6962,7 @@ const initCatalogSearch = () => {
                     }
                     const maxAttempts = isAutoLoopEnrichEnabled() ? 4 : 2;
                     if (attempt < maxAttempts && (resp.status >= 500 || resp.status === 0)) {
-                        await new Promise(res => setTimeout(res, attempt * 2500));
+                        await new Promise(res => window.mylibrarySetBgTimeout(res, attempt * 2500));
                         return doFetchEnrich(attempt + 1);
                     }
                     throw new Error(`Server returned HTTP ${resp.status}`);
@@ -6365,7 +6974,7 @@ const initCatalogSearch = () => {
                 if (recovered) return recovered;
                 const maxAttempts = isAutoLoopEnrichEnabled() ? 4 : 2;
                 if (attempt < maxAttempts) {
-                    await new Promise(res => setTimeout(res, attempt * 2500));
+                    await new Promise(res => window.mylibrarySetBgTimeout(res, attempt * 2500));
                     return doFetchEnrich(attempt + 1);
                 }
                 throw fetchErr;
@@ -6373,6 +6982,7 @@ const initCatalogSearch = () => {
 
         return doFetchEnrich()
             .then(data => {
+                if (perCardTimeoutId) window.mylibraryClearBgTimeout(perCardTimeoutId);
                 activeEnrichControllers.delete(abortCtrl);
                 if (reBtn) {
                     reBtn.disabled = false;
@@ -6556,12 +7166,21 @@ const initCatalogSearch = () => {
                 }
             })
             .catch(err => {
+                if (perCardTimeoutId) window.mylibraryClearBgTimeout(perCardTimeoutId);
                 activeEnrichControllers.delete(abortCtrl);
                 if (reBtn) {
                     reBtn.disabled = false;
                     reBtn.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> Re-Enrich`;
                 }
-                if (err && err.name === 'AbortError') return;
+                if (err && err.name === 'AbortError') {
+                    if (timedOutByWatchdog && btn) {
+                        btn.disabled = false;
+                        btn.dataset.batchTouched = 'true';
+                        btn.innerHTML = `<i class="fa-solid fa-clock-rotate-left"></i> Timed Out (Skipped)`;
+                        btn.title = 'Request exceeded 85s timeout during Auto-Loop — skipped so batch continues';
+                    }
+                    return;
+                }
                 btn.disabled = false;
                 const retryCnt = parseInt(btn.dataset.autoLoopRetries || '0', 10) + 1;
                 btn.dataset.autoLoopRetries = String(retryCnt);
@@ -6583,16 +7202,62 @@ const initCatalogSearch = () => {
         const initRemaining = getUnenrichedCardButtons();
         const initReview = getReviewCardButtons();
         if (totalCards > 0 && (initRemaining.length > 0 || initReview.length > 0)) {
-            setTimeout(() => {
-                if (isAutoLoopEnrichEnabled() && (activeEnrichCount + enrichQueue.length) === 0) {
-                    window.enrichAllOnPage();
-                }
-            }, 650);
+            try { sessionStorage.setItem(AUTO_LOOP_EMPTY_STREAK_KEY, '0'); } catch (_) { }
+            // Launch synchronously (0ms) so right-click background Reload starts POST /api/enrich/ immediately without waiting for focus!
+            if ((activeEnrichCount + enrichQueue.length) === 0) {
+                window.enrichAllOnPage();
+            }
+        } else if (totalCards > 0) {
+            const spInit = new URLSearchParams(window.location.search);
+            const isQInit = ((spInit.get('enrich_status') || '').toLowerCase() === 'needs_enriching' || (spInit.get('shelf') || '').toLowerCase() === 'needs_enriching');
+            const nxtInit = Array.from(document.querySelectorAll('.pagination a.page-link')).find(a => (a.textContent || '').includes('Next'));
+            const prvInit = Array.from(document.querySelectorAll('.pagination a.page-link')).find(a => (a.textContent || '').includes('Previous'));
+            let emptyStreak = 0;
+            try { emptyStreak = parseInt(sessionStorage.getItem(AUTO_LOOP_EMPTY_STREAK_KEY) || '0', 10) || 0; } catch (_) { }
+            if (!isQInit && nxtInit && nxtInit.href && emptyStreak < 30) {
+                try {
+                    sessionStorage.setItem(AUTO_LOOP_EMPTY_STREAK_KEY, String(emptyStreak + 1));
+                    sessionStorage.setItem(AUTO_LOOP_PAGES_KEY, String(getAutoLoopPagesDone() + 1));
+                } catch (_) { }
+                syncAutoLoopToggleUI();
+                window.mylibrarySetBgTimeout(() => {
+                    if (isAutoLoopEnrichEnabled()) {
+                        fetchNextAutoLoopPageOrNavigate(nxtInit.href);
+                    }
+                }, 400);
+            } else if (isQInit && (nxtInit || prvInit) && emptyStreak < 5) {
+                try { sessionStorage.setItem(AUTO_LOOP_EMPTY_STREAK_KEY, String(emptyStreak + 1)); } catch (_) { }
+                window.mylibrarySetBgTimeout(() => {
+                    if (isAutoLoopEnrichEnabled()) {
+                        fetchNextAutoLoopPageOrNavigate(window.location.href);
+                    }
+                }, 1000);
+            } else {
+                stopAutoLoopWithZeroMessage('0 Remaining — Auto-Loop Done');
+            }
         } else {
-            // 0 results on page or 0 enrichable items remaining — automatically stop Auto-Loop
-            stopAutoLoopWithZeroMessage(totalCards === 0 ? '0 Results — Auto-Loop Stopped' : '0 Remaining — Auto-Loop Done');
+            // 0 results on page — automatically stop Auto-Loop
+            stopAutoLoopWithZeroMessage('0 Results — Auto-Loop Stopped');
         }
     }
+
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && isAutoLoopEnrichEnabled()) {
+            if (window.mylibrarySetKeepAwake) {
+                window.mylibrarySetKeepAwake('enrich_autoloop', true);
+            }
+            const inFlight = activeEnrichCount + enrichQueue.length;
+            if (inFlight === 0 && !autoLoopReloadTimer && !autoLoopNavInProgress) {
+                const rem = getUnenrichedCardButtons();
+                const rev = getReviewCardButtons();
+                if (rem.length > 0 || rev.length > 0) {
+                    window.enrichAllOnPage();
+                } else {
+                    scheduleAutoLoopReloadIfFinished();
+                }
+            }
+        }
+    });
 
     // Helper functions
     function escapeHtml(str) {
@@ -6865,7 +7530,6 @@ const initCatalogSearch = () => {
     // ----------------------------------------------------
     const gridBtn = document.getElementById('view-grid-btn');
     const listBtn = document.getElementById('view-list-btn');
-    const catalogGrid = document.querySelector('.catalog-grid');
 
     if (gridBtn && listBtn) {
         // Load preference
@@ -6876,13 +7540,14 @@ const initCatalogSearch = () => {
         listBtn.addEventListener('click', () => setView('list'));
 
         function setView(view) {
+            const curGrid = document.querySelector('.catalog-grid');
             if (view === 'list') {
-                if (catalogGrid) catalogGrid.classList.add('list-view');
+                if (curGrid) curGrid.classList.add('list-view');
                 gridBtn.classList.remove('active');
                 listBtn.classList.add('active');
                 localStorage.setItem('catalogView', 'list');
             } else {
-                if (catalogGrid) catalogGrid.classList.remove('list-view');
+                if (curGrid) curGrid.classList.remove('list-view');
                 gridBtn.classList.add('active');
                 listBtn.classList.remove('active');
                 localStorage.setItem('catalogView', 'grid');

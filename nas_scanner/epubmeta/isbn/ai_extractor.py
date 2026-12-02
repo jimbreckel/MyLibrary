@@ -170,8 +170,46 @@ class GeminiBookExtractor:
                     break
         return result
 
+    def _is_daily_budget_bypassed(self) -> bool:
+        """
+        Check whether a temporary `daily_cost_bypass_until` ISO-8601 window is active in config.json
+        or `GEMINI_BYPASS_UNTIL` env var. Automatically expires after the timestamp or as soon as
+        `daily_cost_bypass_until` is cleared in config.json (no container restart required).
+        """
+        from datetime import datetime, timezone
+        from pathlib import Path
+
+        bypass_str = str(os.getenv("GEMINI_BYPASS_UNTIL") or "").strip()
+        if not bypass_str:
+            for cfg_p in (
+                Path("/config/config.json"),
+                Path("/app/nas_scanner/config.json"),
+                Path("/app/scanner/config.json"),
+                Path.cwd() / "config.json",
+            ):
+                try:
+                    if cfg_p.exists():
+                        d = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore")) or {}
+                        ep = d.get("epubmeta") or {}
+                        if "daily_cost_bypass_until" in ep:
+                            bypass_str = str(ep.get("daily_cost_bypass_until") or "").strip()
+                            break
+                except Exception:
+                    continue
+        if not bypass_str:
+            return False
+        try:
+            dt = datetime.fromisoformat(bypass_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return datetime.now(timezone.utc) < dt.astimezone(timezone.utc)
+        except Exception:
+            return False
+
     def _check_daily_budget(self) -> None:
         """Verify that today's cumulative AI spend has not reached max_daily_cost_usd."""
+        if self._is_daily_budget_bypassed():
+            return
         if self.max_daily_cost_usd is None:
             return
         if self.max_daily_cost_usd <= 0:
@@ -247,8 +285,41 @@ class GeminiBookExtractor:
             return False
         return bool(self.api_key)
 
-    def _get_client(self):
+    def _discover_live_api_keys(self) -> List[str]:
+        """Collect live configured Gemini API keys (re-reading /config/config.json so key upgrades take effect without container restart)."""
+        from pathlib import Path
+        keys: List[str] = []
+        for cfg_p in (
+            Path("/config/config.json"),
+            Path("/app/nas_scanner/config.json"),
+            Path("/app/scanner/config.json"),
+            Path.cwd() / "config.json",
+        ):
+            try:
+                if cfg_p.exists():
+                    d = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore")) or {}
+                    ep = d.get("epubmeta") or {}
+                    for k_name in ("gemini_batch_api_key", "gemini_api_key"):
+                        kv = str(ep.get(k_name) or "").strip()
+                        if kv and kv not in keys:
+                            keys.append(kv)
+            except Exception:
+                continue
+        for env_k in (os.getenv("GEMINI_PAID_API_KEY"), os.getenv("GEMINI_API_KEY"), self.api_key):
+            kv = str(env_k or "").strip()
+            if kv and kv not in keys:
+                keys.append(kv)
+        return keys
+
+    def _get_client(self, api_key_override: Optional[str] = None):
+        if api_key_override:
+            from google import genai
+            return genai.Client(api_key=api_key_override)
         if not self._client:
+            if not self.api_key:
+                live_keys = self._discover_live_api_keys()
+                if live_keys:
+                    self.api_key = live_keys[0]
             if not self.api_key:
                 raise ValueError(
                     "Gemini API key is required. Set GEMINI_API_KEY environment variable or pass --gemini-api-key."
@@ -469,16 +540,19 @@ class GeminiBookExtractor:
                 logger.warning("Gemini AI description generation failed: %s", exc)
             return {}
 
-    def submit_queued_batch_jobs(self, chunk_size: int = 500) -> List[str]:
+    def submit_queued_batch_jobs(self, chunk_size: int = 250) -> List[str]:
         """
         Submit any QUEUED items in `gemini_batch_items` via the Gemini Batch API (50% cost reduction).
         Enforces `max_daily_cost_usd` at half-price token rates and leaves any excess items queued for tomorrow.
+        Automatically prefers live paid keys from config.json and retries on 400 FAILED_PRECONDITION / 429.
         Returns list of created batch job names (e.g. `['batches/...']`).
         """
-        if not self.api_key or not self.state_tracker or not hasattr(self.state_tracker, "get_queued_ai_batch_items"):
+        candidate_keys = self._discover_live_api_keys()
+        if not candidate_keys or not self.state_tracker or not hasattr(self.state_tracker, "get_queued_ai_batch_items"):
             return []
 
-        queued = self.state_tracker.get_queued_ai_batch_items(limit=4000)
+        bypassed = self._is_daily_budget_bypassed()
+        queued = self.state_tracker.get_queued_ai_batch_items(limit=30000 if bypassed else 10000)
         if not queued:
             return []
 
@@ -489,6 +563,15 @@ class GeminiBookExtractor:
 
         usage = self.state_tracker.get_daily_ai_usage()
         spent_today = float(usage.get("estimated_cost_usd") or 0.0)
+        # Reserve $0.75 of daily budget headroom (when max_daily_cost_usd >= $1.50) so live Auto-Loop / UI AI calls are never starved
+        if bypassed:
+            batch_daily_cap = None
+        else:
+            batch_daily_cap = (
+                max(0.50, self.max_daily_cost_usd - 0.75)
+                if (self.max_daily_cost_usd is not None and self.max_daily_cost_usd >= 1.50)
+                else self.max_daily_cost_usd
+            )
 
         eligible_items: List[Tuple[Dict[str, Any], int, float]] = []
         running_cost = spent_today
@@ -501,11 +584,12 @@ class GeminiBookExtractor:
                 (est_in_tokens / 1_000_000.0) * batch_in_price
                 + (est_out_tokens_per_item / 1_000_000.0) * batch_out_price
             )
-            if self.max_daily_cost_usd is not None and (running_cost + item_cost > self.max_daily_cost_usd):
+            if batch_daily_cap is not None and (running_cost + item_cost > batch_daily_cap):
                 logger.info(
-                    "Gemini Batch API daily budget cap reached ($%.4f / $%.2f). Deferring remaining %d queued item(s) to tomorrow.",
+                    "Gemini Batch API daily budget cap reached ($%.4f / $%.2f batch cap; $%.2f total cap). Deferring remaining %d queued item(s) to next UTC day.",
                     running_cost,
-                    self.max_daily_cost_usd,
+                    batch_daily_cap,
+                    self.max_daily_cost_usd or batch_daily_cap,
                     len(queued) - len(eligible_items),
                 )
                 break
@@ -518,7 +602,8 @@ class GeminiBookExtractor:
         from datetime import datetime, timezone
         from google.genai import types
 
-        client = self._get_client()
+        active_key_idx = 0
+        client = self._get_client(api_key_override=candidate_keys[active_key_idx])
         created_jobs: List[str] = []
 
         for i in range(0, len(eligible_items), chunk_size):
@@ -543,56 +628,126 @@ class GeminiBookExtractor:
                 chunk_cost += item_cost
 
             display_name = f"mylibrary-epubmeta-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{i // chunk_size + 1}"
-            try:
-                batch_job = client.batches.create(
-                    model=self.model,
-                    src=inlined_reqs,
-                    config=types.CreateBatchJobConfig(display_name=display_name),
-                )
-                job_name = batch_job.name
-                self.state_tracker.mark_ai_batch_submitted(
-                    job_name=job_name,
-                    model=self.model,
-                    file_paths=file_paths,
-                    estimated_input_tokens=chunk_in_tokens,
-                    estimated_cost_usd=chunk_cost,
-                )
-                self.state_tracker.record_ai_usage(
-                    input_tokens=chunk_in_tokens,
-                    output_tokens=chunk_out_tokens,
-                    cost_usd=chunk_cost,
-                    requests_increment=len(file_paths),
-                )
-                created_jobs.append(job_name)
-                logger.info(
-                    "Submitted Gemini Batch API job %s (%d books, est. 50%%-off cost $%.4f)",
-                    job_name,
-                    len(file_paths),
-                    chunk_cost,
-                )
-            except Exception as exc:
-                logger.warning("Failed to submit Gemini Batch API job (%d items): %s", len(file_paths), exc)
+            batch_job = None
+            last_exc: Optional[Exception] = None
+            while active_key_idx < len(candidate_keys):
+                try:
+                    batch_job = client.batches.create(
+                        model=self.model,
+                        src=inlined_reqs,
+                        config=types.CreateBatchJobConfig(display_name=display_name),
+                    )
+                    self.api_key = candidate_keys[active_key_idx]
+                    self._client = client
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    err_s = str(exc)
+                    if active_key_idx + 1 < len(candidate_keys) and any(
+                        tok in err_s for tok in ("FAILED_PRECONDITION", "400", "403", "429", "RESOURCE_EXHAUSTED")
+                    ):
+                        active_key_idx += 1
+                        logger.info(
+                            "Switching Gemini Batch API submission to fallback paid key #%d after %s",
+                            active_key_idx + 1,
+                            err_s[:120],
+                        )
+                        client = self._get_client(api_key_override=candidate_keys[active_key_idx])
+                        continue
+                    break
+
+            if batch_job is None:
+                logger.warning("Failed to submit Gemini Batch API job (%d items): %s", len(file_paths), last_exc)
                 break
+
+            job_name = batch_job.name
+            self.state_tracker.mark_ai_batch_submitted(
+                job_name=job_name,
+                model=self.model,
+                file_paths=file_paths,
+                estimated_input_tokens=chunk_in_tokens,
+                estimated_cost_usd=chunk_cost,
+            )
+            self.state_tracker.record_ai_usage(
+                input_tokens=chunk_in_tokens,
+                output_tokens=chunk_out_tokens,
+                cost_usd=chunk_cost,
+                requests_increment=len(file_paths),
+            )
+            created_jobs.append(job_name)
+            logger.info(
+                "Submitted Gemini Batch API job %s (%d books, est. 50%%-off cost $%.4f)",
+                job_name,
+                len(file_paths),
+                chunk_cost,
+            )
 
         return created_jobs
 
-    def check_and_harvest_batch_jobs(self) -> List[Dict[str, Any]]:
+    def check_and_harvest_batch_jobs(self, max_harvest_items: int = 700) -> List[Dict[str, Any]]:
         """
-        Poll active Gemini Batch API jobs in `gemini_batch_jobs`.
+        Poll active Gemini Batch API jobs in `gemini_batch_jobs` (plus recover any previously harvested
+        `COMPLETED` rows whose `processed_files` entry is still `PENDING_AI_BATCH`).
         For any job that has succeeded, parse all responses, mark the job harvested,
-        and return the resolved book items ready for catalog lookup & metadata application.
+        and return up to `max_harvest_items` resolved book items per cycle.
         """
-        if not self.api_key or not self.state_tracker or not hasattr(self.state_tracker, "get_active_ai_batch_jobs"):
+        if not self.state_tracker or not hasattr(self.state_tracker, "get_active_ai_batch_jobs"):
             return []
+
+        harvested_items: List[Dict[str, Any]] = []
+
+        # 0. Recover any previously harvested COMPLETED items still sitting in PENDING_AI_BATCH
+        try:
+            with self.state_tracker._get_connection() as conn:
+                rec_rows = conn.execute(
+                    """
+                    SELECT gbi.file_path, gbi.ai_result_json, gbi.fallback_title, gbi.fallback_author, gbi.original_metadata_json
+                    FROM gemini_batch_items gbi
+                    JOIN processed_files pf ON pf.file_path = gbi.file_path
+                    WHERE gbi.status = 'COMPLETED'
+                      AND pf.status = 'PENDING_AI_BATCH'
+                      AND gbi.ai_result_json IS NOT NULL
+                    ORDER BY gbi.id ASC
+                    LIMIT ?
+                    """,
+                    (int(max_harvest_items),),
+                ).fetchall()
+                for rr in rec_rows:
+                    try:
+                        parsed_prev = json.loads(rr["ai_result_json"]) or {}
+                    except Exception:
+                        parsed_prev = {}
+                    harvested_items.append(
+                        {
+                            "file_path": rr["file_path"],
+                            "ai_result": parsed_prev,
+                            "fallback_title": rr["fallback_title"],
+                            "fallback_author": rr["fallback_author"],
+                            "original_metadata_json": rr["original_metadata_json"],
+                            "error": None,
+                        }
+                    )
+        except Exception:
+            pass
+
+        if len(harvested_items) >= max_harvest_items:
+            return harvested_items
+
+        candidate_keys = self._discover_live_api_keys()
+        if candidate_keys and not self.api_key:
+            self.api_key = candidate_keys[0]
+        if not self.api_key:
+            return harvested_items
 
         active_jobs = self.state_tracker.get_active_ai_batch_jobs()
         if not active_jobs:
-            return []
+            return harvested_items
 
-        client = self._get_client()
-        harvested_items: List[Dict[str, Any]] = []
+        client = self._get_client(api_key_override=candidate_keys[0] if candidate_keys else None)
 
         for job_row in active_jobs:
+            if len(harvested_items) >= max_harvest_items:
+                break
             job_name = job_row["job_name"]
             try:
                 batch_job = client.batches.get(name=job_name)
@@ -601,10 +756,10 @@ class GeminiBookExtractor:
                 continue
 
             state_name = getattr(batch_job.state, "name", str(batch_job.state or ""))
-            job_items = self.state_tracker.get_ai_batch_items_for_job(job_name)
-            items_by_path = {row["file_path"]: row for row in job_items}
 
             if "SUCCEEDED" in state_name:
+                job_items = self.state_tracker.get_ai_batch_items_for_job(job_name)
+                items_by_path = {row["file_path"]: row for row in job_items}
                 inlined_resps = (
                     batch_job.dest.inlined_responses
                     if (batch_job.dest and batch_job.dest.inlined_responses)
@@ -681,7 +836,15 @@ class GeminiBookExtractor:
                     len(inlined_resps),
                 )
 
+                del batch_job
+                del inlined_resps
+                del job_items
+                del items_by_path
+                import gc as _gc
+                _gc.collect()
+
             elif any(s in state_name for s in ("FAILED", "CANCELLED", "EXPIRED")):
+                job_items = self.state_tracker.get_ai_batch_items_for_job(job_name)
                 self.state_tracker.update_ai_batch_job_status(job_name, state_name)
                 for row in job_items:
                     fp = row["file_path"]
@@ -692,6 +855,6 @@ class GeminiBookExtractor:
             else:
                 # Still PENDING or RUNNING
                 self.state_tracker.update_ai_batch_job_status(job_name, "RUNNING")
-                logger.info("Gemini Batch job %s is currently %s (%d items)", job_name, state_name, len(job_items))
+                logger.info("Gemini Batch job %s is currently %s (%s items)", job_name, state_name, job_row.get("items_count", "?"))
 
         return harvested_items

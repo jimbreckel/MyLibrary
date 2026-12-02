@@ -520,8 +520,10 @@ def _print_detailed_help() -> None:
    • Pipeline, Next Scan Countdown & Remaining Queues:
      python mylibrary_cli.py status
 
-   • Search the 1.15M+ BookDB Catalog:
+   • Search the 1.33M+ BookDB Catalog (supports directional `yyyy..zzzz` ranges & operators):
      python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --limit 10
+     python mylibrary_cli.py search "author:Asimov 1990..2000"   # 1990 first (ascending)
+     python mylibrary_cli.py search "cat:Fiction 2000..1990"     # 2000 first (descending)
 
    • Inspect a Single Book (by UUID, ISBN, ASIN, SHA-256 hash, or path):
      python mylibrary_cli.py book 29b1bc0f-e3f3-4b68-82c3-33549aed7a96
@@ -572,6 +574,7 @@ def _print_detailed_help() -> None:
    POST         /mylibrary/api/bad-metadata/toggle/    Toggle ⚑ Bad Metadata status
    GET|POST     /mylibrary/api/cover-search/           Multi-source web cover search & apply
    GET|POST     /mylibrary/api/book-preview/           Inside-book page/cover preview & Gemini AI Vision re-evaluation
+   GET          /mylibrary/api/unenriched-status/      3-step Unenriched Books Waterfall & 1:1 BookDB reconciliation
 
 4. CALIBRE & MOON+ READER SYNC UTILITY (`calibre_moon_sync.py`)
    python calibre_moon_sync.py moon-only --apply       Migrate Moon+ WebDAV .po & .an bookmark filenames
@@ -585,7 +588,7 @@ def _print_detailed_help() -> None:
      "mcpServers": {
        "mylibrary": {
          "command": "python",
-         "args": ["c:\\\\Users\\\\oscar\\\\Repo_Pers\\\\notgithub\\\\MyLibrary\\\\mylibrary_mcp.py"],
+         "args": ["c:\\\\Users\\\\jpbr230\\\\Repo_Pers\\\\notgithub\\\\MyLibrary\\\\mylibrary_mcp.py"],
          "env": {
            "MYLIBRARY_URL": "http://192.168.1.43:8080/mylibrary",
            "MYLIBRARY_PATH_PREFIX": "U:\\\\Media"

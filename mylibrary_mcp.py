@@ -61,8 +61,9 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "mylibrary_search_catalog",
         "description": (
-            "Search and filter the 1.07M+ item MyLibrary BookDB catalog by keyword query "
-            "(title, author, ISBN, description), item type, file format, exact ISBN/ASIN, or author. "
+            "Search and filter the 1.33M+ item MyLibrary BookDB catalog by keyword query "
+            "(title, author, ISBN, description, toc:, cat:, tag:, directional year ranges like 1990..2000 "
+            "[1990 first] or 2000..1990 [2000 first], @yyyy@, is:enriched), item type, file format, exact ISBN/ASIN, or author. "
             "Returns matching books with mapped NAS paths (e.g. U:\\Media\\books\\...)."
         ),
         "inputSchema": {

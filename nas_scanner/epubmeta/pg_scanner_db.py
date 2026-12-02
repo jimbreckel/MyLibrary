@@ -561,8 +561,14 @@ CREATE INDEX IF NOT EXISTS idx_batch_items_job ON gemini_batch_items (job_name);
 
 def is_postgres_scanner_enabled() -> bool:
     """Return True if the DevStack PostgreSQL database is reachable and configured."""
+    import time as _time
+
     if _PG_AVAILABILITY_CACHE["checked"]:
-        return bool(_PG_AVAILABILITY_CACHE["available"])
+        if _PG_AVAILABILITY_CACHE["available"]:
+            return True
+        # Retry PostgreSQL after 15s if a DSN is configured so transient startup blips never lock onto SQLite
+        if _PG_AVAILABILITY_CACHE.get("dsn") and (_time.monotonic() - float(_PG_AVAILABILITY_CACHE.get("failed_at") or 0.0)) < 15.0:
+            return False
 
     dsn = _discover_postgres_dsn()
     if not dsn:
@@ -577,7 +583,7 @@ def is_postgres_scanner_enabled() -> bool:
         return False
 
     try:
-        raw_conn = drv.connect(dsn, connect_timeout=3)
+        raw_conn = drv.connect(dsn, connect_timeout=10)
         wrapper = PgConnectionWrapper(raw_conn)
         wrapper.executescript(SCHEMA_SQL)
         wrapper.commit()
@@ -585,12 +591,15 @@ def is_postgres_scanner_enabled() -> bool:
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = True
         _PG_AVAILABILITY_CACHE["dsn"] = dsn
+        _PG_AVAILABILITY_CACHE["failed_at"] = 0.0
         _PG_AVAILABILITY_CACHE["schema_initialized"] = True
         return True
     except Exception as e:
-        logger.debug("PostgreSQL scanner state DB not reachable (%s); falling back to SQLite", e)
+        logger.warning("PostgreSQL scanner state DB transiently unreachable (%s); will retry in 15s", e)
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = False
+        _PG_AVAILABILITY_CACHE["dsn"] = dsn
+        _PG_AVAILABILITY_CACHE["failed_at"] = _time.monotonic()
         return False
 
 

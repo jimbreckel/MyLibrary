@@ -40,13 +40,18 @@ def normalize_cache_stem(file_path: Path) -> str:
 
 
 def normalize_title_author_key(title: Optional[str], author: Optional[str] = None) -> str:
-    """Create a normalized lookup key from title and primary author."""
+    """Create a normalized lookup key from title and primary author (only when neither is a DTP/placeholder slug)."""
     if not title:
+        return ""
+    from .filename_parser import is_garbage_embedded_title, is_garbage_embedded_author
+    if is_garbage_embedded_title(title):
         return ""
     norm_t = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
     if len(norm_t) < 3:
         return ""
-    norm_a = re.sub(r"[^a-z0-9]+", " ", (author or "").lower()).strip()
+    norm_a = "" if is_garbage_embedded_author(author) else re.sub(r"[^a-z0-9]+", " ", (author or "").lower()).strip()
+    if not norm_a:
+        return ""
     return f"{norm_t}||{norm_a}"
 
 
@@ -223,6 +228,42 @@ class StateTracker:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gemini_batch_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_name TEXT UNIQUE NOT NULL,
+                    model TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    items_count INTEGER DEFAULT 0,
+                    estimated_input_tokens INTEGER DEFAULT 0,
+                    estimated_cost_usd REAL DEFAULT 0.0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_status ON gemini_batch_jobs (status)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gemini_batch_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT UNIQUE NOT NULL,
+                    job_name TEXT,
+                    status TEXT NOT NULL,
+                    prompt_text TEXT,
+                    fallback_title TEXT,
+                    fallback_author TEXT,
+                    original_metadata_json TEXT,
+                    ai_result_json TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_batch_items_status ON gemini_batch_items (status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_batch_items_job ON gemini_batch_items (job_name)")
 
     def get_file_record(self, file_path: Path) -> Optional[Dict[str, Any]]:
         norm_path = str(Path(file_path).resolve())
@@ -285,7 +326,7 @@ class StateTracker:
                 except Exception:
                     pass
                 return False
-            if status in ("QUARANTINED", "HAS_DRM", "IGNORED", "NO_ISBN"):
+            if status in ("QUARANTINED", "HAS_DRM", "IGNORED", "NO_ISBN", "PENDING_AI_BATCH"):
                 return False
             if status in ("FAILED", "NOT_FOUND", "NEEDS_REVIEW"):
                 return retry_failed
@@ -720,28 +761,174 @@ class StateTracker:
         output_tokens: int,
         cost_usd: float,
         usage_date: Optional[str] = None,
+        requests_increment: int = 1,
     ) -> Dict[str, Any]:
         """Atomically record a Gemini AI request's token usage and estimated USD cost for today."""
         day_str = usage_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         now_iso = datetime.now(timezone.utc).isoformat()
+        inc = max(1, int(requests_increment))
         try:
             with self._get_connection() as conn:
                 conn.execute(
                     """
                     INSERT INTO ai_usage_daily (
                         usage_date, requests_count, input_tokens, output_tokens, estimated_cost_usd, updated_at
-                    ) VALUES (?, 1, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(usage_date) DO UPDATE SET
-                        requests_count = ai_usage_daily.requests_count + 1,
+                        requests_count = ai_usage_daily.requests_count + excluded.requests_count,
                         input_tokens = ai_usage_daily.input_tokens + excluded.input_tokens,
                         output_tokens = ai_usage_daily.output_tokens + excluded.output_tokens,
                         estimated_cost_usd = ROUND(ai_usage_daily.estimated_cost_usd + excluded.estimated_cost_usd, 6),
                         updated_at = excluded.updated_at
                     """,
-                    (day_str, int(input_tokens), int(output_tokens), float(cost_usd), now_iso),
+                    (day_str, inc, int(input_tokens), int(output_tokens), float(cost_usd), now_iso),
                 )
         except Exception as e:
             logger.warning("Failed to record AI usage in SQLite: %s", e)
         return self.get_daily_ai_usage(day_str)
+
+    def queue_ai_batch_item(
+        self,
+        file_path: Path,
+        prompt_text: str,
+        fallback_title: Optional[str] = None,
+        fallback_author: Optional[str] = None,
+        original_metadata: Optional[BookMetadata] = None,
+    ) -> None:
+        """Queue a file's front-matter prompt for asynchronous Gemini Batch API processing."""
+        resolved = Path(file_path).resolve()
+        norm_path = str(resolved)
+        now = datetime.now(timezone.utc).isoformat()
+        orig_json = json.dumps(original_metadata.to_dict(), ensure_ascii=False) if original_metadata else None
+
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO gemini_batch_items
+                    (file_path, job_name, status, prompt_text, fallback_title, fallback_author,
+                     original_metadata_json, ai_result_json, error_message, created_at, updated_at)
+                VALUES (?, NULL, 'QUEUED', ?, ?, ?, ?, NULL, NULL, ?, ?)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    job_name = NULL,
+                    status = 'QUEUED',
+                    prompt_text = excluded.prompt_text,
+                    fallback_title = excluded.fallback_title,
+                    fallback_author = excluded.fallback_author,
+                    original_metadata_json = COALESCE(excluded.original_metadata_json, gemini_batch_items.original_metadata_json),
+                    ai_result_json = NULL,
+                    error_message = NULL,
+                    updated_at = excluded.updated_at
+                """,
+                (norm_path, prompt_text, fallback_title, fallback_author, orig_json, now, now),
+            )
+
+        self.record_failure(
+            resolved,
+            "Queued for Gemini Batch API (50% token cost savings)",
+            status="PENDING_AI_BATCH",
+            original_metadata=original_metadata,
+        )
+
+    def get_queued_ai_batch_items(self, limit: int = 1000) -> List[Dict[str, Any]]:
+        """Return items with status='QUEUED' ready to be submitted in a Gemini Batch API job."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM gemini_batch_items WHERE status = 'QUEUED' ORDER BY id ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_ai_batch_submitted(
+        self,
+        job_name: str,
+        model: str,
+        file_paths: List[str],
+        estimated_input_tokens: int = 0,
+        estimated_cost_usd: float = 0.0,
+    ) -> None:
+        """Record a newly created Gemini Batch API job and mark its items as SUBMITTED."""
+        if not job_name or not file_paths:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO gemini_batch_jobs
+                    (job_name, model, status, items_count, estimated_input_tokens, estimated_cost_usd, created_at, updated_at)
+                VALUES (?, ?, 'SUBMITTED', ?, ?, ?, ?, ?)
+                ON CONFLICT(job_name) DO UPDATE SET
+                    status = 'SUBMITTED',
+                    items_count = excluded.items_count,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    job_name,
+                    model,
+                    len(file_paths),
+                    int(estimated_input_tokens),
+                    float(estimated_cost_usd),
+                    now,
+                    now,
+                ),
+            )
+            conn.executemany(
+                """
+                UPDATE gemini_batch_items
+                SET job_name = ?, status = 'SUBMITTED', updated_at = ?
+                WHERE file_path = ?
+                """,
+                [(job_name, now, fp) for fp in file_paths],
+            )
+
+    def get_active_ai_batch_jobs(self) -> List[Dict[str, Any]]:
+        """Return all Gemini Batch API jobs that have been submitted and not yet harvested."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM gemini_batch_jobs WHERE status IN ('SUBMITTED', 'RUNNING', 'PENDING') ORDER BY id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_ai_batch_items_for_job(self, job_name: str) -> List[Dict[str, Any]]:
+        """Return items belonging to a specific Gemini Batch API job in order (omitting large prompt_text)."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, file_path, job_name, status, fallback_title, fallback_author,
+                       original_metadata_json, ai_result_json, error_message, created_at, updated_at
+                FROM gemini_batch_items
+                WHERE job_name = ?
+                ORDER BY id ASC
+                """,
+                (job_name,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_ai_batch_job_status(self, job_name: str, status: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE gemini_batch_jobs SET status = ?, updated_at = ? WHERE job_name = ?",
+                (status, now, job_name),
+            )
+
+    def complete_ai_batch_item(
+        self,
+        file_path: str,
+        ai_result: Optional[Dict[str, Any]] = None,
+        status: str = "COMPLETED",
+        error_message: Optional[str] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        res_json = json.dumps(ai_result, ensure_ascii=False) if ai_result else None
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE gemini_batch_items
+                SET status = ?, ai_result_json = ?, error_message = ?, updated_at = ?
+                WHERE file_path = ?
+                """,
+                (status, res_json, error_message, now, file_path),
+            )
+
 
 

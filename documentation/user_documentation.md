@@ -9,8 +9,8 @@ Welcome to the **MyLibrary** User Documentation. This guide covers the Central W
 MyLibrary consists of four integrated components:
 
 1. **Central Catalog Web Application (`/mylibrary/`)**: A Django + PostgreSQL web application indexing **1.15M+ unique catalog items** and **1.52M+ physical files** across Books, Magazines, Kindle, Audible, and Audiobooks.
-2. **Conversion & Import Status Dashboard (`/mylibrary/status/`)**: Real-time observability, interactive time-series charts, and manual review/approval workflow for `epubmeta` enrichment and NAS scanning.
-3. **Unified NAS Scanner & Enricher (`nas_scanner`)**: A background container (`docker_scanner_loop.py` + `sync_files.py` + `epubmeta`) that walks `/books` and `/audiobooks` every 4 hours, prioritizes new/modified files first, enriches `.epub` metadata via Open Library, Google Books, Amazon/Goodreads, and Gemini AI (with a hard daily cost cap), and syncs changes to `BookDB`.
+2. **Conversion & Import Status Dashboard (`/mylibrary/status/`) & Unenriched Waterfall (`/mylibrary/unenrichedstatus/`)**: Real-time observability, 1:1 reconciled enrichment accounting, 3-step mutually-exclusive `Needs Enriching` waterfall, interactive time-series charts, and manual review/approval workflow for `epubmeta` enrichment and NAS scanning.
+3. **Unified NAS Scanner & Enricher (`nas_scanner`)**: A background container (`docker_scanner_loop.py` + `sync_files.py` + `epubmeta`) that organizes incoming drop folders (`/toBooks`, `/toMags`, `/xtoAdult`) and immediately syncs new periodicals to `BookDB` at the start of every 4-hour cycle, walks `/books`, `/periodicals`, and `/audiobooks`, prioritizes new/modified files first, enriches `.epub` metadata via Open Library, Google Books, Amazon/Goodreads, and Gemini 50%-Off Batch API (with `max_daily_cost_usd` and optional `daily_cost_bypass_until` window), and syncs changes to `BookDB`.
 4. **CLI (`mylibrary_cli.py`) & MCP Server (`mylibrary_mcp.py`)**: Full command-line and AI-agent interfaces to every catalog, status, review, and log function.
 
 ---
@@ -21,7 +21,11 @@ Access the main catalog at **`http://192.168.1.43:8080/mylibrary/`**.
 
 ### Search, Filtering, Table of Contents (`toc:`) & On-Demand Enrichment
 
-- **Full-Catalog Search Across All Books, Periodicals & Conference Papers**: Search by title, author, Table of Contents (`toc:`), ISBN, ASIN, publisher, or physical filename (`files__file_name`). Plain `author:` queries also search contributor authors inside `catalog_periodical_toc`.
+- **Full-Catalog Search Across All Books, Periodicals & Conference Papers**: Search by title, author, Table of Contents (`toc:`), ISBN, ASIN, publisher, physical filename (`files__file_name` / `file:`), first character of filename (`fletter:A`, `fletter:0`, `fletter:#`), or structured operators (`author:`, `title:`, `cat:`, `tag:`, `pub:`, `format:`, `is:enriched`, `missing:cover`, `missing:author`, `-missing:author`, `missing:year`, `-exclude`). Plain `author:` queries also search contributor authors inside `catalog_periodical_toc`.
+- **Directional Year-Range Search & Sorting (`yyyy..zzzz`)**:
+  - Entering `1990..2000` (or `year:1990..2000` / `@1990..2000@`) filters books published between 1990 and 2000 and automatically sorts **ascending** so **1990** appears first.
+  - Entering `2000..1990` (or `year:2000..1990` / `@2000..1990@`) filters the same 1990–2000 window and automatically sorts **descending** so **2000** appears first.
+  - Single-year `@2026@` filters to that publication year sorted newest first, and explicit `sort:title` / `sort:newest` / `sort:oldest` or the Sort dropdown overrides the default range direction whenever desired.
 - **Table of Contents Extraction (`catalog_periodical_toc`) for Magazines, Conference Proceedings & Books**:
   - Parses and stores article/story/paper titles, section/track headings, contributor authors, and page numbers in `catalog_periodical_toc` and appends a bulleted `Table of Contents:` to the item's synopsis.
   - **In View Details (All Types)**: Click **`Extract Table of Contents`** in the Synopsis header or Table of Contents section inside **View Details** for any item type.
@@ -40,9 +44,17 @@ Access the main catalog at **`http://192.168.1.43:8080/mylibrary/`**.
 
 ---
 
-## 3. Pipeline & Enrichment Status Dashboard (`/mylibrary/status/`)
+## 3. Pipeline Status Dashboard (`/mylibrary/status/`) & Unenriched Waterfall (`/mylibrary/unenrichedstatus/`)
 
-Access the live status dashboard at **`http://192.168.1.43:8080/mylibrary/status/`** (or click **Status Dashboard** in the top bar of the main catalog).
+Access the live status dashboard at **`http://192.168.1.43:8080/mylibrary/status/`** and the 3-step unenriched waterfall at **`http://192.168.1.43:8080/mylibrary/unenrichedstatus/`** (or click **Unenriched Waterfall** from the Status Dashboard).
+
+### A0. Unenriched Books Waterfall (`/mylibrary/unenrichedstatus/`)
+
+- **1:1 Reconciled `Books` Summary**: Shows exact reconciled counts across `Complete / Enriched`, `Needs Enriching`, `Gemini AI Batch Queue (PENDING_AI_BATCH)`, `In Review`, `No Match`, and `Non-Ebook / Excluded`.
+- **3 Mutually-Exclusive Enrichment Steps** (each row opens `/mylibrary/?enrich_status=needs_enriching&q=...` ready for **∞ Auto-Loop**):
+  1. **Step 1 — Unknown Author (`missing:author`)**
+  2. **Step 2 — Known Author + Publication Year (`-missing:author @yyyy@`, newest to oldest)**
+  3. **Step 3 — Known Author + No Publication Year (`-missing:author missing:year fletter:<A-Z|0-9|#>`, bucketed by first character of filename)**
 
 ### A. Live Pipeline Activity & Next Scan Countdown
 

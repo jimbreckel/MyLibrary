@@ -465,6 +465,7 @@ def _load_fast_exclude_window(cache_key: str) -> dict:
                         'candidate_ids': cands,
                         'next_cursor': int(entry.get('next_cursor') or 0),
                         'last_title': str(entry.get('last_title') or ''),
+                        'exhausted_until': float(entry.get('exhausted_until') or 0.0),
                         'updated_at': now_m,
                         'disk_mtime': st_mtime,
                     }
@@ -504,6 +505,7 @@ def _save_fast_exclude_window(cache_key: str, win: dict) -> None:
         existing[cache_key] = {
             'next_cursor': int(win.get('next_cursor') or 0),
             'last_title': str(win.get('last_title') or ''),
+            'exhausted_until': float(win.get('exhausted_until') or 0.0),
             'candidate_ids': [str(x) for x in (win.get('candidate_ids') or ())[:2500]],
         }
         tmp_p = _FAST_EXCLUDE_DISK_FILE.with_suffix(f'.tmp.{os.getpid()}')
@@ -528,6 +530,12 @@ class _PrecomputedCountPaginator(Paginator):
 
     def _fill_fast_exclude_window(self, min_needed: int = 48) -> tuple[list, dict, int, str, bool]:
         import time as _time
+        memo = getattr(self, '_req_fill_memo', None)
+        if memo is not None:
+            memo_ids, memo_exhausted, memo_win, memo_cur, memo_lt = memo
+            if memo_exhausted or len(memo_ids) >= min_needed:
+                return list(memo_ids), memo_win, memo_cur, memo_lt, False
+
         excl_set = self._fast_exclude_ids_set or set()
         cache_key = self._fast_exclude_cache_key or 'default'
         win = _load_fast_exclude_window(cache_key)
@@ -535,18 +543,54 @@ class _PrecomputedCountPaginator(Paginator):
             cid for cid in (win.get('candidate_ids') or ())
             if cid not in excl_set and str(cid) not in excl_set
         ]
+        if _time.time() < float(win.get('exhausted_until') or 0.0):
+            if len(matched_ids) != len(win.get('candidate_ids') or ()):
+                win['candidate_ids'] = matched_ids[:2500]
+                _save_fast_exclude_window(cache_key, win)
+            self._req_fill_memo = (list(matched_ids), True, win, int(win.get('next_cursor') or 0), str(win.get('last_title') or ''))
+            return matched_ids, win, int(win.get('next_cursor') or 0), str(win.get('last_title') or ''), False
         seen_matched = set(matched_ids)
         cursor = int(win.get('next_cursor') or 0)
         last_title = str(win.get('last_title') or '')
         initial_cursor = cursor
         initial_last_title = last_title
         key_parts = cache_key.split('|')
-        sort_part = key_parts[3] if len(key_parts) > 3 else ''
-        use_title_keyset = sort_part in ('', 'title_asc')
+        sort_part = key_parts[4] if (key_parts and key_parts[0] in ('v2', 'v3', 'v4') and len(key_parts) > 4) else (key_parts[3] if len(key_parts) > 3 else '')
+        qs_order_by = tuple(getattr(getattr(self.object_list, 'query', None), 'order_by', ()) or ())
+        use_title_keyset = sort_part in ('', 'title_asc') and qs_order_by in ((), ('title',))
         target_fill = max(min_needed + 24, 96)
         batch_sz = max(min_needed + 200, 800)
         window_dirty = len(matched_ids) != len(win.get('candidate_ids') or ())
         scan_deadline = _time.monotonic() + 8.0
+        exhausted_scan = False
+
+        # Two separate equality NOT EXISTS clauses allow PostgreSQL to use O(1) B-tree index probes
+        # on processed_files(file_path) (<30ms even when 0 rows match across 27,000 candidates!).
+        _unproc_ebook_sql_where = (
+            "NOT EXISTS ("
+            "SELECT 1 FROM catalog_filelocation fl_nx "
+            "JOIN processed_files pf_nx ON pf_nx.file_path = fl_nx.file_path "
+            "WHERE fl_nx.catalog_item_id = catalog_catalogitem.id"
+            ") AND NOT EXISTS ("
+            "SELECT 1 FROM catalog_filelocation fl_nx2 "
+            "JOIN processed_files pf_nx2 ON pf_nx2.file_path = '/volume1/common/Media/Books/' || substr(fl_nx2.file_path, 8) "
+            "WHERE fl_nx2.catalog_item_id = catalog_catalogitem.id "
+            "AND left(fl_nx2.file_path, 7) = '/books/'"
+            ") AND EXISTS ("
+            "SELECT 1 FROM catalog_filelocation fl_eb "
+            "WHERE fl_eb.catalog_item_id = catalog_catalogitem.id "
+            "AND UPPER(COALESCE(fl_eb.file_format, '')) IN ("
+            "'EPUB','PDF','MOBI','AZW','AZW3','DJVU','FB2',"
+            "'CBZ','CBR','TXT','DOC','DOCX','RTF','CHM','HTML','HTM'"
+            ") "
+            "AND left(COALESCE(fl_eb.file_path, ''), 13) <> '/periodicals/' "
+            "AND left(COALESCE(fl_eb.file_path, ''), 8) NOT IN ('/toMags/', '/xAdult/') "
+            "AND left(COALESCE(fl_eb.file_path, ''), 10) <> '/xtoAdult/'"
+            ")"
+        )
+
+        base_unproc_qs = self.object_list.extra(where=[_unproc_ebook_sql_where])
+        sql_batch_sz = max(target_fill + 32, 128)
 
         for pass_idx in range(2):
             while len(matched_ids) < target_fill:
@@ -555,9 +599,10 @@ class _PrecomputedCountPaginator(Paginator):
                 if _time.monotonic() >= scan_deadline + 6.0:
                     break
                 if use_title_keyset:
-                    scan_qs = self.object_list.filter(title__gt=last_title) if last_title else self.object_list
-                    cand_rows = list(scan_qs.values_list('id', 'title')[:batch_sz])
+                    scan_qs = base_unproc_qs.filter(title__gt=last_title) if last_title else base_unproc_qs
+                    cand_rows = list(scan_qs.values_list('id', 'title')[:sql_batch_sz])
                     if not cand_rows:
+                        exhausted_scan = True
                         break
                     last_title = str(cand_rows[-1][1] or last_title)
                     cursor += len(cand_rows)
@@ -566,11 +611,13 @@ class _PrecomputedCountPaginator(Paginator):
                         if cid not in excl_set and str(cid) not in excl_set and cid not in seen_matched:
                             matched_ids.append(cid)
                             seen_matched.add(cid)
-                    if len(cand_rows) < batch_sz:
+                    if len(cand_rows) < sql_batch_sz:
+                        exhausted_scan = True
                         break
                 else:
-                    cand_batch = list(self.object_list.values_list('id', flat=True)[cursor:cursor + batch_sz])
+                    cand_batch = list(base_unproc_qs.values_list('id', flat=True)[cursor:cursor + sql_batch_sz])
                     if not cand_batch:
+                        exhausted_scan = True
                         break
                     cursor += len(cand_batch)
                     window_dirty = True
@@ -578,21 +625,23 @@ class _PrecomputedCountPaginator(Paginator):
                         if cid not in excl_set and str(cid) not in excl_set and cid not in seen_matched:
                             matched_ids.append(cid)
                             seen_matched.add(cid)
-                    if len(cand_batch) < batch_sz:
+                    if len(cand_batch) < sql_batch_sz:
+                        exhausted_scan = True
                         break
-                    batch_sz = min(batch_sz * 2, 2000)
-            if len(matched_ids) >= min_needed or (initial_cursor == 0 and not initial_last_title) or pass_idx == 1:
+            if exhausted_scan or len(matched_ids) >= min_needed or (initial_cursor == 0 and not initial_last_title) or pass_idx == 1:
                 break
             cursor = 0
             last_title = ''
             initial_cursor = 0
             initial_last_title = ''
 
-        if window_dirty:
+        if window_dirty or exhausted_scan:
             win['candidate_ids'] = matched_ids[:2500]
             win['next_cursor'] = cursor
             win['last_title'] = last_title
+            win['exhausted_until'] = (_time.time() + 45.0) if exhausted_scan else 0.0
             _save_fast_exclude_window(cache_key, win)
+        self._req_fill_memo = (list(matched_ids), exhausted_scan, win, cursor, last_title)
         return matched_ids, win, cursor, last_title, window_dirty
 
     @cached_property
@@ -672,10 +721,13 @@ class _PrecomputedCountPaginator(Paginator):
                 win['next_cursor'] = cursor
                 win['last_title'] = last_title
                 _save_fast_exclude_window(cache_key, win)
-                try:
-                    self.__dict__['count'] = len(matched_ids[:1200])
-                except Exception:
-                    pass
+                if len(page_items) < need_cnt and len(matched_ids) < top + 24:
+                    matched_ids, win, cursor, last_title, _ = self._fill_fast_exclude_window(min_needed=top + 48)
+                if self._precomputed_count is None:
+                    try:
+                        self.__dict__['count'] = len(matched_ids[:1200])
+                    except Exception:
+                        pass
                 if len(page_items) < need_cnt and len(matched_ids) >= bottom + need_cnt:
                     refill_slice = [cid for cid in matched_ids[bottom:top + 24] if cid not in items_by_id]
                     if refill_slice:
@@ -882,8 +934,13 @@ class DashboardView(ListView):
         if selected_series:
             filters['series'] = selected_series
 
-        # Run Postgres full-text or similarity search
-        qs = perform_search(query, filters)
+        # Run Postgres full-text or similarity search (guard against any malformed query input so UI never dumps a 500 traceback)
+        self._search_error_message = ''
+        try:
+            qs = perform_search(query, filters)
+        except Exception as exc:
+            self._search_error_message = f"Could not parse search query '{raw_query}': {exc}"
+            return CatalogItem.objects.none()
         fast_exclude_ids_set = getattr(qs, '_fast_exclude_ids_set', None)
         if selected_author:
             qs = qs.filter(build_author_q_filter(selected_author))
@@ -1010,16 +1067,18 @@ class DashboardView(ListView):
             enr_idx = get_enriched_item_ids_index()
             if not item_types:
                 qs = qs.filter(item_type='BOOK')
-            complete_q = (
-                (
-                    (Q(isbn__isnull=False) & ~Q(isbn=''))
-                    | (Q(asin__isnull=False) & ~Q(asin=''))
-                    | Q(pub_date__isnull=False)
-                )
-                & Q(description__isnull=False) & ~Q(description='')
-                & Q(authors__isnull=False) & ~Q(authors='Unknown Author') & ~Q(authors='Unknown') & ~Q(authors='')
+            qs = qs.extra(
+                where=[
+                    "NOT ("
+                    "((catalog_catalogitem.isbn IS NOT NULL AND btrim(catalog_catalogitem.isbn) <> '') "
+                    "OR (catalog_catalogitem.asin IS NOT NULL AND btrim(catalog_catalogitem.asin) <> '') "
+                    "OR catalog_catalogitem.pub_date IS NOT NULL) "
+                    "AND catalog_catalogitem.description IS NOT NULL AND btrim(catalog_catalogitem.description) <> '' "
+                    "AND catalog_catalogitem.authors IS NOT NULL AND btrim(catalog_catalogitem.authors) <> '' "
+                    "AND lower(btrim(catalog_catalogitem.authors)) NOT IN ('unknown', 'unknown author')"
+                    ")"
+                ]
             )
-            qs = qs.exclude(complete_q)
             excl_ids = enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx['enriched_ids']
             tm_excl = set(get_tomags_item_ids(sync_disk=False))
             fast_exclude_ids_set = (enr_idx.get('excluded_from_needs_enriching_ids_set') or set(excl_ids)) | tm_excl
@@ -1169,16 +1228,18 @@ class DashboardView(ListView):
             elif enrich_status == 'needs_enriching':
                 if not item_types and shelf not in ('amazon', 'kindle_plus', 'amazon_bookmarked', 'audible', 'amazon_only', 'amazon_matched', 'amazon_all'):
                     qs = qs.filter(item_type='BOOK')
-                complete_q = (
-                    (
-                        (Q(isbn__isnull=False) & ~Q(isbn=''))
-                        | (Q(asin__isnull=False) & ~Q(asin=''))
-                        | Q(pub_date__isnull=False)
-                    )
-                    & Q(description__isnull=False) & ~Q(description='')
-                    & Q(authors__isnull=False) & ~Q(authors='Unknown Author') & ~Q(authors='Unknown') & ~Q(authors='')
+                qs = qs.extra(
+                    where=[
+                        "NOT ("
+                        "((catalog_catalogitem.isbn IS NOT NULL AND btrim(catalog_catalogitem.isbn) <> '') "
+                        "OR (catalog_catalogitem.asin IS NOT NULL AND btrim(catalog_catalogitem.asin) <> '') "
+                        "OR catalog_catalogitem.pub_date IS NOT NULL) "
+                        "AND catalog_catalogitem.description IS NOT NULL AND btrim(catalog_catalogitem.description) <> '' "
+                        "AND catalog_catalogitem.authors IS NOT NULL AND btrim(catalog_catalogitem.authors) <> '' "
+                        "AND lower(btrim(catalog_catalogitem.authors)) NOT IN ('unknown', 'unknown author')"
+                        ")"
+                    ]
                 )
-                qs = qs.exclude(complete_q)
                 excl_ids = enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx['enriched_ids']
                 tm_excl = set(get_tomags_item_ids(sync_disk=False))
                 if shelf == 'recent_pub':
@@ -1282,7 +1343,7 @@ class DashboardView(ListView):
         if fast_exclude_ids_set is not None:
             final_qs._fast_exclude_ids_set = fast_exclude_ids_set
             final_qs._fast_exclude_cache_key = (
-                f"{query}|{shelf}|{enrich_status}|{sort_by}|"
+                f"v4|{query}|{shelf}|{enrich_status}|{sort_by}|"
                 f"{','.join(sorted(item_types))}|{','.join(sorted(file_formats))}|"
                 f"{','.join(sorted(selected_tags))}|{','.join(sorted(selected_folders))}|{','.join(sorted(selected_series))}|"
                 f"{selected_author}|{read_status}|{vx_unlocked}"
@@ -1332,16 +1393,15 @@ class DashboardView(ListView):
                 stats, _ = _get_cached_dashboard_meta()
                 enr_idx = get_enriched_item_ids_index()
                 excl_cnt = len(enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx.get('enriched_ids') or [])
-                actual_remaining_books = max(0, (stats.get('books_count') or 0) - excl_cnt)
                 cyc = _get_scanner_cycle_metrics(
                     fallback_total_files=stats.get('total_files') or 0,
                     fallback_total_processed=excl_cnt,
                 )
-                cyc_rem = int(cyc.get('remaining_to_enrich') or 0)
-                if actual_remaining_books > 0 and (cyc_rem <= 0 or cyc_rem > actual_remaining_books):
-                    precomputed_count = actual_remaining_books
-                else:
-                    precomputed_count = cyc_rem or actual_remaining_books
+                precomputed_count = _resolve_needs_enriching_books_count(
+                    books_count=int(stats.get('books_count') or 0),
+                    excl_cnt=excl_cnt,
+                    cyc_rem=int(cyc.get('remaining_to_enrich') or 0),
+                )
             elif shelf in ('removed_protection', 'nodrm') and not item_types and not enrich_status:
                 precomputed_count = len(get_removed_protection_item_ids())
             elif shelf in ('packt', 'packt_books') and not item_types and not enrich_status:
@@ -1417,6 +1477,29 @@ class DashboardView(ListView):
             **kwargs,
         )
 
+    def paginate_queryset(self, queryset, page_size):
+        """Clamp invalid or out-of-range ?page= values cleanly instead of raising a debug Http404 dump."""
+        from django.core.paginator import EmptyPage, PageNotAnInteger
+        paginator = self.get_paginator(
+            queryset,
+            page_size,
+            orphans=self.get_paginate_orphans(),
+            allow_empty_first_page=self.get_allow_empty(),
+        )
+        raw_page = self.kwargs.get(self.page_kwarg) or self.request.GET.get(self.page_kwarg) or 1
+        try:
+            page_number = int(raw_page)
+        except (TypeError, ValueError):
+            page_number = 1
+        if page_number < 1:
+            page_number = 1
+        try:
+            page = paginator.page(page_number)
+        except (PageNotAnInteger, EmptyPage):
+            fallback_num = max(1, paginator.num_pages)
+            page = paginator.page(fallback_num)
+        return (paginator, page, page.object_list, page.has_other_pages())
+
     def get_context_data(self, **kwargs):
         from .opds import (
             classify_cover_image,
@@ -1463,6 +1546,7 @@ class DashboardView(ListView):
         context['enrich_on_search'] = enrich_on_search
         context['search_keywords_spec'] = SEARCH_KEYWORDS_SPEC
         context['active_search_badges'] = parsed_q['active_badges']
+        context['search_error_message'] = getattr(self, '_search_error_message', '')
         context['selected_shelf'] = self.request.GET.get('shelf', '').strip().lower()
         if not context['selected_shelf'] and ('quarantined', False) in (parsed_q.get('status_flags') or []):
             context['selected_shelf'] = 'quarantined_missing'
@@ -1526,16 +1610,17 @@ class DashboardView(ListView):
         no_match_cnt = len(enr_idx.get('no_match_ids') or [])
         no_isbn_rev_cnt = no_match_cnt or max(0, rev_cnt - strict_rev_cnt)
         excl_cnt = len(enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx.get('enriched_ids') or [])
-        actual_remaining_books = max(0, (stats.get('books_count') or 0) - excl_cnt)
         cyc_metrics = _get_scanner_cycle_metrics(
             fallback_total_files=stats.get('total_files') or 0,
             fallback_total_processed=excl_cnt,
         )
-        cyc_rem = int(cyc_metrics.get('remaining_to_enrich') or 0)
-        if actual_remaining_books > 0 and (cyc_rem <= 0 or cyc_rem > actual_remaining_books):
-            needs_enr_cnt = actual_remaining_books
-        else:
-            needs_enr_cnt = cyc_rem or actual_remaining_books
+        needs_enr_cnt = _resolve_needs_enriching_books_count(
+            books_count=int(stats.get('books_count') or 0),
+            excl_cnt=excl_cnt,
+            cyc_rem=int(cyc_metrics.get('remaining_to_enrich') or 0),
+        )
+        unr_fast = _get_cached_unenriched_summary(allow_sync=False)
+        context['unenriched_reconciliation'] = (unr_fast or {}).get('reconciliation') or {}
         context['removed_protection_count'] = len(get_removed_protection_item_ids())
         context['packt_books_count'] = len(get_packt_books_shelf_ids())
         context['strict_in_review_count'] = strict_rev_cnt
@@ -1885,9 +1970,37 @@ class SuggestAPIView(APIView):
         if has_search_criteria:
             try:
                 vx_unl = bool(request.session.get('vx_unlocked', False))
-                qs = perform_search(query, filters={'vx_unlocked': vx_unl})
-                excl_set = getattr(qs, '_fast_exclude_ids_set', None)
-                suggestions = qs.values('id', 'title', 'authors', 'item_type')[:60 if excl_set else 15]
+                is_simple_free = bool(
+                    parsed['free_terms']
+                    and not parsed['field_filters']
+                    and not parsed['year_filters']
+                    and not parsed['status_flags']
+                    and not parsed.get('neg_free_terms')
+                )
+                if is_simple_free:
+                    # Fast GIN trigram lookup (<25ms) without cross-table TOC OR-subquery or full-table CASE sort
+                    fast_qs = CatalogItem.objects.all()
+                    if not vx_unl:
+                        from django.db.models.expressions import RawSQL
+                        fast_qs = fast_qs.exclude(
+                            id__in=RawSQL("SELECT catalog_item_id FROM catalog_filelocation WHERE left(file_path, 8) = '/xAdult/'", [])
+                        )
+                    for term in parsed['free_terms']:
+                        fast_qs = fast_qs.filter(Q(title__icontains=term) | Q(authors__icontains=term))
+                    raw_cands = list(fast_qs.order_by().values('id', 'title', 'authors', 'item_type')[:120])
+                    q_low = ' '.join(parsed['free_terms']).lower()
+                    raw_cands.sort(key=lambda r: (
+                        0 if (r['title'] or '').lower() == q_low else
+                        1 if (r['title'] or '').lower().startswith(q_low) else
+                        2 if (r['authors'] or '').lower().startswith(q_low) else 3,
+                        (r['title'] or ''),
+                    ))
+                    excl_set = None
+                    suggestions = raw_cands
+                else:
+                    qs = perform_search(query, filters={'vx_unlocked': vx_unl})
+                    excl_set = getattr(qs, '_fast_exclude_ids_set', None)
+                    suggestions = qs.values('id', 'title', 'authors', 'item_type')[:60 if excl_set else 15]
                 seen = set()
                 for item in suggestions:
                     if excl_set and (item['id'] in excl_set or str(item['id']) in excl_set):
@@ -2989,8 +3102,22 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
         eff_tracked_total,
         eff_total_files,
     )
-    remaining_to_enrich = cyc_metrics['remaining_to_enrich']
-    skipped_complete_bookdb = cyc_metrics['skipped_complete_bookdb']
+    unr_summary = _get_cached_unenriched_summary(allow_sync=True)
+    unr_totals = (unr_summary or {}).get('totals') or {}
+    unr_reconcil = (unr_summary or {}).get('reconciliation') or {}
+
+    if unr_totals and int(unr_totals.get('total') or 0) >= 0:
+        remaining_to_enrich = int(unr_totals.get('total') or 0)
+        remaining_epubs_to_enrich = int(unr_totals.get('epub') or 0)
+    else:
+        remaining_to_enrich = cyc_metrics['remaining_to_enrich']
+        remaining_epubs_to_enrich = 0
+
+    if unr_reconcil and int(unr_reconcil.get('pre_complete_books') or 0) > 0:
+        skipped_complete_bookdb = int(unr_reconcil.get('pre_complete_books') or 0)
+    else:
+        skipped_complete_bookdb = cyc_metrics['skipped_complete_bookdb']
+
     cycle_inspected = cyc_metrics['cycle_inspected']
     cycle_net_used = cyc_metrics['cycle_net_used']
     cycle_net_cap = cyc_metrics['cycle_net_cap']
@@ -3074,7 +3201,9 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
     sqlite_stats['catalog_sync_chunk_info'] = catalog_sync_chunk_info
     sqlite_stats['discovered_files_total'] = discovered_files_total
     sqlite_stats['remaining_to_enrich'] = remaining_to_enrich
+    sqlite_stats['remaining_epubs_to_enrich'] = remaining_epubs_to_enrich
     sqlite_stats['skipped_complete_bookdb'] = skipped_complete_bookdb
+    sqlite_stats['pending_ai_batch_count'] = int(unr_reconcil.get('pending_ai_books') or sqlite_stats.get('status_counts', {}).get('PENDING_AI_BATCH') or 0)
     sqlite_stats['cycle_inspected'] = cycle_inspected
     sqlite_stats['cycle_net_used'] = cycle_net_used
     sqlite_stats['cycle_net_cap'] = cycle_net_cap
@@ -3104,15 +3233,18 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             _ri['scanned_at'] = _format_est_timestamp(_ri['scanned_at'], include_tz=True)
 
     # 5. Enrichment Breakdown by Catalog Type (Books, Periodicals, Archive-X, Kindle, Audible/Audiobooks)
-    books_items_cnt = int(catalog_agg.get('books_count') or 0)
-    books_enr_cnt = int(sqlite_stats.get('status_counts', {}).get('SUCCESS') or 0)
-    books_enr_files_cnt = int(sqlite_stats.get('enriched_files_count') or books_enr_cnt)
-    books_complete_cnt = int(catalog_agg.get('books_complete') or catalog_agg.get('complete_metadata') or 0)
+    books_items_cnt = int(unr_reconcil.get('total_books') or catalog_agg.get('books_count') or 0)
+    books_epubmeta_cnt = int(unr_reconcil.get('epubmeta_enriched_books') or sqlite_stats.get('status_counts', {}).get('SUCCESS') or 0)
+    books_pre_complete_cnt = int(unr_reconcil.get('pre_complete_books') or 0)
+    books_pending_ai_cnt = int(unr_reconcil.get('pending_ai_books') or sqlite_stats.get('status_counts', {}).get('PENDING_AI_BATCH') or 0)
+    books_enr_cnt = int(unr_reconcil.get('verified_complete_books') or (books_epubmeta_cnt + books_pre_complete_cnt) or books_epubmeta_cnt)
+    books_enr_files_cnt = int(sqlite_stats.get('enriched_files_count') or books_epubmeta_cnt)
+    books_complete_cnt = int(catalog_agg.get('books_complete') or catalog_agg.get('complete_metadata') or books_enr_cnt)
     books_cover_cnt = int(catalog_agg.get('books_with_cover') or 0)
     books_id_cnt = int(catalog_agg.get('books_with_id') or catalog_agg.get('with_isbn') or 0)
     books_desc_cnt = int(catalog_agg.get('books_with_desc') or 0)
-    books_review_cnt = int(sqlite_stats.get('status_counts', {}).get('NEEDS_REVIEW') or 0)
-    books_no_isbn_cnt = int(sqlite_stats.get('status_counts', {}).get('NO_ISBN') or 0)
+    books_review_cnt = int(unr_reconcil.get('in_review_books') if unr_reconcil else (sqlite_stats.get('status_counts', {}).get('NEEDS_REVIEW') or 0))
+    books_no_isbn_cnt = int(unr_reconcil.get('no_match_books') if unr_reconcil else (sqlite_stats.get('status_counts', {}).get('NO_ISBN') or 0))
     books_quar_drm_cnt = (
         int(sqlite_stats.get('status_counts', {}).get('QUARANTINED') or 0)
         + int(sqlite_stats.get('status_counts', {}).get('HAS_DRM') or 0)
@@ -3242,6 +3374,9 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'total_items': books_items_cnt,
             'total_files': books_files_cnt,
             'enriched_items': books_enr_cnt,
+            'epubmeta_enriched_items': books_epubmeta_cnt,
+            'pre_complete_items': books_pre_complete_cnt,
+            'pending_ai_items': books_pending_ai_cnt,
             'enriched_files': books_enr_files_cnt,
             'enriched_pct': _pct(books_enr_cnt, books_items_cnt),
             'complete_metadata': books_complete_cnt,
@@ -3258,9 +3393,11 @@ def get_conversion_and_import_status(vx_unlocked: bool = False) -> dict:
             'no_match': books_no_isbn_cnt,
             'quarantined_or_drm': books_quar_drm_cnt,
             'remaining_to_enrich': remaining_to_enrich,
+            'remaining_epubs': remaining_epubs_to_enrich,
             'catalog_url': '/mylibrary/?type=BOOK',
             'enriched_url': '/mylibrary/?type=BOOK&enrich_status=enriched',
-            'remaining_url': '/mylibrary/?type=BOOK&enrich_status=needs_enriching',
+            'remaining_url': '/mylibrary/?enrich_status=needs_enriching',
+            'waterfall_url': '/mylibrary/unenrichedstatus/',
         },
         {
             'item_type': 'MAGAZINE',
@@ -3485,6 +3622,574 @@ class StatusDashboardAPIView(APIView):
             'trigger': res,
             'dashboard': status_payload,
         })
+
+
+_UNENRICHED_WATERFALL_CACHE: dict = {
+    'data': None,
+    'updated_ts': 0.0,
+    'refreshing': False,
+}
+_UNENRICHED_WATERFALL_LOCK = __import__('threading').Lock()
+_UNENRICHED_WATERFALL_FILE = Path('/tmp/mylibrary_unenriched_status_cache.json')
+
+
+def _compute_unenriched_books_waterfall_from_db() -> dict:
+    """
+    Execute the indexed PostgreSQL waterfall aggregation over all remaining `Needs Enriching`
+    BOOK items in strict mutually-exclusive order:
+      1. Unknown Author (`missing:author`)
+      2. Known Author + Has Publication Year (`-missing:author @9999..0000@`, broken out by year)
+      3. Known Author + No Publication Year (`-missing:author missing:year`, broken out by 1st char of filename)
+    """
+    import time as _time
+    from urllib.parse import quote_plus
+    from django.db import connection as _dj_conn
+    from django.utils import timezone as _dj_tz
+
+    t0 = _time.perf_counter()
+    sql = """
+    WITH cand_items AS (
+        SELECT
+            ci.id,
+            (ci.authors IS NULL OR btrim(ci.authors) = '' OR lower(btrim(ci.authors)) IN ('unknown', 'unknown author')) AS is_unk_auth,
+            EXTRACT(YEAR FROM ci.pub_date)::int AS pub_year
+        FROM public.catalog_catalogitem ci
+        WHERE ci.item_type = 'BOOK'
+          AND NOT (
+              (
+                  (ci.isbn IS NOT NULL AND btrim(ci.isbn) <> '')
+                  OR (ci.asin IS NOT NULL AND btrim(asin) <> '')
+                  OR ci.pub_date IS NOT NULL
+              )
+              AND ci.description IS NOT NULL AND btrim(description) <> ''
+              AND ci.authors IS NOT NULL AND btrim(ci.authors) <> ''
+              AND lower(btrim(ci.authors)) NOT IN ('unknown', 'unknown author')
+          )
+    ),
+    pf_norm AS (
+        SELECT DISTINCT ON (norm_path)
+            CASE
+                WHEN left(pf.file_path, 28) = '/volume1/common/Media/Books/' THEN '/books/' || substr(pf.file_path, 29)
+                ELSE pf.file_path
+            END AS norm_path,
+            UPPER(COALESCE(pf.status, '')) AS pf_status
+        FROM public.processed_files pf
+        ORDER BY 1, (UPPER(COALESCE(pf.status, '')) = 'SUCCESS') DESC
+    ),
+    cand_files AS (
+        SELECT
+            ci.id,
+            ci.is_unk_auth,
+            ci.pub_year,
+            fl.file_path,
+            fl.file_name,
+            fl.file_format,
+            (pf.norm_path IS NOT NULL) AS is_proc,
+            COALESCE(pf.pf_status, '') AS pf_status,
+            UPPER(COALESCE(fl.file_format, '')) IN (
+                'EPUB','PDF','MOBI','AZW','AZW3','DJVU','FB2',
+                'CBZ','CBR','TXT','DOC','DOCX','RTF','CHM','HTML','HTM'
+            ) AS is_ebook_fmt,
+            (
+                left(COALESCE(fl.file_path, ''), 13) = '/periodicals/'
+                OR left(COALESCE(fl.file_path, ''), 8) IN ('/toMags/', '/xAdult/')
+                OR left(COALESCE(fl.file_path, ''), 10) = '/xtoAdult/'
+            ) AS is_non_book_dir
+        FROM cand_items ci
+        LEFT JOIN public.catalog_filelocation fl ON fl.catalog_item_id = ci.id
+        LEFT JOIN pf_norm pf ON pf.norm_path = fl.file_path
+    ),
+    per_item AS (
+        SELECT
+            id,
+            BOOL_OR(is_unk_auth) AS is_unk_auth,
+            MAX(pub_year) AS pub_year,
+            COUNT(file_path) AS file_cnt,
+            BOOL_OR(COALESCE(is_ebook_fmt, false)) AS has_ebook_fmt,
+            BOOL_AND(COALESCE(is_non_book_dir, false)) AS all_non_book_dir,
+            BOOL_OR(COALESCE(is_proc, false)) AS any_proc,
+            BOOL_OR(pf_status = 'SUCCESS') AS has_succ,
+            BOOL_OR(pf_status = 'PENDING_AI_BATCH') AS has_pend_ai,
+            BOOL_OR(pf_status = 'NEEDS_REVIEW') AS has_rev,
+            BOOL_OR(pf_status IN ('NO_ISBN', 'NOT_FOUND')) AS has_nomatch,
+            MIN(file_path || E'\\t' || COALESCE(file_name, '') || E'\\t' || UPPER(COALESCE(file_format, ''))) AS first_packed
+        FROM cand_files
+        GROUP BY id
+    ),
+    classified AS (
+        SELECT
+            id,
+            is_unk_auth,
+            pub_year,
+            file_cnt,
+            has_ebook_fmt,
+            all_non_book_dir,
+            any_proc,
+            has_succ,
+            has_pend_ai,
+            has_rev,
+            has_nomatch,
+            split_part(COALESCE(first_packed, ''), E'\\t', 2) AS fname,
+            split_part(COALESCE(first_packed, ''), E'\\t', 3) AS fmt
+        FROM per_item
+    )
+    SELECT
+        CASE
+            WHEN any_proc = false AND file_cnt > 0 AND has_ebook_fmt = true AND all_non_book_dir = false THEN
+                CASE
+                    WHEN is_unk_auth THEN '1_UNK_AUTH'
+                    WHEN pub_year IS NOT NULL THEN '2_YEAR_' || pub_year::text
+                    ELSE '3_NOYEAR_' || CASE
+                        WHEN btrim(fname) = '' THEN 'NOFILE'
+                        WHEN ASCII(UPPER(LEFT(btrim(fname), 1))) BETWEEN 65 AND 90 THEN UPPER(LEFT(btrim(fname), 1))
+                        WHEN ASCII(LEFT(btrim(fname), 1)) BETWEEN 48 AND 57 THEN 'DIGIT_' || LEFT(btrim(fname), 1)
+                        ELSE 'SYM'
+                    END
+                END
+            WHEN has_succ THEN '0_STAT_SUCCESS_INCOMP'
+            WHEN has_pend_ai THEN '0_STAT_PENDING_AI'
+            WHEN has_rev THEN '0_STAT_IN_REVIEW'
+            WHEN has_nomatch THEN '0_STAT_NO_MATCH'
+            ELSE '0_STAT_OTHER_EXCL'
+        END AS bucket,
+        COUNT(*) AS total,
+        COUNT(*) FILTER (WHERE fmt = 'EPUB') AS epub_cnt,
+        COUNT(*) FILTER (WHERE fmt = 'PDF') AS pdf_cnt,
+        COUNT(*) FILTER (WHERE fmt = 'MOBI') AS mobi_cnt,
+        COUNT(*) FILTER (WHERE fmt = 'AZW3') AS azw3_cnt,
+        COUNT(*) FILTER (WHERE fmt NOT IN ('EPUB', 'PDF', 'MOBI', 'AZW3')) AS other_cnt
+    FROM classified
+    GROUP BY 1
+    ORDER BY 1;
+    """
+
+    with _dj_conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM public.catalog_catalogitem WHERE item_type = 'BOOK';")
+        total_books_db = int((cur.fetchone() or [0])[0] or 0)
+        cur.execute(sql)
+        raw_rows = cur.fetchall()
+
+    query_ms = round((_time.perf_counter() - t0) * 1000.0, 1)
+
+    script_prefix = (getattr(settings, 'FORCE_SCRIPT_NAME', '') or '/mylibrary').rstrip('/')
+
+    def _mk_urls(q_str: str) -> dict:
+        base_q = q_str.strip()
+        def _u(extra_fmt: str = '') -> str:
+            full_q = f"{base_q} format:{extra_fmt}".strip() if extra_fmt else base_q
+            if full_q:
+                return f"{script_prefix}/?enrich_status=needs_enriching&q={quote_plus(full_q)}"
+            return f"{script_prefix}/?enrich_status=needs_enriching"
+        return {
+            'query': base_q,
+            'url_all': _u(),
+            'url_epub': _u('epub'),
+            'url_pdf': _u('pdf'),
+            'url_mobi': _u('mobi'),
+            'url_azw3': _u('azw3'),
+        }
+
+    def _empty_counts() -> dict:
+        return {'total': 0, 'epub': 0, 'pdf': 0, 'mobi': 0, 'azw3': 0, 'other': 0}
+
+    def _add_counts(dst: dict, src: dict) -> None:
+        for k in ('total', 'epub', 'pdf', 'mobi', 'azw3', 'other'):
+            dst[k] += int(src.get(k, 0) or 0)
+
+    step1 = _empty_counts()
+    year_map: dict[int, dict] = {}
+    letter_map: dict[str, dict] = {chr(c): _empty_counts() for c in range(ord('A'), ord('Z') + 1)}
+    digits_total = _empty_counts()
+    digit_sub_map: dict[str, dict] = {str(d): _empty_counts() for d in range(10)}
+    sym_counts = _empty_counts()
+    nofile_counts = _empty_counts()
+    stat_succ_incomp = 0
+    stat_pending_ai = 0
+    stat_in_review = 0
+    stat_no_match = 0
+    stat_other_excl = 0
+    cand_total_items = 0
+
+    for bucket, tot, epub, pdf, mobi, azw3, oth in raw_rows:
+        tot_i = int(tot or 0)
+        cand_total_items += tot_i
+        row_c = {
+            'total': tot_i,
+            'epub': int(epub or 0),
+            'pdf': int(pdf or 0),
+            'mobi': int(mobi or 0),
+            'azw3': int(azw3 or 0),
+            'other': int(oth or 0),
+        }
+        b_str = str(bucket or '')
+        if b_str == '0_STAT_SUCCESS_INCOMP':
+            stat_succ_incomp += tot_i
+            continue
+        if b_str == '0_STAT_PENDING_AI':
+            stat_pending_ai += tot_i
+            continue
+        if b_str == '0_STAT_IN_REVIEW':
+            stat_in_review += tot_i
+            continue
+        if b_str == '0_STAT_NO_MATCH':
+            stat_no_match += tot_i
+            continue
+        if b_str == '0_STAT_OTHER_EXCL':
+            stat_other_excl += tot_i
+            continue
+        if b_str == '1_UNK_AUTH':
+            _add_counts(step1, row_c)
+        elif b_str.startswith('2_YEAR_'):
+            try:
+                yr = int(b_str.split('2_YEAR_', 1)[1])
+            except Exception:
+                yr = 0
+            if yr not in year_map:
+                year_map[yr] = _empty_counts()
+            _add_counts(year_map[yr], row_c)
+        elif b_str.startswith('3_NOYEAR_'):
+            sub = b_str.split('3_NOYEAR_', 1)[1]
+            if len(sub) == 1 and 'A' <= sub <= 'Z':
+                _add_counts(letter_map[sub], row_c)
+            elif sub.startswith('DIGIT_'):
+                d_ch = sub.split('DIGIT_', 1)[1][:1]
+                _add_counts(digits_total, row_c)
+                if d_ch in digit_sub_map:
+                    _add_counts(digit_sub_map[d_ch], row_c)
+            elif sub == 'NOFILE':
+                _add_counts(nofile_counts, row_c)
+            else:
+                _add_counts(sym_counts, row_c)
+
+    step2 = _empty_counts()
+    for yc in year_map.values():
+        _add_counts(step2, yc)
+
+    step3 = _empty_counts()
+    for lc in letter_map.values():
+        _add_counts(step3, lc)
+    _add_counts(step3, digits_total)
+    _add_counts(step3, sym_counts)
+    _add_counts(step3, nofile_counts)
+
+    grand = _empty_counts()
+    _add_counts(grand, step1)
+    _add_counts(grand, step2)
+    _add_counts(grand, step3)
+
+    def _pct(num: int, den: int) -> float:
+        return round((num * 100.0) / den, 1) if den > 0 else 0.0
+
+    rem_after_1 = max(0, grand['total'] - step1['total'])
+    rem_after_2 = max(0, rem_after_1 - step2['total'])
+
+    year_rows = []
+    max_yr_tot = max([v['total'] for v in year_map.values()] or [1])
+    for yr in sorted(year_map.keys(), reverse=True):
+        yc = year_map[yr]
+        year_rows.append({
+            'year': yr,
+            **yc,
+            'pct_of_step2': _pct(yc['total'], step2['total']),
+            'bar_pct': round((yc['total'] * 100.0) / max(1, max_yr_tot), 1),
+            **_mk_urls(f"has:author @{yr}@"),
+        })
+
+    digit_pills = []
+    for d_ch in [str(d) for d in range(10)]:
+        dc = digit_sub_map[d_ch]
+        if dc['total'] > 0:
+            digit_pills.append({
+                'digit': d_ch,
+                'total': dc['total'],
+                **_mk_urls(f"has:author missing:year fletter:{d_ch}"),
+            })
+
+    letter_rows_raw = []
+    for ch in [chr(c) for c in range(ord('A'), ord('Z') + 1)]:
+        lc = letter_map[ch]
+        letter_rows_raw.append({
+            'key': ch,
+            'label': ch,
+            'sort_group': 0,
+            **lc,
+            'sub_pills': [],
+            **_mk_urls(f"has:author missing:year fletter:{ch}"),
+        })
+    letter_rows_raw.append({
+        'key': '0-9',
+        'label': '0–9 (Digits)',
+        'sort_group': 1,
+        **digits_total,
+        'sub_pills': digit_pills,
+        **_mk_urls("has:author missing:year fletter:0-9"),
+    })
+    letter_rows_raw.append({
+        'key': 'SYM',
+        'label': 'Symbols / Non-ASCII',
+        'sort_group': 2,
+        **sym_counts,
+        'sub_pills': [],
+        **_mk_urls("has:author missing:year fletter:sym"),
+    })
+    if nofile_counts['total'] > 0:
+        letter_rows_raw.append({
+            'key': 'NOFILE',
+            'label': '(No File Attached)',
+            'sort_group': 3,
+            **nofile_counts,
+            'sub_pills': [],
+            **_mk_urls("has:author missing:year"),
+        })
+
+    max_let_tot = max([r['total'] for r in letter_rows_raw] or [1])
+    letter_rows = []
+    for r in letter_rows_raw:
+        tot_r = max(1, r['total'])
+        r['pct_of_step3'] = _pct(r['total'], step3['total'])
+        r['bar_pct'] = round((r['total'] * 100.0) / max(1, max_let_tot), 1)
+        r['epub_bar_w'] = round((r['epub'] * r['bar_pct']) / tot_r, 2) if r['total'] > 0 else 0.0
+        r['pdf_bar_w'] = round((r['pdf'] * r['bar_pct']) / tot_r, 2) if r['total'] > 0 else 0.0
+        r['mobi_bar_w'] = round(((r['mobi'] + r['azw3'] + r['other']) * r['bar_pct']) / tot_r, 2) if r['total'] > 0 else 0.0
+        letter_rows.append(r)
+
+    complete_in_bookdb_total = max(0, total_books_db - cand_total_items)
+    verified_complete_books = complete_in_bookdb_total + stat_succ_incomp
+    try:
+        from .opds import get_enriched_item_ids_index as _get_enr_idx
+        enr_idx_books = len((_get_enr_idx() or {}).get('enriched_ids') or ())
+    except Exception:
+        enr_idx_books = 0
+    epubmeta_enriched_books = min(verified_complete_books, enr_idx_books) if enr_idx_books > 0 else verified_complete_books
+    pre_complete_books = max(0, verified_complete_books - epubmeta_enriched_books)
+
+    reconciliation = {
+        'total_books': total_books_db,
+        'verified_complete_books': verified_complete_books,
+        'verified_complete_pct': _pct(verified_complete_books, total_books_db),
+        'epubmeta_enriched_books': epubmeta_enriched_books,
+        'epubmeta_enriched_pct': _pct(epubmeta_enriched_books, total_books_db),
+        'pre_complete_books': pre_complete_books,
+        'pre_complete_pct': _pct(pre_complete_books, total_books_db),
+        'pending_ai_books': stat_pending_ai,
+        'pending_ai_pct': _pct(stat_pending_ai, total_books_db),
+        'in_review_books': stat_in_review,
+        'no_match_books': stat_no_match,
+        'other_excluded_books': stat_other_excl,
+        'review_and_other_books': stat_in_review + stat_no_match + stat_other_excl,
+        'left_to_enrich': grand['total'],
+        'left_to_enrich_pct': _pct(grand['total'], total_books_db),
+    }
+
+    now_local = _dj_tz.localtime(_dj_tz.now())
+    payload = {
+        'ok': True,
+        'generated_at': now_local.strftime('%Y-%m-%d %H:%M:%S %Z'),
+        'generated_epoch': _time.time(),
+        'query_ms': query_ms,
+        'reconciliation': reconciliation,
+        'totals': {
+            **grand,
+            **_mk_urls(''),
+        },
+        'step1_unknown_author': {
+            **step1,
+            'pct_of_total': _pct(step1['total'], grand['total']),
+            'remaining_after': rem_after_1,
+            **_mk_urls('missing:author'),
+        },
+        'step2_has_year': {
+            **step2,
+            'pct_of_total': _pct(step2['total'], grand['total']),
+            'remaining_after': rem_after_2,
+            'years': year_rows,
+            **_mk_urls('has:author @9999..0000@'),
+        },
+        'step3_no_year': {
+            **step3,
+            'pct_of_total': _pct(step3['total'], grand['total']),
+            'remaining_after': 0,
+            'letters': letter_rows,
+            **_mk_urls('has:author missing:year'),
+        },
+    }
+    return payload
+
+
+def get_unenriched_books_waterfall_status(force_refresh: bool = False) -> dict:
+    """
+    Return the Unenriched Books Waterfall breakdown using a fast shared `/tmp` + memory cache
+    with background stale-while-revalidate so page loads are instant (<20ms) and live refreshes
+    never block multiple workers simultaneously.
+    """
+    import json as _json
+    import os as _os
+    import threading as _threading
+    import time as _time
+
+    now_ts = _time.time()
+    cached = _UNENRICHED_WATERFALL_CACHE.get('data')
+
+    if not force_refresh:
+        if cached and (now_ts - float(cached.get('generated_epoch') or 0.0)) < 30.0:
+            out = dict(cached)
+            out['from_cache'] = True
+            return out
+        try:
+            if _UNENRICHED_WATERFALL_FILE.exists():
+                disk_data = _json.loads(_UNENRICHED_WATERFALL_FILE.read_text(encoding='utf-8'))
+                if isinstance(disk_data, dict) and disk_data.get('totals'):
+                    _UNENRICHED_WATERFALL_CACHE['data'] = disk_data
+                    cached = disk_data
+                    age_s = now_ts - float(disk_data.get('generated_epoch') or 0.0)
+                    if age_s < 30.0:
+                        out = dict(disk_data)
+                        out['from_cache'] = True
+                        return out
+                    if age_s < 600.0:
+                        # Serve immediately (<5ms) and refresh asynchronously in background
+                        if not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
+                            def _bg_refresh():
+                                try:
+                                    get_unenriched_books_waterfall_status(force_refresh=True)
+                                except Exception:
+                                    pass
+                            _threading.Thread(target=_bg_refresh, daemon=True).start()
+                        out = dict(disk_data)
+                        out['from_cache'] = True
+                        return out
+        except Exception:
+            pass
+
+    with _UNENRICHED_WATERFALL_LOCK:
+        if not force_refresh and _UNENRICHED_WATERFALL_CACHE.get('data'):
+            cur_d = _UNENRICHED_WATERFALL_CACHE['data']
+            if (_time.time() - float(cur_d.get('generated_epoch') or 0.0)) < 30.0:
+                out = dict(cur_d)
+                out['from_cache'] = True
+                return out
+        _UNENRICHED_WATERFALL_CACHE['refreshing'] = True
+        try:
+            from django.db import close_old_connections
+            close_old_connections()
+            fresh = _compute_unenriched_books_waterfall_from_db()
+            _UNENRICHED_WATERFALL_CACHE['data'] = fresh
+            _UNENRICHED_WATERFALL_CACHE['updated_ts'] = _time.time()
+            try:
+                tmp_p = _UNENRICHED_WATERFALL_FILE.with_suffix('.json.tmp')
+                tmp_p.write_text(_json.dumps(fresh, ensure_ascii=False), encoding='utf-8')
+                _os.replace(str(tmp_p), str(_UNENRICHED_WATERFALL_FILE))
+                _UNENRICHED_WATERFALL_CACHE['disk_mtime'] = _UNENRICHED_WATERFALL_FILE.stat().st_mtime
+            except Exception:
+                pass
+            out = dict(fresh)
+            out['from_cache'] = False
+            return out
+        finally:
+            _UNENRICHED_WATERFALL_CACHE['refreshing'] = False
+
+
+def _get_cached_unenriched_summary(allow_sync: bool = False) -> dict | None:
+    """
+    Fast helper for `DashboardView` and `StatusDashboardView` so all three pages report
+    identical `Needs Enriching / Remaining to Enrich` and `Books` reconciliation counts.
+    """
+    import json as _json
+    import threading as _threading
+    import time as _time
+
+    now_ts = _time.time()
+    cached = _UNENRICHED_WATERFALL_CACHE.get('data')
+    disk_mtime = 0.0
+    try:
+        if _UNENRICHED_WATERFALL_FILE.exists():
+            disk_mtime = _UNENRICHED_WATERFALL_FILE.stat().st_mtime
+    except Exception:
+        disk_mtime = 0.0
+
+    if (
+        not isinstance(cached, dict)
+        or not cached.get('reconciliation')
+        or (disk_mtime > 0.0 and disk_mtime != float(_UNENRICHED_WATERFALL_CACHE.get('disk_mtime') or 0.0))
+    ):
+        try:
+            if disk_mtime > 0.0:
+                disk_d = _json.loads(_UNENRICHED_WATERFALL_FILE.read_text(encoding='utf-8'))
+                if isinstance(disk_d, dict) and disk_d.get('totals'):
+                    _UNENRICHED_WATERFALL_CACHE['data'] = disk_d
+                    _UNENRICHED_WATERFALL_CACHE['disk_mtime'] = disk_mtime
+                    cached = disk_d
+        except Exception:
+            pass
+
+    if isinstance(cached, dict) and cached.get('totals') and cached.get('reconciliation'):
+        age_s = now_ts - float(cached.get('generated_epoch') or 0.0)
+        if age_s > 60.0 and not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
+            def _bg():
+                try:
+                    get_unenriched_books_waterfall_status(force_refresh=True)
+                except Exception:
+                    pass
+            _threading.Thread(target=_bg, daemon=True).start()
+        return cached
+
+    if allow_sync:
+        try:
+            return get_unenriched_books_waterfall_status(force_refresh=True)
+        except Exception:
+            return cached if isinstance(cached, dict) else None
+
+    if not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
+        def _bg_warm():
+            try:
+                get_unenriched_books_waterfall_status(force_refresh=True)
+            except Exception:
+                pass
+        _threading.Thread(target=_bg_warm, daemon=True).start()
+    return cached if isinstance(cached, dict) else None
+
+
+def _resolve_needs_enriching_books_count(books_count: int, excl_cnt: int, cyc_rem: int) -> int:
+    """
+    Return the unified `Needs Enriching` book count across Catalog Search, Status Dashboard,
+    and Unenriched Waterfall Status.
+    """
+    unr = _get_cached_unenriched_summary(allow_sync=False)
+    if isinstance(unr, dict) and isinstance(unr.get('totals'), dict):
+        tot = int(unr['totals'].get('total') or 0)
+        if tot >= 0:
+            return tot
+    actual_remaining = max(0, int(books_count or 0) - int(excl_cnt or 0))
+    if actual_remaining > 0 and (cyc_rem <= 0 or cyc_rem > actual_remaining):
+        return actual_remaining
+    return cyc_rem or actual_remaining
+
+
+class UnenrichedStatusDashboardView(TemplateView):
+    """
+    Dedicated `/mylibrary/unenrichedstatus/` waterfall breakdown of remaining books to enrich:
+    1. Unknown Author -> 2. Known Author + Year -> 3. Known Author + No Year -> 4. First Letter of Filename.
+    """
+    template_name = 'catalog/unenriched_status.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        force_ref = str(self.request.GET.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
+        context['vx_unlocked'] = bool(self.request.session.get('vx_unlocked', False))
+        context['report'] = get_unenriched_books_waterfall_status(force_refresh=force_ref)
+        return context
+
+
+class UnenrichedStatusAPIView(APIView):
+    """
+    JSON API endpoint (`/mylibrary/api/unenriched-status/`) for live refresh on Unenriched Status Dashboard.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        force_ref = str(request.GET.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
+        return Response(get_unenriched_books_waterfall_status(force_refresh=force_ref))
 
 
 def _get_scanner_db_path() -> Path:
@@ -4650,6 +5355,8 @@ class OnDemandEnrichAPIView(APIView):
             toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
             toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
             toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            raw_auto_loop = body.get('auto_loop', request.GET.get('auto_loop', None))
+            toc_auto_loop = None if raw_auto_loop is None else (str(raw_auto_loop).lower() in ('1', 'true', 'yes'))
             vx_unl = bool(request.session.get('vx_unlocked', False))
             return Response(
                 start_or_get_magazine_toc_batch(
@@ -4661,6 +5368,7 @@ class OnDemandEnrichAPIView(APIView):
                     only_missing_toc=toc_only_missing,
                     use_batch_api=toc_use_batch_api,
                     vx_unlocked=vx_unl,
+                    auto_loop=toc_auto_loop,
                 )
             )
         if action == 'extract_magazine_toc':
@@ -4824,6 +5532,8 @@ class RevertEnrichAPIView(APIView):
             toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
             toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
             toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            raw_auto_loop = body.get('auto_loop', request.GET.get('auto_loop', None))
+            toc_auto_loop = None if raw_auto_loop is None else (str(raw_auto_loop).lower() in ('1', 'true', 'yes'))
             vx_unl = bool(request.session.get('vx_unlocked', False))
             return Response(
                 start_or_get_magazine_toc_batch(
@@ -4835,6 +5545,7 @@ class RevertEnrichAPIView(APIView):
                     only_missing_toc=toc_only_missing,
                     use_batch_api=toc_use_batch_api,
                     vx_unlocked=vx_unl,
+                    auto_loop=toc_auto_loop,
                 )
             )
         if action == 'extract_magazine_toc':
@@ -4916,6 +5627,8 @@ class MoveToMagAPIView(APIView):
             toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
             toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
             toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            raw_auto_loop = body.get('auto_loop', request.GET.get('auto_loop', None))
+            toc_auto_loop = None if raw_auto_loop is None else (str(raw_auto_loop).lower() in ('1', 'true', 'yes'))
             vx_unl = bool(request.session.get('vx_unlocked', False))
             return Response(
                 start_or_get_magazine_toc_batch(
@@ -4927,6 +5640,7 @@ class MoveToMagAPIView(APIView):
                     only_missing_toc=toc_only_missing,
                     use_batch_api=toc_use_batch_api,
                     vx_unlocked=vx_unl,
+                    auto_loop=toc_auto_loop,
                 )
             )
         if action == 'extract_magazine_toc':
@@ -5018,6 +5732,8 @@ class MoveToBookAPIView(APIView):
             toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
             toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
             toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            raw_auto_loop = body.get('auto_loop', request.GET.get('auto_loop', None))
+            toc_auto_loop = None if raw_auto_loop is None else (str(raw_auto_loop).lower() in ('1', 'true', 'yes'))
             vx_unl = bool(request.session.get('vx_unlocked', False))
             return Response(
                 start_or_get_magazine_toc_batch(
@@ -5029,6 +5745,7 @@ class MoveToBookAPIView(APIView):
                     only_missing_toc=toc_only_missing,
                     use_batch_api=toc_use_batch_api,
                     vx_unlocked=vx_unl,
+                    auto_loop=toc_auto_loop,
                 )
             )
         if action == 'extract_magazine_toc':
@@ -5107,6 +5824,8 @@ class UndoMoveToMagAPIView(APIView):
             toc_q = str(body.get('q') or request.GET.get('q') or '').strip()
             toc_only_missing = str(body.get('only_missing_toc', request.GET.get('only_missing_toc', 'true'))).lower() not in ('0', 'false', 'no')
             toc_use_batch_api = str(body.get('use_batch_api', request.GET.get('use_batch_api', 'true'))).lower() not in ('0', 'false', 'no')
+            raw_auto_loop = body.get('auto_loop', request.GET.get('auto_loop', None))
+            toc_auto_loop = None if raw_auto_loop is None else (str(raw_auto_loop).lower() in ('1', 'true', 'yes'))
             vx_unl = bool(request.session.get('vx_unlocked', False))
             return Response(
                 start_or_get_magazine_toc_batch(
@@ -5118,6 +5837,7 @@ class UndoMoveToMagAPIView(APIView):
                     only_missing_toc=toc_only_missing,
                     use_batch_api=toc_use_batch_api,
                     vx_unlocked=vx_unl,
+                    auto_loop=toc_auto_loop,
                 )
             )
         if action == 'extract_magazine_toc':

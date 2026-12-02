@@ -889,10 +889,16 @@ class StateTracker:
             return [dict(r) for r in rows]
 
     def get_ai_batch_items_for_job(self, job_name: str) -> List[Dict[str, Any]]:
-        """Return all items belonging to a specific Gemini Batch API job in order."""
+        """Return items belonging to a specific Gemini Batch API job in order (omitting large prompt_text)."""
         with self._get_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM gemini_batch_items WHERE job_name = ? ORDER BY id ASC",
+                """
+                SELECT id, file_path, job_name, status, fallback_title, fallback_author,
+                       original_metadata_json, ai_result_json, error_message, created_at, updated_at
+                FROM gemini_batch_items
+                WHERE job_name = ?
+                ORDER BY id ASC
+                """,
                 (job_name,),
             ).fetchall()
             return [dict(r) for r in rows]

@@ -310,3 +310,153 @@ class ExternalAccessSecurityMiddleware:
             except Exception:
                 pass
 
+
+_TRANSIENT_DB_ERROR_MARKERS = (
+    'not yet accepting connections',
+    'consistent recovery state',
+    'in recovery mode',
+    'starting up',
+    'shutting down',
+    'connection failed',
+    'connection refused',
+    'could not connect',
+    'server closed the connection',
+    'terminating connection',
+    'connection already closed',
+    'connection reset',
+    'broken pipe',
+    'the database system is',
+)
+
+
+def _is_transient_db_recovery_error(exc: BaseException) -> bool:
+    from django.db import InterfaceError, OperationalError
+    if not isinstance(exc, (OperationalError, InterfaceError)):
+        return False
+    msg = str(exc or '').lower()
+    return any(marker in msg for marker in _TRANSIENT_DB_ERROR_MARKERS)
+
+
+def _render_db_recovery_response(request: HttpRequest, exc: BaseException) -> HttpResponse:
+    import html as _html
+    from django.db import connections
+
+    try:
+        connections.close_all()
+    except Exception:
+        pass
+
+    path = request.path_info or request.path or ''
+    accept = (request.META.get('HTTP_ACCEPT') or '').lower()
+    is_json = (
+        '/api/' in path
+        or request.META.get('HTTP_X_REQUESTED_WITH') == 'XMLHttpRequest'
+        or ('application/json' in accept and 'text/html' not in accept)
+    )
+    if is_json:
+        resp = JsonResponse(
+            {
+                'ok': False,
+                'status': 'DB_RECOVERING',
+                'error': 'PostgreSQL is briefly restarting or recovering. Retrying shortly.',
+                'retry_after': 5,
+            },
+            status=503,
+        )
+        resp['Retry-After'] = '5'
+        return resp
+
+    detail_line = _html.escape(str(exc or '').splitlines()[0][:240])
+    body_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="5">
+  <title>MyLibrary — Database Recovering</title>
+  <style>
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(circle at top, #1e1b4b 0%, #090d16 65%);
+      color: #e2e8f0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      padding: 1.5rem;
+    }}
+    .card {{
+      max-width: 520px; width: 100%; padding: 2rem; border-radius: 16px;
+      background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(139, 92, 246, 0.4);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5); text-align: center;
+    }}
+    .spinner {{
+      width: 42px; height: 42px; margin: 0 auto 1.1rem; border-radius: 50%;
+      border: 3px solid rgba(168, 85, 247, 0.25); border-top-color: #a855f7;
+      animation: spin 0.9s linear infinite;
+    }}
+    @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+    h1 {{ margin: 0 0 0.55rem; font-size: 1.35rem; color: #f8fafc; }}
+    p {{ margin: 0 0 1rem; color: #94a3b8; line-height: 1.5; font-size: 0.95rem; }}
+    .detail {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem;
+      color: #cbd5e1; background: rgba(2, 6, 23, 0.65); border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 8px; padding: 0.6rem 0.8rem; margin-bottom: 1.25rem; word-break: break-word;
+    }}
+    .btn {{
+      display: inline-block; background: linear-gradient(135deg, #7c3aed, #6366f1);
+      color: #fff; border: none; border-radius: 10px; padding: 0.6rem 1.3rem;
+      font-size: 0.9rem; font-weight: 700; cursor: pointer; text-decoration: none;
+    }}
+    .countdown {{ color: #c084fc; font-weight: 700; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="spinner"></div>
+    <h1>Database is Recovering</h1>
+    <p>PostgreSQL is finishing a brief startup or recovery checkpoint. This page will automatically reload in <span class="countdown" id="cd">5</span>s.</p>
+    <div class="detail">{detail_line}</div>
+    <button type="button" class="btn" onclick="window.location.reload()">Retry Now</button>
+  </div>
+  <script>
+    (function () {{
+      var s = 5;
+      var el = document.getElementById('cd');
+      var iv = setInterval(function () {{
+        s = Math.max(0, s - 1);
+        if (el) el.textContent = String(s);
+        if (s <= 0) {{
+          clearInterval(iv);
+          window.location.reload();
+        }}
+      }}, 1000);
+    }})();
+  </script>
+</body>
+</html>"""
+    resp = HttpResponse(body_html, status=503, content_type='text/html; charset=utf-8')
+    resp['Retry-After'] = '5'
+    return resp
+
+
+class DatabaseRecoveryMiddleware:
+    """
+    Catches transient PostgreSQL startup/recovery `OperationalError` / `InterfaceError`
+    exceptions (both in middleware such as SessionMiddleware and inside views) and returns
+    a clean HTTP 503 auto-retrying page (or JSON 503 for API routes) instead of a raw
+    Django traceback.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request: HttpRequest) -> HttpResponse:
+        try:
+            return self.get_response(request)
+        except Exception as exc:
+            if _is_transient_db_recovery_error(exc):
+                return _render_db_recovery_response(request, exc)
+            raise
+
+    def process_exception(self, request: HttpRequest, exception: BaseException) -> Optional[HttpResponse]:
+        if _is_transient_db_recovery_error(exception):
+            return _render_db_recovery_response(request, exception)
+        return None
+

@@ -351,12 +351,28 @@ class EnrichmentSession:
         local_resolved_count = 0
         network_lookups_count = 0
 
-        # Step 0: Harvest any completed asynchronous Gemini Batch API jobs from previous cycle(s)
+        def _clear_proc_file(fp: Path) -> None:
+            k = str(fp.resolve())
+            processor._orig_hashes.pop(k, None)
+            processor._orig_sha256.pop(k, None)
+            processor._orig_sizes.pop(k, None)
+            processor._orig_metadata.pop(k, None)
+            processor._match_scores.pop(k, None)
+            processor._front_texts.pop(k, None)
+            processor._front_matter_isbns.clear()
+
+        # Step 0: Harvest completed asynchronous Gemini Batch API jobs in bounded low-RAM waves (700 items/wave,
+        # clearing per-book front-matter caches + gc.collect() so NAS RAM stays flat under <100 MB),
+        # AND immediately submit any waiting QUEUED batch items.
         if self.ai_batch_mode:
-            harvested_items = ai.check_and_harvest_batch_jobs()
-            if harvested_items:
+            import gc as _gc
+            rate_limited_harvest = False
+            for _wave_idx in range(6):
+                harvested_items = ai.check_and_harvest_batch_jobs(max_harvest_items=700)
+                if not harvested_items:
+                    break
                 print(
-                    f"  [Gemini Batch API] Harvesting {len(harvested_items)} completed AI book inspection(s)...",
+                    f"  [Gemini Batch API] Wave {_wave_idx + 1}: Harvesting {len(harvested_items)} completed AI book inspection(s)...",
                     flush=True,
                 )
                 for h_idx, h_item in enumerate(harvested_items):
@@ -373,13 +389,16 @@ class EnrichmentSession:
                             h_path, precomputed_ai_result=ai_res
                         )
                     except RateLimitExceededError as rle:
+                        _clear_proc_file(h_path)
                         print(
                             f"[LIMIT REACHED] {rle.provider} quota/rate limit hit during batch harvest ({rle}).",
                             flush=True,
                         )
+                        rate_limited_harvest = True
                         break
 
                     if not target_meta or not reader:
+                        _clear_proc_file(h_path)
                         msg = err or f"No ISBN or catalog metadata found after Gemini Batch inspection for {h_path.name}"
                         fail_count += 1
                         print(f"    -> NO_ISBN: {msg}", flush=True)
@@ -393,6 +412,7 @@ class EnrichmentSession:
                         continue
 
                     if match_result and not match_result.is_confident:
+                        _clear_proc_file(h_path)
                         cand_isbn = isbn or target_meta.isbn13 or target_meta.isbn10
                         has_plausible = bool(cand_isbn and target_meta.title and match_result.percentage >= 20)
                         fail_status = "NEEDS_REVIEW" if has_plausible else "NO_ISBN"
@@ -415,6 +435,7 @@ class EnrichmentSession:
                         continue
 
                     res = processor.apply_metadata(h_path, reader, target_meta, isbn)
+                    _clear_proc_file(h_path)
                     if res.get("status") == "SUCCESS":
                         success_count += 1
                         ai_batch_harvested_count += 1
@@ -430,16 +451,19 @@ class EnrichmentSession:
                         ai_used=False,
                         catalog_called=True,
                     )
+                got_cnt = len(harvested_items)
+                del harvested_items
+                _gc.collect()
+                if rate_limited_harvest or got_cnt < 700:
+                    break
 
-        def _clear_proc_file(fp: Path) -> None:
-            k = str(fp.resolve())
-            processor._orig_hashes.pop(k, None)
-            processor._orig_sha256.pop(k, None)
-            processor._orig_sizes.pop(k, None)
-            processor._orig_metadata.pop(k, None)
-            processor._match_scores.pop(k, None)
-            processor._front_texts.pop(k, None)
-            processor._front_matter_isbns.clear()
+            early_submitted = ai.submit_queued_batch_jobs(chunk_size=250)
+            if early_submitted:
+                print(
+                    f"  [Gemini Batch API] Submitted {len(early_submitted)} backlog batch job(s) at cycle start "
+                    f"({', '.join(early_submitted)}) at 50% token cost.",
+                    flush=True,
+                )
 
         for idx, raw_file_path in enumerate(combined_strs):
             file_path = Path(raw_file_path)
@@ -553,6 +577,7 @@ class EnrichmentSession:
                 continue
 
             res = processor.apply_metadata(file_path, reader, target_meta, isbn)
+            _clear_proc_file(file_path)
             status = res.get("status", "FAILED")
             if status == "SUCCESS":
                 success_count += 1
@@ -588,6 +613,13 @@ class EnrichmentSession:
                 ai_used=was_ai_used,
                 catalog_called=was_catalog,
             )
+
+        # Also ensure check_and_harvest_batch_jobs uses live paid keys from config.json
+        if self.ai_batch_mode and hasattr(ai, "_discover_live_api_keys"):
+            live_k = ai._discover_live_api_keys()
+            if live_k and live_k[0] != ai.api_key:
+                ai.api_key = live_k[0]
+                ai._client = None
 
         # Step 2: Submit any newly queued items as an asynchronous Gemini Batch API job (50% token discount)
         if self.ai_batch_mode:

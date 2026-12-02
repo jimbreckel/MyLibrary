@@ -10,18 +10,29 @@ from .gemini import analyze_cover
 from .classifier import PeriodicalClassifier
 
 
-def sanitize_folder_name(name: str) -> str:
-    """Removes invalid characters for folder names across OSes and replaces separators with spaces."""
+def sanitize_folder_name(name: str, max_len: int = 120) -> str:
+    """Removes invalid characters for folder names across OSes, caps length safely below NAME_MAX, and replaces separators with spaces."""
     if not name:
         return "Unknown"
-    cleaned = clean_title(name)
+    raw_name = str(name).strip()
+    if len(raw_name) > 80 and ':' in raw_name:
+        sub_prefix = raw_name.split(':', 1)[0].strip()
+        if len(sub_prefix) >= 4:
+            raw_name = sub_prefix
+    cleaned = clean_title(raw_name)
     if not cleaned:
-        cleaned = name
+        cleaned = raw_name
     sanitized = re.sub(r'[-_\.]+', ' ', cleaned)
     invalid_chars = r'[<>:"/\|?*]'
     sanitized = re.sub(invalid_chars, '', sanitized)
-    sanitized = re.sub(r'\s+', ' ', sanitized)
-    return sanitized.strip() or "Unknown"
+    sanitized = re.sub(r'\s+', ' ', sanitized).strip()
+    if len(sanitized) > max_len:
+        cut = sanitized[:max_len]
+        last_sp = cut.rfind(' ')
+        sanitized = (cut[:last_sp] if last_sp >= 40 else cut).strip()
+    while len(sanitized.encode('utf-8')) > 180 and len(sanitized) > 1:
+        sanitized = sanitized[:-1].strip()
+    return sanitized or "Unknown"
 
 
 def get_unique_target_path(target_path: Path) -> Path:
@@ -61,7 +72,15 @@ def organize_file(
     else:
         target_subdir = dest_dir / folder_title / folder_year
 
-    target_path = target_subdir / file_path.name
+    safe_filename = file_path.name
+    if len(safe_filename.encode('utf-8')) > 240:
+        ext = file_path.suffix
+        stem = file_path.stem
+        max_stem_bytes = max(32, 240 - len(ext.encode('utf-8')))
+        while len(stem.encode('utf-8')) > max_stem_bytes and len(stem) > 1:
+            stem = stem[:-1].rstrip()
+        safe_filename = f"{stem}{ext}"
+    target_path = target_subdir / safe_filename
 
     if not dry_run:
         target_subdir.mkdir(parents=True, exist_ok=True)
@@ -178,11 +197,24 @@ def identify_and_organize_periodical(
 
     if matched and not force_cover:
         bucket_name, matched_pattern, pub_year_avail = matched
-        # Prefer parsed_title if matched_pattern is a shorter prefix/substring of parsed_title (e.g. 'PC Games' vs 'PC Games Hardware')
+        # Prefer parsed_title if matched_pattern is a shorter prefix/substring of parsed_title (e.g. 'PC Games' vs 'PC Games Hardware'),
+        # unless the extra suffix is merely an issue/month/season designator (e.g. 'Cook's Illustrated Issue 204, January').
+        extra_suffix = ""
+        if parsed_title and matched_pattern.lower() in parsed_title.lower():
+            m_idx = parsed_title.lower().find(matched_pattern.lower())
+            extra_suffix = (parsed_title[:m_idx] + " " + parsed_title[m_idx + len(matched_pattern):]).strip()
+        has_issue_or_date_noise = bool(
+            re.search(
+                r'\b(?:no|nr|issue|iss|vol|volume|heft|ausgabe|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|spring|summer|autumn|fall|winter)\b|#\d|\b\d{1,4}\b',
+                extra_suffix,
+                re.IGNORECASE,
+            )
+        )
         if (
             parsed_title
             and len(parsed_title) > len(matched_pattern)
             and matched_pattern.lower() in parsed_title.lower()
+            and not has_issue_or_date_noise
         ):
             title = parsed_title
         else:

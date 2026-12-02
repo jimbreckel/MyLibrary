@@ -10,9 +10,10 @@ This document details the architecture, database schemas (`BookDB` PostgreSQL + 
 - **Catalog Database (`mylibrary-db`)**: PostgreSQL (`BookDB`) storing `CatalogItem` (`1.15M+` rows) and `FileLocation` (`1.52M+` rows) with `max_parallel_workers_per_gather = 0` configured to prevent `/dev/shm` exhaustion inside Docker.
 - **Unified Scanner & Enricher (`mylibrary_scanner`)**:
   - `docker_scanner_loop.py` runs on a configurable interval (`scan_interval_hours: 4` in `nas_scanner/config.json`).
-  - `sync_files.py` performs a single `os.walk` pass over `/books` and `/audiobooks`, classifies files against `scanner_state.db` (`file_states`), runs `EnrichmentSession` (`epubmeta`) on eligible `.epub` files (prioritizing `new_enrich_candidates` before `backfill_enrich_candidates`), and extracts remaining new/changed files using a `spawn` multiprocessing pool (`max_workers=2`, recreated per 250-file chunk to bound RAM under `3 GiB`).
-- **AI Front-Matter Extraction (`GeminiBookExtractor`)**:
-  - Uses `gemini-2.5-flash` with daily token/cost tracking stored in `scanner_state.db` (`ai_usage_daily`) and enforced via `max_daily_cost_usd` (`$3.00/day`).
+  - At the very start of every cycle, `sync_files.py` runs fast drop-folder organization (`/toBooks` via `orgbooks`, `/toMags` and `/xtoAdult` via `orgperiodicals`, with `120`-char / `180`-byte `NAME_MAX` sanitization, `18xx` & double-month date parsing), immediately syncs newly organized periodicals to `BookDB` (`/api/sync/file/`), and prunes old drop paths (`/api/sync/cleanup/`) so daily newspapers/magazines never wait behind `/books` AI batch waves.
+  - `sync_files.py` then performs single `os.walk` passes over `/books`, `/periodicals`, `/xAdult`, and `/audiobooks`, classifies files against PostgreSQL `BookDB` (`file_states`), runs `EnrichmentSession` (`epubmeta`) on eligible `.epub` files (prioritizing `new_enrich_candidates` before `backfill_enrich_candidates`), and extracts remaining new/changed files in 250-file chunks.
+- **AI Front-Matter Extraction & Gemini 50%-Off Batch API (`GeminiBookExtractor`)**:
+  - Supports both real-time calls and asynchronous Gemini Batch API jobs (`gemini_batch_jobs` & `gemini_batch_items` in `BookDB`, chunked `<=450` items / `<12 MB` JSONL per job, harvested in low-RAM `700`-item waves), live API key reload from `config.json`, daily token/cost tracking (`ai_usage_daily`), `max_daily_cost_usd` (`$3.00/day`), and optional ISO-8601 `daily_cost_bypass_until` temporary overrides.
 
 ---
 
@@ -40,7 +41,8 @@ MyLibrary/
 │   ├── base.html                    # Base layout & styles
 │   ├── index.html                   # Main Catalog Search UI + Help Modal
 │   ├── login.html                   # External access Sign-In UI (/mylibrary/login/)
-│   └── status_dashboard.html        # Pipeline Status, Time-Series Charts & Review Explorer UI
+│   ├── status_dashboard.html        # Pipeline Status, Time-Series Charts & Review Explorer UI
+│   └── unenriched_status.html       # 3-Step Unenriched Books Waterfall & 1:1 Reconciliation UI
 ├── nas_scanner/
 │   ├── config.json                  # Scanner & epubmeta configuration
 │   ├── docker_scanner_loop.py       # Scheduled 4-hour scan loop daemon
@@ -121,6 +123,8 @@ MyLibrary/
     - Reads the actual front-matter text, table of contents, and opening pages of the book file on the NAS and uses `GeminiBookExtractor.generate_description_from_content()` to generate a factual 2–4 sentence synopsis, optionally persisting it directly to `BookDB` (`CatalogItem.description`) and `scanner_state.db` (`processed_files`).
 14. **`GET | POST /mylibrary/api/book-preview/` (`BookPreviewAPIView`)**
     - Extracts front-matter text, page renders, and detected ISBNs from EPUB/PDF files and supports Gemini AI Vision re-evaluation (`POST` with `action: "ai_vision_reevaluate"`).
+15. **`GET /mylibrary/api/unenriched-status/` (`UnenrichedStatusAPIView`) & `/mylibrary/unenrichedstatus/` (`UnenrichedStatusPageView`)**
+    - Executes an indexed PostgreSQL aggregation classifying all `BOOK` items 1:1 across `Complete / Enriched`, `Needs Enriching`, `PENDING_AI_BATCH`, `NEEDS_REVIEW`, `NO_ISBN`/`NOT_FOUND`, and `Non-Ebook / Excluded`, and breaks `Needs Enriching` into 3 mutually-exclusive steps (`missing:author`, `-missing:author @yyyy@`, `-missing:author missing:year fletter:<char>`). Supports `?refresh=1` to bypass the 120s cache.
 
 ### B. OPDS 1.2 & Calibre Content Server Endpoints (`catalog/opds.py`)
 - `GET /mylibrary/opds/` (`OPDSRootView`) — Root OPDS 1.2 navigation catalog.
@@ -151,3 +155,19 @@ MyLibrary/
 - `POST /mylibrary/api/sync/cleanup/` (`FileCleanupAPIView`) — Prune deleted file locations and orphaned catalog items.
 - `POST /mylibrary/api/sync/media/` (`MediaSyncAPIView`) — Sync Kindle/Audible cloud items.
 - `POST /mylibrary/api/calibre/add/` (`CalibreAddAPIView`) — Add file to Calibre library or fallback directory.
+
+---
+
+## 5. Database Maintenance, Query Indexing & Storage Notes (`BookDB` PostgreSQL 18)
+
+- **Key Covering & Partial Indexes for Sub-Second Catalog Search (`1.33M+` items)**:
+  - `idx_catalogitem_incomp_title` & `idx_catalogitem_incomp_pubdate`: Partial B-tree indexes covering incomplete `BOOK` items (`item_type = 'BOOK'`) ordered by `(title, id)` and `(pub_date DESC, title, id)`, paired with split pure-equality `NOT EXISTS` anti-joins against `processed_files` and `id__in = RawSQL(...)` semi-joins on `idx_filelocation_fmt_item` `(UPPER(file_format), catalog_item_id)` so `format:epub`, `fletter:A`, and sparse `Needs Enriching` windows execute in `<1s` without `DISTINCT` heap sorts.
+- **NAS Memory Sizing (`32 GB` RAM Profile)**:
+  - `DevStack/config/postgresql.conf` (`shared_buffers = 8GB`, `maintenance_work_mem = 2GB`, `work_mem = 64MB`) is sized for a **32 GB RAM** NAS alongside `mylibrary-web` (`mem_limit: 6144m`) and `mylibrary_scanner` (`mem_limit: 3584m`).
+- **Heap vs. TOAST Profile (`~44 GB` total)**:
+  - `catalog_catalogitem` (`~29 GB`) stores `~26 GB` in its TOAST table (`cover_thumbnail` base64 data URIs) and `~1.08 GB` in main heap pages, actively maintained by PostgreSQL `autovacuum`.
+  - `catalog_cover_selection_telemetry` (`~7.0 GB`) stores before/after base64 cover thumbnails for cover-selection audit rows (`prev_cover_thumbnail`, `selected_cover_thumbnail`).
+- **Routine Online Maintenance (No Downtime — Preferred Over `VACUUM FULL`)**:
+  - Standard `VACUUM (ANALYZE)` reclaims dead tuples for reuse and refreshes planner statistics (`pg_stat_user_tables`) without blocking reads or writes (`VACUUM FULL` takes an `ACCESS EXCLUSIVE` lock and is unnecessary unless reclaiming tens of GBs after a bulk delete/truncate).
+  - For large tables (`catalog_catalogitem`, `catalog_filelocation`, `processed_files`, `file_states`), lower table-level autovacuum thresholds (`autovacuum_vacuum_scale_factor = 0.02`, `autovacuum_analyze_scale_factor = 0.01`) keep dead-tuple ratios below ~2% continuously.
+  - If reclaiming multi-GB space from `catalog_cover_selection_telemetry` is ever desired, clear or prune historical `prev_cover_thumbnail` / `selected_cover_thumbnail` blobs older than 60–90 days rather than running `VACUUM FULL` on `catalog_catalogitem`.

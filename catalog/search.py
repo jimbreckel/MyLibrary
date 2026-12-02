@@ -229,6 +229,16 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'label': 'Filename Match',
         'desc': 'Search physical file names on disk',
     },
+    {
+        'keyword': 'fletter:',
+        'aliases': ['fname_char:', 'firstchar:'],
+        'category': 'Field',
+        'insert': 'fletter:',
+        'is_prefix': True,
+        'example': 'fletter:A or fletter:0 or fletter:#',
+        'label': 'First Filename Character',
+        'desc': 'Filter by 1st character of physical filename (A-Z, 0-9, or # for symbols/punctuation)',
+    },
     # Format, Type & Year
     {
         'keyword': 'format:epub',
@@ -251,14 +261,14 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'desc': 'Limit by catalog item type (book, magazine, kindle, audible, audiobook)',
     },
     {
-        'keyword': '@yyyy@',
-        'aliases': ['year:', 'published:', 'after:', 'before:'],
+        'keyword': 'yyyy..zzzz',
+        'aliases': ['@yyyy@', 'year:', 'published:', 'after:', 'before:'],
         'category': 'Format & Date',
-        'insert': '@2026@',
+        'insert': '1990..2000',
         'is_prefix': False,
-        'example': '@2026@ or year:2024..2026',
-        'label': 'Publication Year (@yyyy@)',
-        'desc': 'Type @yyyy@ (e.g. @2026@, @2025@) for books published that year sorted newest first, or year:2020..2026',
+        'example': '1990..2000 or 2000..1990 or @2026@',
+        'label': 'Publication Year / Directional Range (yyyy..zzzz)',
+        'desc': 'Type 1990..2000 (sorts 1990→2000 ascending), 2000..1990 (sorts 2000→1990 descending), @yyyy@, or year:>=2024',
     },
     # Status & Virtual Shelves
     {
@@ -344,13 +354,13 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
     # Completeness, Exclusion & Sort
     {
         'keyword': 'missing:cover',
-        'aliases': ['has:cover', 'missing:isbn', 'has:isbn', 'missing:desc', 'has:desc', 'missing:author'],
+        'aliases': ['has:cover', 'missing:isbn', 'has:isbn', 'missing:desc', 'has:desc', 'missing:author', '-missing:author', 'missing:year', 'has:year'],
         'category': 'Completeness & Sort',
         'insert': 'missing:cover',
         'is_prefix': False,
-        'example': 'missing:cover',
+        'example': 'missing:author or -missing:author missing:year',
         'label': 'Has / Missing Metadata',
-        'desc': 'Find books with or missing cover, isbn, desc/synopsis, or author',
+        'desc': 'Find books with or missing cover, isbn, desc/synopsis, author (-missing:author for known author), or year',
     },
     {
         'keyword': '-term',
@@ -553,7 +563,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
     Parse a search query string into structured keyword filters, status flags,
     date bounds, sort overrides, action triggers, and free-text terms.
     """
-    raw = (query_string or '').strip()
+    raw = (query_string or '').replace('\x00', '').strip()
     parsed: Dict[str, Any] = {
         'raw_query': raw,
         'free_terms': [],           # List[str]
@@ -596,6 +606,9 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
         'series': 'series',
         'file': 'file',
         'filename': 'file',
+        'fletter': 'fletter',
+        'firstletter': 'fletter',
+        'fileletter': 'fletter',
         'path': 'path',
         'cat': 'category',
         'category': 'category',
@@ -610,6 +623,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
         'type': 'type',
     }
 
+    explicit_sort = False
     for tok in tokens:
         t_low = tok.lower()
         # Action triggers (+enrich, !enrich, +badmeta, !badmeta)
@@ -636,29 +650,87 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
             negated = True
             work = work[1:]
 
-        # Shorthand `@yyyy@` (or `@yyyy..yyyy@`) -> filter by publication year and sort newest book first
-        m_at_yr = re.match(r'^@(\d{4})(?:(?:\.\.|-)(\d{4}))?@$', work)
-        if m_at_yr:
-            y1 = int(m_at_yr.group(1))
-            y2 = int(m_at_yr.group(2)) if m_at_yr.group(2) else None
-            if y2 is not None:
-                if y1 > y2:
-                    y1, y2 = y2, y1
-                parsed['year_filters'].append(('range', y1, y2, negated))
+        # Bare directional year range `yyyy..zzzz` (e.g. `1990..2000` -> 1990 first; `2000..1990` / `9999..0000` -> newest first)
+        m_bare_rng = re.match(r'^(\d{4})\.\.(\d{4})$', work)
+        if m_bare_rng:
+            raw_y1, raw_y2 = int(m_bare_rng.group(1)), int(m_bare_rng.group(2))
+            y_min, y_max = (raw_y1, raw_y2) if raw_y1 <= raw_y2 else (raw_y2, raw_y1)
+            dir_sort = 'pubdate_asc' if raw_y1 <= raw_y2 else 'pubdate_desc'
+            if y_max < datetime.MINYEAR or y_min > datetime.MAXYEAR:
+                parsed['year_filters'].append(('impossible', raw_y1, raw_y2, negated))
                 parsed['active_badges'].append({
                     'raw': tok,
-                    'label': f"{'Not ' if negated else ''}Published: {y1}–{y2} (Newest First)",
-                    'kind': 'date',
+                    'label': f"Year Out of Range ({raw_y1}..{raw_y2}; valid: 0001–9999)",
+                    'kind': 'exclude',
                 })
             else:
-                parsed['year_filters'].append(('exact', y1, None, negated))
+                c_min = max(datetime.MINYEAR, y_min)
+                c_max = min(datetime.MAXYEAR, y_max)
+                disp_y1 = max(datetime.MINYEAR, min(datetime.MAXYEAR, raw_y1))
+                disp_y2 = max(datetime.MINYEAR, min(datetime.MAXYEAR, raw_y2))
+                parsed['year_filters'].append(('range', c_min, c_max, negated))
                 parsed['active_badges'].append({
                     'raw': tok,
-                    'label': f"{'Not ' if negated else ''}Published: {y1} (Newest First)",
+                    'label': (
+                        f"Not Published: {c_min}–{c_max}"
+                        if negated
+                        else f"Published: {disp_y1}→{disp_y2} ({disp_y1} First)"
+                    ),
                     'kind': 'date',
                 })
-            if not negated and not parsed['sort_override']:
-                parsed['sort_override'] = 'pubdate_desc'
+                if not negated and not explicit_sort:
+                    parsed['sort_override'] = dir_sort
+            continue
+
+        # Shorthand `@yyyy@` (or `@yyyy..zzzz@`) -> filter by publication year (directional sort for ranges, newest first for single year)
+        m_at_yr = re.match(r'^@(\d{1,6})(?:(?:\.\.|-)(\d{1,6}))?@$', work)
+        if m_at_yr:
+            raw_y1 = int(m_at_yr.group(1))
+            raw_y2 = int(m_at_yr.group(2)) if m_at_yr.group(2) is not None else None
+            if raw_y2 is not None:
+                y_min, y_max = (raw_y1, raw_y2) if raw_y1 <= raw_y2 else (raw_y2, raw_y1)
+                dir_sort = 'pubdate_asc' if raw_y1 <= raw_y2 else 'pubdate_desc'
+                if y_max < datetime.MINYEAR or y_min > datetime.MAXYEAR:
+                    parsed['year_filters'].append(('impossible', raw_y1, raw_y2, negated))
+                    parsed['active_badges'].append({
+                        'raw': tok,
+                        'label': f"Year Out of Range ({raw_y1}..{raw_y2}; valid: 0001–9999)",
+                        'kind': 'exclude',
+                    })
+                else:
+                    c_min = max(datetime.MINYEAR, y_min)
+                    c_max = min(datetime.MAXYEAR, y_max)
+                    disp_y1 = max(datetime.MINYEAR, min(datetime.MAXYEAR, raw_y1))
+                    disp_y2 = max(datetime.MINYEAR, min(datetime.MAXYEAR, raw_y2))
+                    parsed['year_filters'].append(('range', c_min, c_max, negated))
+                    parsed['active_badges'].append({
+                        'raw': tok,
+                        'label': (
+                            f"Not Published: {c_min}–{c_max}"
+                            if negated
+                            else f"Published: {disp_y1}→{disp_y2} ({disp_y1} First)"
+                        ),
+                        'kind': 'date',
+                    })
+                    if not negated and not explicit_sort:
+                        parsed['sort_override'] = dir_sort
+            else:
+                if raw_y1 < datetime.MINYEAR or raw_y1 > datetime.MAXYEAR:
+                    parsed['year_filters'].append(('impossible', raw_y1, None, negated))
+                    parsed['active_badges'].append({
+                        'raw': tok,
+                        'label': f"Year Out of Range ({raw_y1}; valid: 0001–9999)",
+                        'kind': 'exclude',
+                    })
+                else:
+                    parsed['year_filters'].append(('exact', raw_y1, None, negated))
+                    parsed['active_badges'].append({
+                        'raw': tok,
+                        'label': f"{'Not ' if negated else ''}Published: {raw_y1} (Newest First)",
+                        'kind': 'date',
+                    })
+                    if not negated and not explicit_sort and not parsed['sort_override']:
+                        parsed['sort_override'] = 'pubdate_desc'
             continue
 
         if ':' in work:
@@ -674,29 +746,51 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
             if k in ('year', 'published', 'pubyear', 'after', 'since', 'before'):
                 v_clean = v.strip()
                 if k in ('after', 'since'):
-                    m_yr = re.match(r'^(\d{4})', v_clean)
+                    m_yr = re.match(r'^(\d{1,6})', v_clean)
                     if m_yr:
                         yr = int(m_yr.group(1))
                         parsed['year_filters'].append(('gte', yr, None, negated))
-                        parsed['active_badges'].append({'raw': tok, 'label': f"{'Not ' if negated else ''}Published ≥ {yr}", 'kind': 'date'})
+                        parsed['active_badges'].append({'raw': tok, 'label': f"{'Not ' if negated else ''}Published ≥ {max(1, yr)}", 'kind': 'date'})
                         continue
                 elif k == 'before':
-                    m_yr = re.match(r'^(\d{4})', v_clean)
+                    m_yr = re.match(r'^(\d{1,6})', v_clean)
                     if m_yr:
                         yr = int(m_yr.group(1))
                         parsed['year_filters'].append(('lte', yr, None, negated))
                         parsed['active_badges'].append({'raw': tok, 'label': f"{'Not ' if negated else ''}Published ≤ {yr}", 'kind': 'date'})
                         continue
                 else:
-                    m_rng = re.match(r'^(\d{4})\s*(?:\.\.|-)\s*(\d{4})$', v_clean)
-                    m_cmp = re.match(r'^(>=|<=|>|<)\s*(\d{4})$', v_clean)
-                    m_exact = re.match(r'^(\d{4})$', v_clean)
+                    m_rng = re.match(r'^(\d{1,6})\s*(?:\.\.|-)\s*(\d{1,6})$', v_clean)
+                    m_cmp = re.match(r'^(>=|<=|>|<)\s*(\d{1,6})$', v_clean)
+                    m_exact = re.match(r'^(\d{1,6})$', v_clean)
                     if m_rng:
-                        y1, y2 = int(m_rng.group(1)), int(m_rng.group(2))
-                        if y1 > y2:
-                            y1, y2 = y2, y1
-                        parsed['year_filters'].append(('range', y1, y2, negated))
-                        parsed['active_badges'].append({'raw': tok, 'label': f"{'Not ' if negated else ''}Year: {y1}–{y2}", 'kind': 'date'})
+                        raw_y1, raw_y2 = int(m_rng.group(1)), int(m_rng.group(2))
+                        y_min, y_max = (raw_y1, raw_y2) if raw_y1 <= raw_y2 else (raw_y2, raw_y1)
+                        dir_sort = 'pubdate_asc' if raw_y1 <= raw_y2 else 'pubdate_desc'
+                        if y_max < datetime.MINYEAR or y_min > datetime.MAXYEAR:
+                            parsed['year_filters'].append(('impossible', raw_y1, raw_y2, negated))
+                            parsed['active_badges'].append({
+                                'raw': tok,
+                                'label': f"Year Out of Range ({raw_y1}..{raw_y2}; valid: 0001–9999)",
+                                'kind': 'exclude',
+                            })
+                        else:
+                            c_min = max(datetime.MINYEAR, y_min)
+                            c_max = min(datetime.MAXYEAR, y_max)
+                            disp_y1 = max(datetime.MINYEAR, min(datetime.MAXYEAR, raw_y1))
+                            disp_y2 = max(datetime.MINYEAR, min(datetime.MAXYEAR, raw_y2))
+                            parsed['year_filters'].append(('range', c_min, c_max, negated))
+                            parsed['active_badges'].append({
+                                'raw': tok,
+                                'label': (
+                                    f"Not Year: {c_min}–{c_max}"
+                                    if negated
+                                    else f"Year: {disp_y1}→{disp_y2} ({disp_y1} First)"
+                                ),
+                                'kind': 'date',
+                            })
+                            if not negated and not explicit_sort:
+                                parsed['sort_override'] = dir_sort
                         continue
                     elif m_cmp:
                         op_sym, yr = m_cmp.group(1), int(m_cmp.group(2))
@@ -706,15 +800,27 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                         continue
                     elif m_exact:
                         yr = int(m_exact.group(1))
-                        parsed['year_filters'].append(('exact', yr, None, negated))
-                        parsed['active_badges'].append({'raw': tok, 'label': f"{'Not ' if negated else ''}Year: {yr}", 'kind': 'date'})
+                        if yr < datetime.MINYEAR or yr > datetime.MAXYEAR:
+                            parsed['year_filters'].append(('impossible', yr, None, negated))
+                            parsed['active_badges'].append({
+                                'raw': tok,
+                                'label': f"Year Out of Range ({yr}; valid: 0001–9999)",
+                                'kind': 'exclude',
+                            })
+                        else:
+                            parsed['year_filters'].append(('exact', yr, None, negated))
+                            parsed['active_badges'].append({'raw': tok, 'label': f"{'Not ' if negated else ''}Year: {yr}", 'kind': 'date'})
                         continue
 
             # 2. Status / Shelf / Completeness (`is:`, `has:`, `missing:`)
             if k in ('is', 'has', 'missing'):
                 v_low = v.lower().replace('-', '_')
-                is_neg = negated or (k == 'missing')
-                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'desc', 'description', 'synopsis', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted'):
+                is_neg = bool(negated) ^ (k == 'missing')
+                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'year', 'pubdate', 'pub_date', 'desc', 'description', 'synopsis', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted'):
+                    if v_low in ('year', 'pubdate', 'pub_date'):
+                        parsed['status_flags'].append(('has_year', is_neg))
+                        parsed['active_badges'].append({'raw': tok, 'label': 'Missing Pub Year' if is_neg else 'Has Pub Year', 'kind': 'date'})
+                        continue
                     if v_low in ('drm', 'encrypted'):
                         parsed['status_flags'].append(('has_drm', is_neg))
                         parsed['active_badges'].append({'raw': tok, 'label': 'No DRM' if is_neg else 'Has DRM / Encryption', 'kind': 'status'})
@@ -820,6 +926,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                     'author_desc': ('author_desc', 'Author (Z→A)'),
                 }
                 if s_low in sort_map:
+                    explicit_sort = True
                     parsed['sort_override'] = sort_map[s_low][0]
                     parsed['active_badges'].append({'raw': tok, 'label': f"Sort: {sort_map[s_low][1]}", 'kind': 'sort'})
                     continue
@@ -846,6 +953,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                     'toc': 'Magazine TOC',
                     'series': 'Series',
                     'file': 'File',
+                    'fletter': 'Filename 1st Char',
                     'path': 'Path',
                     'category': 'Category',
                     'tag': 'Tag',
@@ -886,6 +994,12 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                 parsed['active_badges'].append({'raw': tok, 'label': f'Whole Word: "{clean_term}"', 'kind': 'field'})
             else:
                 parsed['free_terms'].append(clean_term)
+
+    for b in parsed['active_badges']:
+        if 'token' not in b and 'raw' in b:
+            b['token'] = b['raw']
+        if 'type' not in b and 'kind' in b:
+            b['type'] = b['kind']
 
     return parsed
 
@@ -935,6 +1049,38 @@ def get_keyword_autocomplete_suggestions(query_string: str) -> List[Dict[str, st
                 if len(hints) >= 6:
                     break
         return hints
+
+    # Case 0b: Bare `yyyy..` or `year:yyyy..` directional year-range autocomplete
+    m_yr_dots = re.match(r'^(?:year:|published:)?(\d{4})\.\.(\d{0,4})$', clean_low)
+    if m_yr_dots:
+        y_start = int(m_yr_dots.group(1))
+        y_tail = m_yr_dots.group(2)
+        cur_yr = datetime.date.today().year
+        kw_pref = 'year:' if clean_low.startswith('year:') else ('published:' if clean_low.startswith('published:') else '')
+        cand_ends: List[int] = []
+        if y_start + 10 <= cur_yr:
+            cand_ends.append(y_start + 10)
+        if y_start < cur_yr and cur_yr not in cand_ends:
+            cand_ends.append(cur_yr)
+        if y_start - 10 >= 1800:
+            cand_ends.append(y_start - 10)
+        if y_tail and len(y_tail) == 4 and int(y_tail) not in cand_ends:
+            cand_ends.insert(0, int(y_tail))
+        for y_end in cand_ends:
+            if y_tail and not str(y_end).startswith(y_tail):
+                continue
+            rep_tok = f"{neg_prefix}{kw_pref}{y_start}..{y_end}"
+            dir_desc = f"sorted ascending ({y_start} first)" if y_start <= y_end else f"sorted descending ({y_start} first)"
+            hints.append({
+                'kind': 'keyword',
+                'keyword': rep_tok,
+                'full_query': f"{prefix_before_last}{rep_tok} ",
+                'label': f"Books published {min(y_start, y_end)}–{max(y_start, y_end)} — {dir_desc}",
+                'category': 'YEAR RANGE',
+                'submit_immediately': False,
+            })
+        if hints:
+            return hints[:6]
 
     # Case 1: Dynamic Category completion (`cat:`, `category:`, `folder:`)
     if clean_low.startswith(('cat:', 'category:', 'folder:', 'dir:')):
@@ -1184,6 +1330,29 @@ def perform_search(query_string, filters=None):
         elif canon_field == 'description_word':
             q_cond = _build_whole_word_q('description', val) | _build_whole_word_q('title', val)
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
+        elif canon_field == 'fletter':
+            v_up = val.strip().upper()
+            if v_up in ('0-9', '0..9', 'DIGIT', 'DIGITS', 'NUM', 'NUMBER'):
+                fl_cond = Q(id__in=RawSQL(
+                    "SELECT catalog_item_id FROM catalog_filelocation WHERE upper(left(btrim((file_name)::text), 1)) BETWEEN '0' AND '9'",
+                    [],
+                ))
+            elif v_up in ('SYM', 'SYMBOL', 'SYMBOLS', 'OTHER', 'PUNCT'):
+                fl_cond = Q(id__in=RawSQL(
+                    "SELECT catalog_item_id FROM catalog_filelocation WHERE btrim((file_name)::text) <> '' "
+                    "AND upper(left(btrim((file_name)::text), 1)) NOT BETWEEN 'A' AND 'Z' "
+                    "AND upper(left(btrim((file_name)::text), 1)) NOT BETWEEN '0' AND '9'",
+                    [],
+                ))
+            elif len(v_up) >= 1:
+                ch1 = v_up[0]
+                fl_cond = Q(id__in=RawSQL(
+                    "SELECT catalog_item_id FROM catalog_filelocation WHERE upper(left(btrim((file_name)::text), 1)) = %s",
+                    [ch1],
+                ))
+            else:
+                continue
+            queryset = queryset.exclude(fl_cond) if negated else queryset.filter(fl_cond)
         elif canon_field in ('file', 'path'):
             loc_ids = list(
                 FileLocation.objects.filter(file_name__icontains=val)
@@ -1227,31 +1396,94 @@ def perform_search(query_string, filters=None):
     if item_types:
         queryset = queryset.filter(item_type__in=item_types)
     if file_formats:
-        queryset = queryset.filter(files__file_format__in=file_formats).distinct()
+        fmt_vals = list(dict.fromkeys(
+            v_variant
+            for f in file_formats if str(f).strip()
+            for v_variant in (str(f).strip().upper(), str(f).strip().lower(), str(f).strip())
+        ))
+        if fmt_vals:
+            ph_f = ', '.join(['%s'] * len(fmt_vals))
+            queryset = queryset.filter(
+                id__in=RawSQL(
+                    f"SELECT catalog_item_id FROM catalog_filelocation WHERE file_format IN ({ph_f})",
+                    fmt_vals,
+                )
+            )
     if neg_file_formats:
-        queryset = queryset.exclude(files__file_format__in=neg_file_formats).distinct()
+        nfmt_vals = list(dict.fromkeys(
+            v_variant
+            for f in neg_file_formats if str(f).strip()
+            for v_variant in (str(f).strip().upper(), str(f).strip().lower(), str(f).strip())
+        ))
+        if nfmt_vals:
+            ph_nf = ', '.join(['%s'] * len(nfmt_vals))
+            queryset = queryset.exclude(
+                id__in=RawSQL(
+                    f"SELECT catalog_item_id FROM catalog_filelocation WHERE file_format IN ({ph_nf})",
+                    nfmt_vals,
+                )
+            )
 
-    # 2. Apply publication year / date range filters (`year:`, `after:`, `before:`)
+    # 2. Apply publication year / date range filters (`year:`, `after:`, `before:`, `@yyyy@`, `yyyy..zzzz`)
     for op_code, y1, y2, negated in parsed['year_filters']:
-        if op_code == 'exact':
-            d_start = datetime.date(y1, 1, 1)
-            d_end = datetime.date(y1, 12, 31)
-            y_cond = Q(pub_date__gte=d_start, pub_date__lte=d_end)
-        elif op_code == 'range' and y2 is not None:
-            d_start = datetime.date(y1, 1, 1)
-            d_end = datetime.date(y2, 12, 31)
-            y_cond = Q(pub_date__gte=d_start, pub_date__lte=d_end)
-        elif op_code == 'gte':
-            y_cond = Q(pub_date__gte=datetime.date(y1, 1, 1))
-        elif op_code == 'gt':
-            y_cond = Q(pub_date__gt=datetime.date(y1, 12, 31))
-        elif op_code == 'lte':
-            y_cond = Q(pub_date__lte=datetime.date(y1, 12, 31))
-        elif op_code == 'lt':
-            y_cond = Q(pub_date__lt=datetime.date(y1, 1, 1))
-        else:
-            continue
-        queryset = queryset.exclude(y_cond) if negated else queryset.filter(y_cond)
+        try:
+            if op_code == 'impossible':
+                if not negated:
+                    queryset = queryset.none()
+                continue
+            if op_code == 'exact':
+                if y1 < datetime.MINYEAR or y1 > datetime.MAXYEAR:
+                    if not negated:
+                        queryset = queryset.none()
+                    continue
+                d_start = datetime.date(y1, 1, 1)
+                d_end = datetime.date(y1, 12, 31)
+                y_cond = Q(pub_date__gte=d_start, pub_date__lte=d_end)
+            elif op_code == 'range' and y2 is not None:
+                lo, hi = (y1, y2) if y1 <= y2 else (y2, y1)
+                if hi < datetime.MINYEAR or lo > datetime.MAXYEAR:
+                    if not negated:
+                        queryset = queryset.none()
+                    continue
+                d_start = datetime.date(max(datetime.MINYEAR, lo), 1, 1)
+                d_end = datetime.date(min(datetime.MAXYEAR, hi), 12, 31)
+                y_cond = Q(pub_date__gte=d_start, pub_date__lte=d_end)
+            elif op_code == 'gte':
+                if y1 > datetime.MAXYEAR:
+                    if not negated:
+                        queryset = queryset.none()
+                    continue
+                y_cond = Q(pub_date__gte=datetime.date(max(datetime.MINYEAR, y1), 1, 1))
+            elif op_code == 'gt':
+                if y1 >= datetime.MAXYEAR:
+                    if not negated:
+                        queryset = queryset.none()
+                    continue
+                if y1 < datetime.MINYEAR:
+                    y_cond = Q(pub_date__gte=datetime.date(datetime.MINYEAR, 1, 1))
+                else:
+                    y_cond = Q(pub_date__gt=datetime.date(y1, 12, 31))
+            elif op_code == 'lte':
+                if y1 < datetime.MINYEAR:
+                    if not negated:
+                        queryset = queryset.none()
+                    continue
+                y_cond = Q(pub_date__lte=datetime.date(min(datetime.MAXYEAR, y1), 12, 31))
+            elif op_code == 'lt':
+                if y1 <= datetime.MINYEAR:
+                    if not negated:
+                        queryset = queryset.none()
+                    continue
+                if y1 > datetime.MAXYEAR:
+                    y_cond = Q(pub_date__lte=datetime.date(datetime.MAXYEAR, 12, 31))
+                else:
+                    y_cond = Q(pub_date__lt=datetime.date(y1, 1, 1))
+            else:
+                continue
+            queryset = queryset.exclude(y_cond) if negated else queryset.filter(y_cond)
+        except (ValueError, OverflowError, TypeError):
+            if not negated:
+                queryset = queryset.none()
 
     # 3. Apply status & completeness flags (`is:...`, `has:...`, `missing:...`)
     fast_exclude_ids_set = None
@@ -1265,6 +1497,9 @@ def perform_search(query_string, filters=None):
         elif flag == 'has_asin':
             asin_cond = Q(asin__isnull=False) & ~Q(asin='')
             queryset = queryset.exclude(asin_cond) if negated else queryset.filter(asin_cond)
+        elif flag == 'has_year':
+            yr_cond = Q(pub_date__isnull=False)
+            queryset = queryset.exclude(yr_cond) if negated else queryset.filter(yr_cond)
         elif flag == 'has_desc':
             desc_cond = Q(description__isnull=False) & ~Q(description='')
             queryset = queryset.exclude(desc_cond) if negated else queryset.filter(desc_cond)

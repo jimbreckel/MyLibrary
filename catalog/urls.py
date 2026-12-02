@@ -9,6 +9,7 @@ urlpatterns = [
     # Web views
     path('', views.DashboardView.as_view(), name='dashboard'),
     path('status/', views.StatusDashboardView.as_view(), name='status_dashboard'),
+    path('unenrichedstatus/', views.UnenrichedStatusDashboardView.as_view(), name='unenriched_status'),
     path('duplicates/', views.DuplicatesDashboardView.as_view(), name='duplicates_dashboard'),
     path('login/', views.WebLoginView.as_view(), name='login'),
     path('logout/', views.WebLogoutView.as_view(), name='logout'),
@@ -49,6 +50,7 @@ urlpatterns = [
     # UI Autocomplete suggestions & Status Dashboard live API
     path('api/suggest/', views.SuggestAPIView.as_view(), name='api_suggest'),
     path('api/status/', views.StatusDashboardAPIView.as_view(), name='api_status_dashboard'),
+    path('api/unenriched-status/', views.UnenrichedStatusAPIView.as_view(), name='api_unenriched_status'),
     path('api/status/items/', views.ConversionItemsAPIView.as_view(), name='api_status_items'),
     path('api/status/history/', views.ConversionHistoryAPIView.as_view(), name='api_status_history'),
     path('api/logs/', views.ScannerLogsAPIView.as_view(), name='api_scanner_logs'),

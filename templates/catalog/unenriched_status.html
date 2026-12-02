@@ -1,0 +1,673 @@
+{% extends 'catalog/base.html' %}
+{% load static humanize %}
+
+{% block title %}Unenriched Books Waterfall - MyLibrary{% endblock %}
+
+{% block extra_css %}
+<style>
+    .unr-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        margin-bottom: 1.4rem;
+    }
+    .unr-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+        gap: 1rem;
+        margin-bottom: 1.5rem;
+    }
+    .unr-kpi-card {
+        background: rgba(15, 23, 42, 0.78);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 14px;
+        padding: 1.05rem 1.2rem;
+        text-decoration: none;
+        color: inherit;
+        display: flex;
+        flex-direction: column;
+        gap: 0.45rem;
+        transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .unr-kpi-card:hover {
+        transform: translateY(-2px);
+        border-color: rgba(168, 85, 247, 0.65);
+        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+    }
+    .unr-kpi-label {
+        font-size: 0.76rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #94a3b8;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+    }
+    .unr-kpi-val {
+        font-size: 1.85rem;
+        font-weight: 800;
+        line-height: 1.1;
+        color: #f8fafc;
+    }
+    .unr-kpi-sub {
+        font-size: 0.76rem;
+        color: #94a3b8;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        align-items: center;
+    }
+    .unr-panel {
+        background: rgba(15, 23, 42, 0.8);
+        border: 1px solid rgba(148, 163, 184, 0.16);
+        border-radius: 16px;
+        margin-bottom: 1.5rem;
+        overflow: hidden;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+    }
+    .unr-panel-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.95rem 1.25rem;
+        background: rgba(30, 41, 59, 0.55);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .unr-panel-title {
+        margin: 0;
+        font-size: 1rem;
+        font-weight: 800;
+        color: #f1f5f9;
+        display: flex;
+        align-items: center;
+        gap: 0.55rem;
+    }
+    .unr-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+    }
+    .unr-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.85rem;
+    }
+    .unr-table th {
+        text-align: left;
+        padding: 0.7rem 1rem;
+        font-size: 0.73rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #94a3b8;
+        background: rgba(2, 6, 23, 0.45);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        white-space: nowrap;
+    }
+    .unr-table th.num,
+    .unr-table td.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+    }
+    .unr-table td {
+        padding: 0.62rem 1rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+        color: #e2e8f0;
+        vertical-align: middle;
+    }
+    .unr-table tbody tr:hover {
+        background: rgba(56, 189, 248, 0.06);
+    }
+    .unr-table tfoot td {
+        padding: 0.75rem 1rem;
+        font-weight: 800;
+        background: rgba(30, 41, 59, 0.55);
+        border-top: 1px solid rgba(255, 255, 255, 0.12);
+        color: #f8fafc;
+    }
+    .cnt-link {
+        color: inherit;
+        text-decoration: none;
+        padding: 0.15rem 0.42rem;
+        border-radius: 6px;
+        display: inline-block;
+        transition: background 0.14s ease, color 0.14s ease;
+    }
+    .cnt-link:hover {
+        background: rgba(168, 85, 247, 0.25);
+        color: #fff;
+        text-decoration: underline;
+    }
+    .cnt-epub { color: #c084fc; font-weight: 700; }
+    .cnt-pdf { color: #38bdf8; font-weight: 600; }
+    .cnt-mobi { color: #fbbf24; font-weight: 600; }
+    .cnt-azw3 { color: #fb923c; font-weight: 600; }
+    .cnt-zero { color: #475569; font-weight: 400; }
+    .query-chip {
+        font-family: monospace;
+        font-size: 0.75rem;
+        background: rgba(30, 41, 59, 0.85);
+        border: 1px solid rgba(56, 189, 248, 0.3);
+        color: #7dd3fc;
+        padding: 0.16rem 0.5rem;
+        border-radius: 6px;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+    }
+    .query-chip:hover {
+        background: rgba(56, 189, 248, 0.2);
+        border-color: rgba(56, 189, 248, 0.65);
+        color: #fff;
+    }
+    .step-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 26px;
+        height: 24px;
+        padding: 0 0.45rem;
+        border-radius: 999px;
+        font-size: 0.73rem;
+        font-weight: 800;
+        background: rgba(168, 85, 247, 0.22);
+        border: 1px solid rgba(192, 132, 252, 0.5);
+        color: #e9d5ff;
+    }
+    .bar-track {
+        width: 100%;
+        min-width: 120px;
+        height: 9px;
+        background: rgba(30, 41, 59, 0.9);
+        border-radius: 999px;
+        overflow: hidden;
+        display: flex;
+    }
+    .bar-seg-epub { background: #a855f7; height: 100%; }
+    .bar-seg-pdf { background: #38bdf8; height: 100%; }
+    .bar-seg-mobi { background: #f59e0b; height: 100%; }
+    .sort-pill-btn {
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        color: #cbd5e1;
+        border-radius: 999px;
+        padding: 0.28rem 0.7rem;
+        font-size: 0.75rem;
+        font-weight: 700;
+        cursor: pointer;
+        transition: all 0.14s ease;
+    }
+    .sort-pill-btn:hover {
+        border-color: rgba(56, 189, 248, 0.6);
+        color: #fff;
+    }
+    .sort-pill-btn.active {
+        background: linear-gradient(135deg, rgba(168, 85, 247, 0.38), rgba(56, 189, 248, 0.32));
+        border-color: rgba(192, 132, 252, 0.75);
+        color: #fff;
+    }
+    .digit-subpills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.28rem;
+        margin-top: 0.35rem;
+    }
+    .digit-subpill {
+        font-size: 0.7rem;
+        font-family: monospace;
+        text-decoration: none;
+        padding: 0.1rem 0.42rem;
+        border-radius: 999px;
+        background: rgba(30, 41, 59, 0.9);
+        border: 1px solid rgba(56, 189, 248, 0.32);
+        color: #bae6fd;
+    }
+    .digit-subpill:hover {
+        background: rgba(56, 189, 248, 0.24);
+        color: #fff;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<header class="unr-header">
+    <div class="logo-section">
+        <h1><i class="fa-solid fa-filter-circle-dollar" style="color:#c084fc;"></i> Unenriched Books Waterfall</h1>
+        <span>Mutually Exclusive Breakdown: Unknown Author &rarr; Year &rarr; No Year &rarr; 1st Letter of Filename</span>
+    </div>
+
+    <div class="stats-container">
+        <span class="stat-badge" title="PostgreSQL indexed query time: {{ report.query_ms }} ms{% if report.from_cache %} (served from shared fast cache){% endif %}">
+            <i class="fa-regular fa-clock" style="color:#38bdf8;"></i>
+            <span>Snapshot: <strong id="snap-time-label">{{ report.generated_at }}</strong></span>
+        </span>
+
+        <button type="button" class="stat-badge nav-dashboard-btn" id="btn-refresh-live" onclick="refreshUnenrichedLive(this);" style="cursor:pointer;" title="Recompute live counts directly from BookDB now">
+            <i class="fa-solid fa-arrows-rotate" style="color:#4ade80;" id="refresh-live-icon"></i>
+            <span id="refresh-live-text">Refresh Live Counts</span>
+        </button>
+
+        <button type="button" class="stat-badge nav-dashboard-btn" id="btn-toggle-auto" onclick="toggleAutoRefreshUnenriched();" style="cursor:pointer;" title="Automatically refresh waterfall counts every 45 seconds">
+            <i class="fa-solid fa-bolt" style="color:#fbbf24;"></i>
+            <span id="auto-refresh-text">Auto-Refresh: OFF</span>
+        </button>
+
+        <a href="{{ report.totals.url_all }}" class="stat-badge nav-dashboard-btn" title="Open the Needs Enriching shelf in Catalog Search">
+            <i class="fa-solid fa-hourglass-half" style="color:#c084fc;"></i>
+            <span>Needs Enriching Shelf</span>
+        </a>
+
+        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Conversion &amp; Import Status Dashboard">
+            <i class="fa-solid fa-chart-line" style="color:#38bdf8;"></i>
+            <span>Status Dashboard</span>
+        </a>
+
+        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Main Catalog Search">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>Catalog Search</span>
+        </a>
+    </div>
+</header>
+
+{% if report.reconciliation %}
+<!-- Full Catalog Books 1:1 Reconciliation Banner -->
+<div style="background:rgba(15, 23, 42, 0.82); border:1px solid rgba(148, 163, 184, 0.2); border-radius:14px; padding:0.9rem 1.2rem; margin-bottom:1.15rem; display:flex; flex-direction:column; gap:0.55rem;">
+    <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.65rem; font-size:0.82rem;">
+        <div style="display:flex; align-items:center; gap:0.5rem; font-weight:800; color:#f8fafc;">
+            <i class="fa-solid fa-scale-balanced" style="color:#38bdf8;"></i>
+            <span>Full Catalog Books Reconciliation:</span>
+            <a href="{% url 'catalog:dashboard' %}?type=BOOK" style="color:#f8fafc; text-decoration:underline;">{{ report.reconciliation.total_books|intcomma }} Catalog Books</a>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.45rem 0.85rem; font-variant-numeric:tabular-nums;">
+            <span title="Enriched by epubmeta (SUCCESS) + Already metadata-complete in BookDB (ISBN/ASIN/Year + Synopsis + Known Author)">
+                <i class="fa-solid fa-check-double" style="color:#4ade80;"></i>
+                <strong style="color:#4ade80;">{{ report.reconciliation.verified_complete_books|intcomma }}</strong> Verified ({{ report.reconciliation.verified_complete_pct }}%)
+                <span style="color:#94a3b8; font-size:0.75rem;">[{{ report.reconciliation.epubmeta_enriched_books|intcomma }} epubmeta + {{ report.reconciliation.pre_complete_books|intcomma }} Pre-Complete]</span>
+            </span>
+            <span>&plus;</span>
+            <span title="Already inspected by scanner and queued in PENDING_AI_BATCH awaiting Gemini Batch completion">
+                <i class="fa-solid fa-wand-magic-sparkles" style="color:#f472b6;"></i>
+                <strong style="color:#f9a8d4;">{{ report.reconciliation.pending_ai_books|intcomma }}</strong> Pending AI Batch
+            </span>
+            <span>&plus;</span>
+            <span title="In Review ({{ report.reconciliation.in_review_books }}), No Match ({{ report.reconciliation.no_match_books }}), Quarantined/DRM/Other ({{ report.reconciliation.other_excluded_books }})">
+                <i class="fa-solid fa-clipboard-check" style="color:#fbbf24;"></i>
+                <strong style="color:#fde68a;">{{ report.reconciliation.review_and_other_books|intcomma }}</strong> Review / Other
+            </span>
+            <span>&plus;</span>
+            <a href="{{ report.totals.url_all }}" style="text-decoration:none;" title="Remaining unprocessed incomplete books — matches Status Dashboard &amp; Needs Enriching 1:1">
+                <i class="fa-solid fa-hourglass-half" style="color:#c084fc;"></i>
+                <strong style="color:#e9d5ff;">{{ report.totals.total|intcomma }}</strong> Left to Enrich ({{ report.reconciliation.left_to_enrich_pct }}%)
+            </a>
+        </div>
+    </div>
+    <div class="bar-track" style="height:8px;">
+        <div style="width:{{ report.reconciliation.epubmeta_enriched_pct }}%; background:#22c55e; height:100%;" title="epubmeta Enriched: {{ report.reconciliation.epubmeta_enriched_books|intcomma }} ({{ report.reconciliation.epubmeta_enriched_pct }}%)"></div>
+        <div style="width:{{ report.reconciliation.pre_complete_pct }}%; background:#14b8a6; height:100%;" title="Pre-Complete in BookDB: {{ report.reconciliation.pre_complete_books|intcomma }} ({{ report.reconciliation.pre_complete_pct }}%)"></div>
+        <div style="width:{{ report.reconciliation.pending_ai_pct }}%; background:#ec4899; height:100%;" title="Pending AI Batch: {{ report.reconciliation.pending_ai_books|intcomma }} ({{ report.reconciliation.pending_ai_pct }}%)"></div>
+        <div style="width:{{ report.reconciliation.left_to_enrich_pct }}%; background:#a855f7; height:100%;" title="Left to Enrich: {{ report.totals.total|intcomma }} ({{ report.reconciliation.left_to_enrich_pct }}%)"></div>
+    </div>
+</div>
+{% endif %}
+
+<!-- Top KPI Summary Cards -->
+<div class="unr-kpi-grid">
+    <a href="{{ report.totals.url_all }}" class="unr-kpi-card" title="Click to open all {{ report.totals.total|intcomma }} remaining unenriched books">
+        <div class="unr-kpi-label">
+            <span>Total Left to Enrich</span>
+            <i class="fa-solid fa-layer-group" style="color:#c084fc;"></i>
+        </div>
+        <div class="unr-kpi-val" style="color:#e9d5ff;">{{ report.totals.total|intcomma }}</div>
+        <div class="unr-kpi-sub">
+            <span style="color:#c084fc; font-weight:700;">{{ report.totals.epub|intcomma }} EPUB</span> &middot;
+            <span style="color:#38bdf8;">{{ report.totals.pdf|intcomma }} PDF</span> &middot;
+            <span style="color:#fbbf24;">{{ report.totals.mobi|intcomma }} MOBI</span> &middot;
+            <span style="color:#fb923c;">{{ report.totals.azw3|intcomma }} AZW3</span>
+        </div>
+    </a>
+
+    <a href="{{ report.step1_unknown_author.url_all }}" class="unr-kpi-card" title="Step 1 (Removed First): Books with Unknown / Blank Author">
+        <div class="unr-kpi-label">
+            <span>1. Unknown Author</span>
+            <span style="color:#fb7185;">{{ report.step1_unknown_author.pct_of_total }}%</span>
+        </div>
+        <div class="unr-kpi-val" style="color:#fda4af;">{{ report.step1_unknown_author.total|intcomma }}</div>
+        <div class="unr-kpi-sub">
+            <span>Leaves <strong>{{ report.step1_unknown_author.remaining_after|intcomma }}</strong> known-author books</span>
+        </div>
+    </a>
+
+    <a href="{{ report.step2_has_year.url_all }}" class="unr-kpi-card" title="Step 2 (Removed Second): Known-author books that have a publication year">
+        <div class="unr-kpi-label">
+            <span>2. Has Year (Known Author)</span>
+            <span style="color:#34d399;">{{ report.step2_has_year.pct_of_total }}%</span>
+        </div>
+        <div class="unr-kpi-val" style="color:#6ee7b7;">{{ report.step2_has_year.total|intcomma }}</div>
+        <div class="unr-kpi-sub">
+            <span>{{ report.step2_has_year.years|length }} distinct year(s) &middot; Leaves <strong>{{ report.step2_has_year.remaining_after|intcomma }}</strong></span>
+        </div>
+    </a>
+
+    <a href="{{ report.step3_no_year.url_all }}" class="unr-kpi-card" title="Step 3 → 4: Remaining known-author books with no publication year, broken out below by 1st filename character">
+        <div class="unr-kpi-label">
+            <span>3 &rarr; 4. No Year &rarr; By Filename</span>
+            <span style="color:#38bdf8;">{{ report.step3_no_year.pct_of_total }}%</span>
+        </div>
+        <div class="unr-kpi-val" style="color:#7dd3fc;">{{ report.step3_no_year.total|intcomma }}</div>
+        <div class="unr-kpi-sub">
+            <span style="color:#c084fc; font-weight:700;">{{ report.step3_no_year.epub|intcomma }} EPUB</span> &middot;
+            <span style="color:#38bdf8;">{{ report.step3_no_year.pdf|intcomma }} PDF</span>
+        </div>
+    </a>
+</div>
+
+<!-- Section 1: Waterfall Overview Table -->
+<section class="unr-panel">
+    <div class="unr-panel-header">
+        <h2 class="unr-panel-title">
+            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
+            Mutually Exclusive Waterfall Summary (Removed in Order)
+        </h2>
+        <span style="font-size:0.76rem; color:#94a3b8;">
+            Click any count or filter chip to open that exact slice in <strong>Needs Enriching</strong> (middle-click to open in a new Auto-Loop tab)
+        </span>
+    </div>
+    <div class="unr-table-wrap">
+        <table class="unr-table">
+            <thead>
+                <tr>
+                    <th>Order</th>
+                    <th>Waterfall Bucket</th>
+                    <th>Catalog Search Filter</th>
+                    <th class="num">Count</th>
+                    <th class="num">% of Left</th>
+                    <th class="num">Remaining After Step</th>
+                    <th class="num">EPUB</th>
+                    <th class="num">PDF</th>
+                    <th class="num">MOBI</th>
+                    <th class="num">AZW3</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><span class="step-badge" style="background:rgba(148,163,184,0.2); border-color:rgba(148,163,184,0.45); color:#f1f5f9;">Start</span></td>
+                    <td><strong>Total Books Left to Enrich</strong></td>
+                    <td><a href="{{ report.totals.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> ?enrich_status=needs_enriching</a></td>
+                    <td class="num"><strong><a href="{{ report.totals.url_all }}" class="cnt-link">{{ report.totals.total|intcomma }}</a></strong></td>
+                    <td class="num">100.0%</td>
+                    <td class="num">{{ report.totals.total|intcomma }}</td>
+                    <td class="num"><a href="{{ report.totals.url_epub }}" class="cnt-link cnt-epub">{{ report.totals.epub|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.totals.url_pdf }}" class="cnt-link cnt-pdf">{{ report.totals.pdf|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.totals.url_mobi }}" class="cnt-link cnt-mobi">{{ report.totals.mobi|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.totals.url_azw3 }}" class="cnt-link cnt-azw3">{{ report.totals.azw3|intcomma }}</a></td>
+                </tr>
+                <tr>
+                    <td><span class="step-badge">1</span></td>
+                    <td>
+                        <strong style="color:#fda4af;">Unknown Author</strong>
+                        <div style="font-size:0.73rem; color:#94a3b8;">Removed first from all following counts</div>
+                    </td>
+                    <td><a href="{{ report.step1_unknown_author.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> {{ report.step1_unknown_author.query }}</a></td>
+                    <td class="num"><strong><a href="{{ report.step1_unknown_author.url_all }}" class="cnt-link">{{ report.step1_unknown_author.total|intcomma }}</a></strong></td>
+                    <td class="num">{{ report.step1_unknown_author.pct_of_total }}%</td>
+                    <td class="num" style="color:#cbd5e1; font-weight:700;">{{ report.step1_unknown_author.remaining_after|intcomma }}</td>
+                    <td class="num"><a href="{{ report.step1_unknown_author.url_epub }}" class="cnt-link {% if report.step1_unknown_author.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ report.step1_unknown_author.epub|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step1_unknown_author.url_pdf }}" class="cnt-link {% if report.step1_unknown_author.pdf %}cnt-pdf{% else %}cnt-zero{% endif %}">{{ report.step1_unknown_author.pdf|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step1_unknown_author.url_mobi }}" class="cnt-link {% if report.step1_unknown_author.mobi %}cnt-mobi{% else %}cnt-zero{% endif %}">{{ report.step1_unknown_author.mobi|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step1_unknown_author.url_azw3 }}" class="cnt-link {% if report.step1_unknown_author.azw3 %}cnt-azw3{% else %}cnt-zero{% endif %}">{{ report.step1_unknown_author.azw3|intcomma }}</a></td>
+                </tr>
+                <tr>
+                    <td><span class="step-badge">2</span></td>
+                    <td>
+                        <strong style="color:#6ee7b7;">Has Publication Year</strong>
+                        <div style="font-size:0.73rem; color:#94a3b8;">Known author + has year (broken out by year below; removed from Step 3)</div>
+                    </td>
+                    <td><a href="{{ report.step2_has_year.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> {{ report.step2_has_year.query }}</a></td>
+                    <td class="num"><strong><a href="{{ report.step2_has_year.url_all }}" class="cnt-link">{{ report.step2_has_year.total|intcomma }}</a></strong></td>
+                    <td class="num">{{ report.step2_has_year.pct_of_total }}%</td>
+                    <td class="num" style="color:#cbd5e1; font-weight:700;">{{ report.step2_has_year.remaining_after|intcomma }}</td>
+                    <td class="num"><a href="{{ report.step2_has_year.url_epub }}" class="cnt-link {% if report.step2_has_year.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ report.step2_has_year.epub|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step2_has_year.url_pdf }}" class="cnt-link {% if report.step2_has_year.pdf %}cnt-pdf{% else %}cnt-zero{% endif %}">{{ report.step2_has_year.pdf|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step2_has_year.url_mobi }}" class="cnt-link {% if report.step2_has_year.mobi %}cnt-mobi{% else %}cnt-zero{% endif %}">{{ report.step2_has_year.mobi|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step2_has_year.url_azw3 }}" class="cnt-link {% if report.step2_has_year.azw3 %}cnt-azw3{% else %}cnt-zero{% endif %}">{{ report.step2_has_year.azw3|intcomma }}</a></td>
+                </tr>
+                <tr>
+                    <td><span class="step-badge">3 &rarr; 4</span></td>
+                    <td>
+                        <strong style="color:#7dd3fc;">No Publication Year &rarr; By 1st Filename Character</strong>
+                        <div style="font-size:0.73rem; color:#94a3b8;">Known author + no year (partitioned A&ndash;Z, 0&ndash;9, Symbols below)</div>
+                    </td>
+                    <td><a href="{{ report.step3_no_year.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> {{ report.step3_no_year.query }}</a></td>
+                    <td class="num"><strong><a href="{{ report.step3_no_year.url_all }}" class="cnt-link">{{ report.step3_no_year.total|intcomma }}</a></strong></td>
+                    <td class="num">{{ report.step3_no_year.pct_of_total }}%</td>
+                    <td class="num" style="color:#4ade80; font-weight:800;">0</td>
+                    <td class="num"><a href="{{ report.step3_no_year.url_epub }}" class="cnt-link {% if report.step3_no_year.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ report.step3_no_year.epub|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step3_no_year.url_pdf }}" class="cnt-link {% if report.step3_no_year.pdf %}cnt-pdf{% else %}cnt-zero{% endif %}">{{ report.step3_no_year.pdf|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step3_no_year.url_mobi }}" class="cnt-link {% if report.step3_no_year.mobi %}cnt-mobi{% else %}cnt-zero{% endif %}">{{ report.step3_no_year.mobi|intcomma }}</a></td>
+                    <td class="num"><a href="{{ report.step3_no_year.url_azw3 }}" class="cnt-link {% if report.step3_no_year.azw3 %}cnt-azw3{% else %}cnt-zero{% endif %}">{{ report.step3_no_year.azw3|intcomma }}</a></td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<!-- Section 2: By Publication Year (Known Author, after removing Unknown Author) -->
+<section class="unr-panel">
+    <div class="unr-panel-header">
+        <h2 class="unr-panel-title">
+            <i class="fa-solid fa-calendar-days" style="color:#34d399;"></i>
+            Step 2 Detail: By Publication Year (Known Author &mdash; {{ report.step2_has_year.total|intcomma }} Books)
+        </h2>
+        <a href="{{ report.step2_has_year.url_all }}" class="query-chip">
+            <i class="fa-solid fa-play"></i> Open All Has-Year in Needs Enriching ({{ report.step2_has_year.query }})
+        </a>
+    </div>
+    {% if report.step2_has_year.years %}
+    <div class="unr-table-wrap">
+        <table class="unr-table">
+            <thead>
+                <tr>
+                    <th>Publication Year</th>
+                    <th style="width:28%;">Share</th>
+                    <th>Filter</th>
+                    <th class="num">Total</th>
+                    <th class="num">% of Year Pool</th>
+                    <th class="num">EPUB</th>
+                    <th class="num">PDF</th>
+                    <th class="num">MOBI</th>
+                    <th class="num">AZW3</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for y in report.step2_has_year.years %}
+                <tr>
+                    <td><strong style="font-size:0.92rem; color:#6ee7b7;">{{ y.year }}</strong></td>
+                    <td>
+                        <div class="bar-track">
+                            <div class="bar-seg-epub" style="width:{{ y.bar_pct }}%; background:linear-gradient(90deg, #34d399, #38bdf8);"></div>
+                        </div>
+                    </td>
+                    <td><a href="{{ y.url_all }}" class="query-chip">{{ y.query }}</a></td>
+                    <td class="num"><strong><a href="{{ y.url_all }}" class="cnt-link">{{ y.total|intcomma }}</a></strong></td>
+                    <td class="num">{{ y.pct_of_step2 }}%</td>
+                    <td class="num"><a href="{{ y.url_epub }}" class="cnt-link {% if y.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ y.epub|intcomma }}</a></td>
+                    <td class="num"><a href="{{ y.url_pdf }}" class="cnt-link {% if y.pdf %}cnt-pdf{% else %}cnt-zero{% endif %}">{{ y.pdf|intcomma }}</a></td>
+                    <td class="num"><a href="{{ y.url_mobi }}" class="cnt-link {% if y.mobi %}cnt-mobi{% else %}cnt-zero{% endif %}">{{ y.mobi|intcomma }}</a></td>
+                    <td class="num"><a href="{{ y.url_azw3 }}" class="cnt-link {% if y.azw3 %}cnt-azw3{% else %}cnt-zero{% endif %}">{{ y.azw3|intcomma }}</a></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr>
+                    <td colspan="3">Total Known Author + Has Year (Removed Before Step 3)</td>
+                    <td class="num">{{ report.step2_has_year.total|intcomma }}</td>
+                    <td class="num">100.0%</td>
+                    <td class="num cnt-epub">{{ report.step2_has_year.epub|intcomma }}</td>
+                    <td class="num cnt-pdf">{{ report.step2_has_year.pdf|intcomma }}</td>
+                    <td class="num cnt-mobi">{{ report.step2_has_year.mobi|intcomma }}</td>
+                    <td class="num cnt-azw3">{{ report.step2_has_year.azw3|intcomma }}</td>
+                </tr>
+            </tfoot>
+        </table>
+    </div>
+    {% else %}
+    <div style="padding:1.4rem 1.25rem; color:#4ade80; font-weight:700; display:flex; align-items:center; gap:0.6rem;">
+        <i class="fa-solid fa-circle-check"></i>
+        <span>0 books left in this bucket — all known-author books with a catalog publication year have been enriched!</span>
+    </div>
+    {% endif %}
+</section>
+
+<!-- Section 3: Known Author + No Year -> First Character of Filename -->
+<section class="unr-panel">
+    <div class="unr-panel-header">
+        <h2 class="unr-panel-title">
+            <i class="fa-solid fa-arrow-down-a-z" style="color:#38bdf8;"></i>
+            Step 3 &rarr; 4 Detail: Known Author &amp; No Year by 1st Character of Filename ({{ report.step3_no_year.total|intcomma }} Books)
+        </h2>
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.4rem;">
+            <span style="font-size:0.74rem; color:#94a3b8; margin-right:0.2rem;">Sort rows:</span>
+            <button type="button" class="sort-pill-btn active" data-sort="alpha" onclick="sortLetterRows('alpha', this)">A &rarr; Z</button>
+            <button type="button" class="sort-pill-btn" data-sort="total" onclick="sortLetterRows('total', this)">Total &darr;</button>
+            <button type="button" class="sort-pill-btn" data-sort="epub" onclick="sortLetterRows('epub', this)">EPUB &darr;</button>
+            <button type="button" class="sort-pill-btn" data-sort="pdf" onclick="sortLetterRows('pdf', this)">PDF &darr;</button>
+        </div>
+    </div>
+    <div style="padding:0.55rem 1.25rem; background:rgba(2,6,23,0.35); border-bottom:1px solid rgba(255,255,255,0.06); font-size:0.75rem; color:#94a3b8; display:flex; flex-wrap:wrap; gap:1rem; align-items:center;">
+        <span><strong>Bar Legend:</strong></span>
+        <span><span style="display:inline-block; width:10px; height:10px; border-radius:3px; background:#a855f7; margin-right:4px;"></span>EPUB</span>
+        <span><span style="display:inline-block; width:10px; height:10px; border-radius:3px; background:#38bdf8; margin-right:4px;"></span>PDF</span>
+        <span><span style="display:inline-block; width:10px; height:10px; border-radius:3px; background:#f59e0b; margin-right:4px;"></span>MOBI / AZW3</span>
+    </div>
+    <div class="unr-table-wrap">
+        <table class="unr-table" id="filename-letters-table">
+            <thead>
+                <tr>
+                    <th>1st Char of Filename</th>
+                    <th style="width:28%;">Volume &amp; Format Mix</th>
+                    <th>Filter</th>
+                    <th class="num">Total</th>
+                    <th class="num">% of No-Year</th>
+                    <th class="num">EPUB</th>
+                    <th class="num">PDF</th>
+                    <th class="num">MOBI</th>
+                    <th class="num">AZW3</th>
+                </tr>
+            </thead>
+            <tbody id="filename-letters-tbody">
+                {% for row in report.step3_no_year.letters %}
+                <tr data-alpha-idx="{{ forloop.counter0 }}" data-total="{{ row.total }}" data-epub="{{ row.epub }}" data-pdf="{{ row.pdf }}">
+                    <td>
+                        <strong style="font-size:0.95rem; color:#f8fafc;">{{ row.label }}</strong>
+                        {% if row.sub_pills %}
+                        <div class="digit-subpills">
+                            {% for dp in row.sub_pills %}
+                            <a href="{{ dp.url_all }}" class="digit-subpill" title="Open filenames starting with '{{ dp.digit }}' ({{ dp.total|intcomma }})">
+                                {{ dp.digit }}: {{ dp.total|intcomma }}
+                            </a>
+                            {% endfor %}
+                        </div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        <div class="bar-track" title="EPUB: {{ row.epub|intcomma }} • PDF: {{ row.pdf|intcomma }} • MOBI/AZW3: {{ row.mobi|add:row.azw3|intcomma }}">
+                            <div class="bar-seg-epub" style="width:{{ row.epub_bar_w }}%;"></div>
+                            <div class="bar-seg-pdf" style="width:{{ row.pdf_bar_w }}%;"></div>
+                            <div class="bar-seg-mobi" style="width:{{ row.mobi_bar_w }}%;"></div>
+                        </div>
+                    </td>
+                    <td><a href="{{ row.url_all }}" class="query-chip">{{ row.query }}</a></td>
+                    <td class="num"><strong><a href="{{ row.url_all }}" class="cnt-link">{{ row.total|intcomma }}</a></strong></td>
+                    <td class="num">{{ row.pct_of_step3 }}%</td>
+                    <td class="num"><a href="{{ row.url_epub }}" class="cnt-link {% if row.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ row.epub|intcomma }}</a></td>
+                    <td class="num"><a href="{{ row.url_pdf }}" class="cnt-link {% if row.pdf %}cnt-pdf{% else %}cnt-zero{% endif %}">{{ row.pdf|intcomma }}</a></td>
+                    <td class="num"><a href="{{ row.url_mobi }}" class="cnt-link {% if row.mobi %}cnt-mobi{% else %}cnt-zero{% endif %}">{{ row.mobi|intcomma }}</a></td>
+                    <td class="num"><a href="{{ row.url_azw3 }}" class="cnt-link {% if row.azw3 %}cnt-azw3{% else %}cnt-zero{% endif %}">{{ row.azw3|intcomma }}</a></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr>
+                    <td colspan="3">Total Known Author + No Year (Step 3 &rarr; 4)</td>
+                    <td class="num">{{ report.step3_no_year.total|intcomma }}</td>
+                    <td class="num">100.0%</td>
+                    <td class="num cnt-epub">{{ report.step3_no_year.epub|intcomma }}</td>
+                    <td class="num cnt-pdf">{{ report.step3_no_year.pdf|intcomma }}</td>
+                    <td class="num cnt-mobi">{{ report.step3_no_year.mobi|intcomma }}</td>
+                    <td class="num cnt-azw3">{{ report.step3_no_year.azw3|intcomma }}</td>
+                </tr>
+            </tfoot>
+        </table>
+    </div>
+</section>
+
+<script>
+    function sortLetterRows(mode, btnEl) {
+        document.querySelectorAll('.sort-pill-btn').forEach(b => b.classList.remove('active'));
+        if (btnEl) btnEl.classList.add('active');
+        const tbody = document.getElementById('filename-letters-tbody');
+        if (!tbody) return;
+        const rows = Array.from(tbody.querySelectorAll('tr'));
+        rows.sort((a, b) => {
+            if (mode === 'alpha') {
+                return (parseInt(a.dataset.alphaIdx || '0', 10) - parseInt(b.dataset.alphaIdx || '0', 10));
+            }
+            const va = parseInt(a.dataset[mode] || '0', 10);
+            const vb = parseInt(b.dataset[mode] || '0', 10);
+            if (vb !== va) return vb - va;
+            return (parseInt(a.dataset.alphaIdx || '0', 10) - parseInt(b.dataset.alphaIdx || '0', 10));
+        });
+        rows.forEach(r => tbody.appendChild(r));
+    }
+
+    function refreshUnenrichedLive(btn) {
+        const icon = document.getElementById('refresh-live-icon');
+        const txt = document.getElementById('refresh-live-text');
+        if (btn) btn.disabled = true;
+        if (icon) icon.classList.add('fa-spin');
+        if (txt) txt.textContent = 'Refreshing DB...';
+        fetch('{% url "catalog:api_unenriched_status" %}?refresh=1', { cache: 'no-store' })
+            .then(r => {
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return r.json();
+            })
+            .then(() => {
+                window.location.href = '{% url "catalog:unenriched_status" %}';
+            })
+            .catch(() => {
+                window.location.href = '{% url "catalog:unenriched_status" %}?refresh=1';
+            });
+    }
+
+    const AUTO_REF_KEY = 'mylibrary_unr_autorefresh';
+    let _unrAutoTimer = null;
+
+    function applyAutoRefreshState() {
+        const on = sessionStorage.getItem(AUTO_REF_KEY) === '1';
+        const txt = document.getElementById('auto-refresh-text');
+        if (txt) txt.textContent = on ? 'Auto-Refresh: 45s' : 'Auto-Refresh: OFF';
+        if (_unrAutoTimer) {
+            clearTimeout(_unrAutoTimer);
+            _unrAutoTimer = null;
+        }
+        if (on) {
+            _unrAutoTimer = setTimeout(() => {
+                refreshUnenrichedLive(document.getElementById('btn-refresh-live'));
+            }, 45000);
+        }
+    }
+
+    function toggleAutoRefreshUnenriched() {
+        const cur = sessionStorage.getItem(AUTO_REF_KEY) === '1';
+        sessionStorage.setItem(AUTO_REF_KEY, cur ? '0' : '1');
+        applyAutoRefreshState();
+    }
+
+    applyAutoRefreshState();
+</script>
+{% endblock %}

@@ -329,6 +329,11 @@
             <span>Refresh Now</span>
         </button>
 
+        <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn" title="Open Unenriched Books Waterfall Breakdown">
+            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
+            <span>Unenriched Status</span>
+        </a>
+
         <a href="{% url 'catalog:duplicates_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Enriched Duplicates Manager">
             <i class="fa-solid fa-clone" style="color:#38bdf8;"></i>
             <span>Duplicates</span>
@@ -513,9 +518,10 @@
             <span class="text-red clickable-submetric" onclick="event.stopPropagation(); openHistoryChartModal('QUARANTINED');" title="Click to view Quarantine graph over time"><i class="fa-solid fa-shield-virus"></i> Quarantine: <strong id="kpi-sub-quarantine">{{ dashboard.conversion.status_counts.QUARANTINED|intcomma }}</strong> <i class="fa-solid fa-chart-line" style="font-size:0.65rem; opacity:0.75;"></i></span>
         </div>
         <div style="border-top: 1px solid rgba(255,255,255,0.08); margin-top: 0.45rem; padding-top: 0.45rem; font-size: 0.76rem; color: #cbd5e1; display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem;">
-            <span style="color:#38bdf8;" title="Eligible EPUB files still waiting for epubmeta enrichment"><i class="fa-solid fa-hourglass-half"></i> Remaining to Enrich: <strong id="kpi-rem-enrich">{{ dashboard.conversion.remaining_to_enrich|intcomma }}</strong></span>
+            <a href="{% url 'catalog:unenriched_status' %}" onclick="event.stopPropagation();" style="color:#38bdf8; text-decoration:none;" title="Remaining incomplete books across all formats ({{ dashboard.conversion.remaining_epubs_to_enrich|default:0|intcomma }} EPUBs) — click for Waterfall Breakdown"><i class="fa-solid fa-hourglass-half"></i> Remaining to Enrich: <strong id="kpi-rem-enrich">{{ dashboard.conversion.remaining_to_enrich|intcomma }}</strong>{% if dashboard.conversion.remaining_epubs_to_enrich %} <small style="color:#c084fc;">(<span id="kpi-rem-epubs">{{ dashboard.conversion.remaining_epubs_to_enrich|intcomma }}</span> EPUB)</small>{% endif %}</a>
+            <span style="color:#f472b6;" title="Books inspected and queued in PENDING_AI_BATCH awaiting Gemini Batch completion"><i class="fa-solid fa-wand-magic-sparkles"></i> Pending AI: <strong id="kpi-pending-ai">{{ dashboard.conversion.pending_ai_batch_count|default:0|intcomma }}</strong></span>
             <span style="color:#a78bfa;" title="External catalog/AI lookups used in the current scan cycle out of max_files cap"><i class="fa-solid fa-Bolt"></i> Cycle Batch: <strong id="kpi-cycle-net">{{ dashboard.conversion.cycle_net_used|intcomma }} / {{ dashboard.conversion.cycle_net_cap|intcomma }}</strong> (<span id="kpi-cycle-left">{{ dashboard.conversion.cycle_net_remaining|intcomma }}</span> left)</span>
-            <span style="color:#94a3b8;" title="Files skipped because BookDB already has complete ISBN + description + author"><i class="fa-solid fa-circle-check"></i> Complete in BookDB: <strong id="kpi-complete-bookdb">{{ dashboard.conversion.skipped_complete_bookdb|intcomma }}</strong></span>
+            <span style="color:#94a3b8;" title="Books skipped because BookDB already has complete ISBN/Year + description + author"><i class="fa-solid fa-circle-check"></i> Pre-Complete in BookDB: <strong id="kpi-complete-bookdb">{{ dashboard.conversion.skipped_complete_bookdb|intcomma }}</strong></span>
         </div>
     </div>
 
@@ -616,7 +622,7 @@
                     <td class="td-mono" style="text-align:right; color:#cbd5e1;" id="tbd-files-{{ row.item_type }}">{{ row.total_files|intcomma }}</td>
                     <td>
                         <div style="display:flex; justify-content:space-between; font-size:0.78rem; margin-bottom:4px;">
-                            <a href="{{ row.enriched_url }}" style="color:#4ade80; font-weight:700; text-decoration:none;">
+                            <a href="{{ row.enriched_url }}" style="color:#4ade80; font-weight:700; text-decoration:none;" {% if row.item_type == 'BOOK' %}title="{{ row.epubmeta_enriched_items|intcomma }} enriched by epubmeta + {{ row.pre_complete_items|intcomma }} already complete in BookDB (+ {{ row.pending_ai_items|intcomma }} Pending AI Batch)"{% endif %}>
                                 <i class="fa-solid fa-check-double"></i> <span id="tbd-enr-{{ row.item_type }}">{{ row.enriched_items|intcomma }}</span>
                             </a>
                             <span class="td-mono" style="color:#94a3b8;" id="tbd-enr-pct-{{ row.item_type }}">{{ row.enriched_pct }}%</span>
@@ -624,6 +630,11 @@
                         <div class="progress-track" style="height:6px;">
                             <div class="progress-fill fill-green" id="tbd-enr-bar-{{ row.item_type }}" style="width: {{ row.enriched_pct }}%;"></div>
                         </div>
+                        {% if row.item_type == 'BOOK' and row.epubmeta_enriched_items %}
+                        <div style="font-size:0.68rem; color:#94a3b8; margin-top:3px; line-height:1.25;">
+                            <span style="color:#4ade80;">{{ row.epubmeta_enriched_items|intcomma }}</span> epubmeta + <span style="color:#2dd4bf;">{{ row.pre_complete_items|intcomma }}</span> complete{% if row.pending_ai_items %} &middot; <span style="color:#f472b6;">{{ row.pending_ai_items|intcomma }}</span> AI queue{% endif %}
+                        </div>
+                        {% endif %}
                     </td>
                     <td>
                         <div style="display:flex; justify-content:space-between; font-size:0.78rem; margin-bottom:4px;">
@@ -667,6 +678,11 @@
                     <td class="td-mono" style="text-align:right;">
                         {% if row.remaining_to_enrich > 0 %}
                             <a href="{{ row.remaining_url }}" style="color:#38bdf8; font-weight:700; text-decoration:none;" id="tbd-rem-{{ row.item_type }}">{{ row.remaining_to_enrich|intcomma }}</a>
+                            {% if row.item_type == 'BOOK' and row.waterfall_url %}
+                            <div style="font-size:0.68rem; margin-top:2px;">
+                                <a href="{{ row.waterfall_url }}" style="color:#c084fc; text-decoration:none;" title="Open Unenriched Books Waterfall Breakdown"><i class="fa-solid fa-stairs"></i> <span id="tbd-rem-epubs-BOOK">{{ row.remaining_epubs|default:0|intcomma }}</span> EPUB</a>
+                            </div>
+                            {% endif %}
                         {% else %}
                             <span style="color:#4ade80; font-weight:600;" id="tbd-rem-{{ row.item_type }}">0</span>
                         {% endif %}
@@ -1353,14 +1369,12 @@
 
         <div class="conv-modal-grid">
             <div class="conv-modal-field full">
-                <label><i class="fa-solid fa-gauge-high"></i> 1. Status Dashboard, Enriched Duplicates, On-Demand Enrichment &amp; OPDS Server</label>
                 <label><i class="fa-solid fa-gauge-high"></i> 1. Status Dashboard, Table of Contents (TOC DB), Enriched Duplicates &amp; OPDS Server</label>
                 <div style="font-size:0.82rem; line-height:1.55; color:#cbd5e1;">
-                    • <strong>Time-Series Charts &amp; Mix-and-Match Review:</strong> Click any number on the <strong>epubmeta Enrichments</strong> card or <strong>Local Metadata Cache</strong> to view hourly/daily charts. Click any Explorer row to cherry-pick <strong>Before vs. After</strong> fields, click <strong>✨ AI Generate Description from Content</strong> to generate a synopsis from the book's actual pages, open <strong>Preview Inside Book</strong> (with <em>AI Re-Evaluate from Image(s)</em>), or search/generate covers with <strong>Find Covers</strong>.<br>
-                    • <strong>Web Catalog, Cover Self-Healing &amp; Duplicates Manager (<code>/mylibrary/</code> &amp; <code>/mylibrary/duplicates/</code>):</strong> Search with structured operators (<code>author:</code>, <code>title:</code>, <code>cat:</code>, <code>tag:</code>, <code>isbn:</code>, <code>format:</code>, <code>year:</code>, <code>is:enriched</code>, <code>is:interesting</code>, <code>missing:cover</code>), enrich books on demand (<strong>✨ Enrich Now</strong> / <strong>✨ Enrich Page</strong>), auto-heal partial top-banner or textless background PDF covers on the fly, move periodicals to <code>/toMags</code>, and clean up duplicate enriched files safely.<br>
                     • <strong>Time-Series Charts, TOC Metrics &amp; Mix-and-Match Review:</strong> Click any number on the <strong>epubmeta Enrichments</strong>, <strong>Tracked File States (BookDB)</strong>, or <strong>Local Metadata Cache</strong> cards to view hourly/daily growth charts. The <strong>Table of Contents (TOC DB)</strong> card and table column show live counts of extracted articles, stories, conference papers, and contributor authors across periodicals and conference proceedings.<br>
                     • <strong>Table of Contents Extraction &amp; Search (<code>toc:</code>):</strong> Search extracted Table of Contents articles, stories, conference papers, and contributor authors with <code>toc:"Connie Willis"</code> or <code>toc:Ontology</code> (or plain <code>author:</code> queries). Extract TOCs via <strong>📑 TOC</strong> on cards, <strong>Extract Table of Contents</strong> in <strong>View Details</strong> (available for all item types), <strong>AI Extract TOC</strong> on enrichment, or <strong>📑 Batch AI Extract TOCs</strong> (with <strong>∞ Auto-Loop</strong>).<br>
-                    • <strong>Web Catalog, Batch Review Tools &amp; Duplicates Manager (<code>/mylibrary/</code> &amp; <code>/mylibrary/duplicates/</code>):</strong> Search with structured operators (<code>author:</code>, <code>title:</code>, <code>toc:</code>, <code>cat:</code>, <code>tag:</code>, <code>isbn:</code>, <code>format:</code>, <code>year:</code> / <code>@2026@</code>, <code>is:enriched</code>, <code>is:interesting</code>, <code>missing:cover</code>), enrich books on demand (<strong>✨ Enrich Now</strong> / <strong>✨ Enrich Page</strong> + <strong>∞ Auto-Loop</strong>), run <strong>⇄ Check &amp; Fix Switched</strong> or <strong>✨ Batch AI Expand &amp; Synopsis</strong> on In Review / No Match items (with automatic shelf refresh upon completion), auto-heal partial top-banner or textless background PDF covers on the fly, and clean up duplicate enriched files safely.<br>
+                    • <strong>Unenriched Books Waterfall (<code>/mylibrary/unenrichedstatus/</code>):</strong> Breaks down all remaining <em>Needs Enriching</em> books into 3 mutually-exclusive action queues — <strong>Step 1: Unknown Author</strong> (<code>missing:author</code>), <strong>Step 2: Known Author + Year</strong> (<code>-missing:author @yyyy@</code>), and <strong>Step 3: Known Author + No Year by 1st Filename Char</strong> (<code>-missing:author missing:year fletter:A</code>) — with 1:1 reconciled counts across Complete, Needs Enriching, Gemini AI Batch Queue (<code>PENDING_AI_BATCH</code>), In Review, and No Match.<br>
+                    • <strong>Web Catalog, Batch Review Tools &amp; Duplicates Manager (<code>/mylibrary/</code> &amp; <code>/mylibrary/duplicates/</code>):</strong> Search with structured operators (<code>author:</code>, <code>title:</code>, <code>toc:</code>, <code>cat:</code>, <code>tag:</code>, <code>isbn:</code>, <code>fletter:</code>, <code>format:</code>, <code>1990..2000</code> (1990 first) / <code>2000..1990</code> (2000 first) / <code>year:</code> / <code>@2026@</code>, <code>is:enriched</code>, <code>is:interesting</code>, <code>missing:cover</code>, <code>missing:author</code> / <code>-missing:author</code>, <code>missing:year</code>), enrich books on demand (<strong>✨ Enrich Now</strong> / <strong>✨ Enrich Page</strong> + <strong>∞ Auto-Loop</strong>), run <strong>⇄ Check &amp; Fix Switched</strong> or <strong>✨ Batch AI Expand &amp; Synopsis</strong> on In Review / No Match items (with automatic shelf refresh upon completion), auto-heal partial top-banner or textless background PDF covers on the fly, and clean up duplicate enriched files safely.<br>
                     • <strong>OPDS 1.2 &amp; Calibre Content Server (<code>/mylibrary/opds/?v=2</code>):</strong> Add <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> in <strong>Moon+ Reader</strong>. Downloading any unenriched book automatically enriches it on the fly before streaming <code>&lt;Title&gt; - &lt;Author&gt;.epub</code> and migrating Moon+ WebDAV `.po`/`.an` bookmarks.
                 </div>
             </div>
@@ -1408,8 +1422,6 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
             <div class="conv-modal-field">
                 <label><i class="fa-solid fa-code"></i> 5. OPDS &amp; REST API Endpoints</label>
                 <div style="font-size:0.74rem; line-height:1.55; color:#cbd5e1; font-family:monospace;">
-                    POST /mylibrary/api/enrich/ (On-Demand Enrich)<br>
-                    POST /mylibrary/api/ai-description/ (AI Synopsis)<br>
                     POST /mylibrary/api/enrich/ (Enrich, TOC &amp; Batch AI)<br>
                     POST /mylibrary/api/ai-description/ (AI Synopsis + TOC)<br>
                     POST /mylibrary/api/ai-title-author/ (AI Title &amp; Author)<br>
@@ -1420,6 +1432,7 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                     GET|POST /mylibrary/api/book-preview/ (Peek &amp; AI Vision)<br>
                     GET|POST /mylibrary/api/duplicates/ (Duplicates API)<br>
                     GET  /mylibrary/opds/?v=2 (OPDS 1.2 Root)<br>
+                    GET  /mylibrary/api/unenriched-status/ (Waterfall)<br>
                     GET  /mylibrary/api/status/ &amp; /api/catalog/
                 </div>
             </div>
@@ -3085,6 +3098,9 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                         setNum(`tbd-rev-${t}`, row.in_review);
                         setNum(`tbd-nomatch-${t}`, row.no_match);
                         setNum(`tbd-rem-${t}`, row.remaining_to_enrich);
+                        if (t === 'BOOK' && row.remaining_epubs !== undefined) {
+                            setNum('tbd-rem-epubs-BOOK', row.remaining_epubs);
+                        }
                     });
                 }
                 if (data.conversion) {
@@ -3098,6 +3114,8 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                     setTxt('kpi-rem-catalog-chunk', data.conversion.catalog_sync_chunk_info ? `(${data.conversion.catalog_sync_chunk_info})` : '');
                     setNum('kpi-discovered-total', data.conversion.discovered_files_total);
                     setNum('kpi-rem-enrich', data.conversion.remaining_to_enrich);
+                    setNum('kpi-rem-epubs', data.conversion.remaining_epubs_to_enrich);
+                    setNum('kpi-pending-ai', data.conversion.pending_ai_batch_count);
                     setNum('panel-rem-enrich-cnt', data.conversion.remaining_to_enrich);
                     const usedFmt = Number(data.conversion.cycle_net_used || 0).toLocaleString('en-US');
                     const capFmt = Number(data.conversion.cycle_net_cap || 0).toLocaleString('en-US');

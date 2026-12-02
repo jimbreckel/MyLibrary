@@ -32,7 +32,7 @@
             <span>Total Books (Files): <strong>{{ stats.total_files|intcomma }}</strong></span>
         </a>
         <a href="{% url 'catalog:dashboard' %}?shelf=enriched" class="stat-badge"
-            title="Books Enriched by epubmeta (Click to view Enriched Books shelf)"
+            title="Books Enriched by epubmeta ({% if unenriched_reconciliation.verified_complete_books %}{{ unenriched_reconciliation.epubmeta_enriched_books|intcomma }} epubmeta + {{ unenriched_reconciliation.pre_complete_books|intcomma }} pre-complete in BookDB = {{ unenriched_reconciliation.verified_complete_books|intcomma }} verified • {{ unenriched_reconciliation.pending_ai_books|intcomma }} Pending AI • {{ enrich_status_counts.needs_enriching|default:0|intcomma }} Left to Enrich{% else %}Click to view Enriched Books shelf{% endif %})"
             style="text-decoration:none; color:inherit; border-color:rgba(74,222,128,0.35);">
             <i class="fa-solid fa-wand-magic-sparkles" style="color:#4ade80;"></i>
             <span>Enriched Books: <strong id="header-enriched-count" style="color:#4ade80;">{{ enrich_status_counts.enriched|default:0|intcomma }}</strong></span>
@@ -59,6 +59,11 @@
             title="Open Enriched Duplicates Manager (Same Format &amp; Book Content)">
             <i class="fa-solid fa-clone" style="color:#38bdf8;"></i>
             <span>Duplicates</span>
+        </a>
+        <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn"
+            title="Open Unenriched Books Waterfall Breakdown (Unknown Author → Year → No Year → 1st Filename Letter)">
+            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
+            <span>Unenriched Status</span>
         </a>
         <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn"
             title="Open Conversion &amp; Import Status Dashboard">
@@ -101,10 +106,18 @@
         <div class="search-bar-container">
             <i class="fa-solid fa-magnifying-glass search-icon"></i>
             <input type="text" name="q" value="{{ search_query }}"
-                placeholder="Search books or use keywords: author:Asimov title:Foundation cat:Fiction tag:Sci-Fi format:epub year:2025 is:enriched..."
+                placeholder="Search books or use keywords: author:Asimov title:Foundation toc:Ontology cat:Fiction format:epub 1990..2000 (or 2000..1990) is:enriched..."
                 class="search-input" id="search-input" autocomplete="off">
             <button type="submit" class="search-btn">Search</button>
         </div>
+
+        {% if search_error_message %}
+        <div
+            style="display:flex; align-items:center; gap:0.5rem; margin-top:0.55rem; padding:0.48rem 0.75rem; background:rgba(244,63,94,0.14); border:1px solid rgba(248,113,113,0.45); border-radius:8px; color:#fecdd3; font-size:0.79rem;">
+            <i class="fa-solid fa-triangle-exclamation" style="color:#fb7185;"></i>
+            <span>{{ search_error_message }}</span>
+        </div>
+        {% endif %}
 
         {% if active_search_badges %}
         <!-- Active Keyword Filter Pills -->
@@ -161,7 +174,7 @@
                 title="Only EPUB files (or format:pdf, format:mobi, -format:pdf)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(168,85,247,0.3); color:#d8b4fe; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">format:epub</button>
             <button type="button" onclick="window.insertSearchKeyword('year:', true)"
-                title="Filter by publication year or range (e.g. year:2025, year:2020..2026, year:>=2024)"
+                title="Filter by publication year or directional range (e.g. 1990..2000 sorts 1990 first, 2000..1990 sorts 2000 first, year:>=2024)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(168,85,247,0.3); color:#d8b4fe; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">year:</button>
             <button type="button" onclick="window.insertSearchKeyword('is:enriched', false)"
                 title="Only books already enriched by epubmeta"
@@ -179,7 +192,7 @@
                 title="Flagged on Bad Metadata shelf"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(248,113,113,0.32); color:#fca5a5; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">is:badmeta</button>
             <button type="button" onclick="window.insertSearchKeyword('missing:cover', false)"
-                title="Books missing cover art (or missing:isbn, missing:desc)"
+                title="Books missing cover art (or missing:isbn, missing:desc, missing:author, missing:year)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(248,113,113,0.32); color:#fca5a5; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">missing:cover</button>
             <button type="button" onclick="window.insertSearchKeyword('-', true)"
                 title="Exclude term or field (e.g. -format:pdf or -author:Anon)"
@@ -234,7 +247,7 @@
             <div
                 style="margin-top:0.65rem; padding-top:0.5rem; border-top:1px solid rgba(255,255,255,0.07); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem; font-size:0.73rem; color:#94a3b8;">
                 <span>💡 <strong>Combine freely:</strong>
-                    <code>author:"Isaac Asimov" cat:Fiction format:epub year:&gt;=1950 is:enriched sort:oldest</code></span>
+                    <code>author:"Isaac Asimov" cat:Fiction format:epub 1990..2000</code> (1990 first) or <code>2000..1990</code> (2000 first)</span>
                 <span>💡 <strong>Autocomplete hint:</strong> Type <code>cat:</code>, <code>tag:</code>,
                     <code>is:</code>, <code>format:</code>, or <code>missing:</code> in the search box to see live
                     suggestions!</span>
@@ -395,6 +408,12 @@
                         title="Books that have not yet been enriched by epubmeta">
                         <span><i class="fa-solid fa-hourglass-half" style="color:#c084fc;"></i> Needs Enriching</span>
                         <small id="sidebar-needs-enriching-count" style="color:#c084fc; font-weight:700;">{{ enrich_status_counts.needs_enriching|default:0|intcomma }}</small>
+                    </a>
+                    <a href="{% url 'catalog:unenriched_status' %}"
+                        style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.32rem 0.6rem 0.32rem 1.25rem; border-radius:8px; font-size:0.79rem; color:#d8b4fe; background:rgba(168,85,247,0.1); border:1px solid rgba(168,85,247,0.28);"
+                        title="Open Unenriched Books Waterfall Breakdown (Unknown Author → Year → No Year → 1st Letter of Filename)">
+                        <span><i class="fa-solid fa-stairs" style="color:#c084fc;"></i> Unenriched Waterfall</span>
+                        <small style="color:#c084fc; font-weight:700;"><i class="fa-solid fa-arrow-up-right-from-square" style="font-size:0.68rem;"></i></small>
                     </a>
                     <a href="{% url 'catalog:dashboard' %}?shelf=needs_review"
                         style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.4rem 0.6rem; border-radius:8px; font-size:0.84rem; color:{% if selected_shelf == 'needs_review' or selected_shelf == 'in_review' or selected_enrich_status == 'needs_review' %}#fbbf24{% else %}#cbd5e1{% endif %}; background:{% if selected_shelf == 'needs_review' or selected_shelf == 'in_review' or selected_enrich_status == 'needs_review' %}rgba(251,191,36,0.16){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf == 'needs_review' or selected_shelf == 'in_review' or selected_enrich_status == 'needs_review' %}rgba(251,191,36,0.38){% else %}transparent{% endif %};"
@@ -1077,7 +1096,7 @@
             </div>
         </div>
 
-        {% if selected_shelf in 'amazon,kindle_plus,amazon_bookmarked,audible,amazon_only,amazon_matched,amazon_newer_edition,amazon_all' %}
+        {% if selected_shelf and selected_shelf in 'amazon,kindle_plus,amazon_bookmarked,audible,amazon_only,amazon_matched,amazon_newer_edition,amazon_all' %}
         <!-- Kindle Delivery & Local Kindle Cleanup Bar (All Amazon Shelves) -->
         <div id="kindle-delivery-toolbar"
             style="background:linear-gradient(135deg, rgba(15,23,42,0.94), rgba(30,41,59,0.92)); border:1px solid rgba(251,146,60,0.45); border-radius:14px; padding:0.85rem 1.1rem; margin-bottom:1.1rem; display:flex; flex-direction:column; gap:0.65rem; box-shadow:0 10px 28px rgba(0,0,0,0.35);">
@@ -2657,10 +2676,11 @@
                 • <strong>Structured Search Keywords &amp; Operators:</strong> Combine free text with
                 <code>author:</code>, <code>title:</code>, <code>toc:</code> (searches extracted Table of Contents
                 articles, stories, conference papers &amp; contributor authors), <code>cat:</code>, <code>tag:</code>,
-                <code>pub:</code>, <code>isbn:</code>, <code>format:epub</code>, <code>year:2024..2026</code> (or
-                <code>@2026@</code>), <code>is:enriched</code>, <code>is:unenriched</code>, <code>is:interesting</code>,
-                <code>is:badmeta</code>, <code>missing:cover</code>, <code>-exclude</code>, and <code>sort:newest</code>
-                (click <strong>Keywords Guide</strong> under the search bar for all operators).Plain author searches
+                <code>pub:</code>, <code>isbn:</code>, <code>file:</code>, <code>fletter:A</code> (1st character of filename: <code>A-Z</code>, <code>0-9</code>, or <code>#</code>), <code>format:epub</code>, directional year ranges
+                <code>1990..2000</code> (sorts ascending, 1990 first) or <code>2000..1990</code> (sorts descending, 2000
+                first), <code>year:2025</code> / <code>@2026@</code>, <code>is:enriched</code>, <code>is:unenriched</code>, <code>is:interesting</code>,
+                <code>is:badmeta</code>, <code>missing:cover</code>, <code>missing:author</code> / <code>-missing:author</code>, <code>missing:year</code>, <code>-exclude</code>, and <code>sort:newest</code>
+                (click <strong>Keywords Guide</strong> under the search bar for all operators). Plain author searches
                 (<code>author:"Connie Willis"</code>) also match contributor authors in
                 <code>catalog_periodical_toc</code>.<br>
                 • <strong>Table of Contents Extraction (Magazines, Conference Proceedings &amp; Books):</strong>
@@ -2688,8 +2708,8 @@
                     Inside</strong>, <strong>🖼 Find Cover</strong> (full-color cover preference, <strong>✨ Generate
                     Cover</strong>, and on-the-fly composite PDF cover &amp; white-margin self-healing), or <strong>📰
                     toMag</strong>.<br>
-                • <strong>Enriched Duplicates Manager (<code>/mylibrary/duplicates/</code>) &amp; Status Dashboard
-                    (<code>/mylibrary/status/</code>):</strong> Live pipeline status, time-series charts, Table of
+                • <strong>Unenriched Books Waterfall (<code>/mylibrary/unenrichedstatus/</code>), Enriched Duplicates Manager (<code>/mylibrary/duplicates/</code>) &amp; Status Dashboard
+                    (<code>/mylibrary/status/</code>):</strong> 3-step mutually-exclusive enrichment waterfall (Unknown Author &rarr; By Year &rarr; By Filename 1st Character), 1:1 reconciled BookDB &amp; Gemini AI Batch Queue counters, time-series charts, Table of
                 Contents &amp; virtual shelf KPI counters, and safe duplicate resolution.<br>
                 • <strong>OPDS 1.2 &amp; Calibre Content Server (<code>/mylibrary/opds/?v=2</code>):</strong> Add
                 <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> in <strong>Moon+ Reader</strong> (includes
@@ -3084,8 +3104,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
 {% block extra_js %}
 <script>window.VX_UNLOCKED = {% if vx_unlocked %}true{% else %}false{% endif %};</script>
-<script src="{% static 'js/search.js' %}?v=20261129c"></script>
-<script src="{% static 'js/search.js' %}?v=20261129d"></script>
+<script src="{% static 'js/search.js' %}?v=20261130g"></script>
 <script>
     (function () {
         const BASE_PREFIX = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';
@@ -3829,16 +3848,32 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
         let _switchedPollTimer = null;
         let _switchedWasRunning = false;
+        let _switchedPollInFlight = false;
+        let _switchedEmptyStreak = 0;
         const SWITCHED_ACTIVE_KEY = 'mylibrary_switched_batch_active';
 
         function renderSwitchedBatchBanner(st) {
             const banner = document.getElementById('switched-batch-banner');
             const btn = document.getElementById('btn-fix-switched-nomatch');
-            if (!banner) return;
+            if (!banner) return false;
             if (!st || (!st.running && !st.finished && !(st.checked > 0))) {
+                let wasActive = _switchedWasRunning || Boolean(btn && btn.disabled);
+                try { if (sessionStorage.getItem(SWITCHED_ACTIVE_KEY) === '1') wasActive = true; } catch (_) { }
+                if (wasActive && _switchedEmptyStreak < 4) {
+                    _switchedEmptyStreak += 1;
+                    return true;
+                }
+                _switchedEmptyStreak = 0;
+                _switchedWasRunning = false;
+                try { sessionStorage.removeItem(SWITCHED_ACTIVE_KEY); } catch (_) { }
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = `<i class="fa-solid fa-right-left"></i> <span>Check &amp; Fix Switched</span>`;
+                }
                 banner.style.display = 'none';
-                return;
+                return false;
             }
+            _switchedEmptyStreak = 0;
             banner.style.display = 'block';
             const checked = Number(st.checked || 0);
             const total = Number(st.candidates_total || 0);
@@ -3910,19 +3945,37 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
         }
 
         async function pollSwitchedNoMatchBatch() {
+            if (_switchedPollInFlight) return;
+            _switchedPollInFlight = true;
+            let keepPolling = false;
+            const ctrl = new AbortController();
+            const tId = setTimeout(() => ctrl.abort(), 12000);
             try {
                 const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'fix_switched_status' })
+                    body: JSON.stringify({ action: 'fix_switched_status' }),
+                    signal: ctrl.signal
                 });
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const st = await r.json();
-                renderSwitchedBatchBanner(st);
-                if (st && st.running) {
-                    if (_switchedPollTimer) clearTimeout(_switchedPollTimer);
-                    _switchedPollTimer = setTimeout(pollSwitchedNoMatchBatch, 2000);
+                const transientHold = renderSwitchedBatchBanner(st);
+                if ((st && st.running) || transientHold) {
+                    keepPolling = true;
                 }
-            } catch (_) { }
+            } catch (_) {
+                if (_switchedWasRunning) keepPolling = true;
+            } finally {
+                clearTimeout(tId);
+                _switchedPollInFlight = false;
+            }
+            if (keepPolling) {
+                const _clr = window.mylibraryClearBgTimeout || clearTimeout;
+                const _set = window.mylibrarySetBgTimeout || setTimeout;
+                if (_switchedPollTimer) _clr(_switchedPollTimer);
+                _switchedPollTimer = _set(pollSwitchedNoMatchBatch, 3000);
+            }
+            if (window.mylibrarySetKeepAwake) window.mylibrarySetKeepAwake('switched_batch', keepPolling);
         }
 
         window.startSwitchedNoMatchBatch = async function (dryRun) {
@@ -3963,16 +4016,32 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
         let _aiNoMatchPollTimer = null;
         let _aiNoMatchWasRunning = false;
+        let _aiNoMatchPollInFlight = false;
+        let _aiNoMatchEmptyStreak = 0;
         const AI_NOMATCH_ACTIVE_KEY = 'mylibrary_ai_nomatch_batch_active';
 
         function renderAiNoMatchBatchBanner(st) {
             const banner = document.getElementById('ai-nomatch-batch-banner');
             const btn = document.getElementById('btn-ai-expand-nomatch');
-            if (!banner) return;
+            if (!banner) return false;
             if (!st || (!st.running && !st.finished && !(st.checked > 0))) {
+                let wasActive = _aiNoMatchWasRunning || Boolean(btn && btn.disabled);
+                try { if (sessionStorage.getItem(AI_NOMATCH_ACTIVE_KEY) === '1') wasActive = true; } catch (_) { }
+                if (wasActive && _aiNoMatchEmptyStreak < 4) {
+                    _aiNoMatchEmptyStreak += 1;
+                    return true;
+                }
+                _aiNoMatchEmptyStreak = 0;
+                _aiNoMatchWasRunning = false;
+                try { sessionStorage.removeItem(AI_NOMATCH_ACTIVE_KEY); } catch (_) { }
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i> <span>Batch AI Expand &amp; Synopsis</span>`;
+                }
                 banner.style.display = 'none';
-                return;
+                return false;
             }
+            _aiNoMatchEmptyStreak = 0;
             banner.style.display = 'block';
             const checked = Number(st.checked || 0);
             const total = Number(st.candidates_total || 0);
@@ -4078,26 +4147,40 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
         }
 
         async function pollAiNoMatchBatch() {
+            if (_aiNoMatchPollInFlight) return;
+            _aiNoMatchPollInFlight = true;
             let keepPolling = false;
+            const ctrl = new AbortController();
+            const tId = setTimeout(() => ctrl.abort(), 12000);
             try {
                 const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'ai_nomatch_status' })
+                    body: JSON.stringify({ action: 'ai_nomatch_status' }),
+                    signal: ctrl.signal
                 });
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const st = await r.json();
-                renderAiNoMatchBatchBanner(st);
-                if (st && st.running) {
+                const transientHold = renderAiNoMatchBatchBanner(st);
+                if ((st && st.running) || transientHold) {
                     keepPolling = true;
                 }
             } catch (_) {
                 // Retry on transient worker reload or network blip so polling never stops while a batch is running
-                keepPolling = true;
+                let wasActive = _aiNoMatchWasRunning;
+                try { if (sessionStorage.getItem(AI_NOMATCH_ACTIVE_KEY) === '1') wasActive = true; } catch (__) { }
+                if (wasActive) keepPolling = true;
+            } finally {
+                clearTimeout(tId);
+                _aiNoMatchPollInFlight = false;
             }
             if (keepPolling) {
-                if (_aiNoMatchPollTimer) clearTimeout(_aiNoMatchPollTimer);
-                _aiNoMatchPollTimer = setTimeout(pollAiNoMatchBatch, 2500);
+                const _clr = window.mylibraryClearBgTimeout || clearTimeout;
+                const _set = window.mylibrarySetBgTimeout || setTimeout;
+                if (_aiNoMatchPollTimer) _clr(_aiNoMatchPollTimer);
+                _aiNoMatchPollTimer = _set(pollAiNoMatchBatch, 3500);
             }
+            if (window.mylibrarySetKeepAwake) window.mylibrarySetKeepAwake('ai_nomatch_batch', keepPolling);
         }
 
         window.startAiNoMatchBatch = async function () {
@@ -4218,10 +4301,17 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 }
             } catch (_) { }
             if (_magTocAutoLoopTimer) {
-                clearTimeout(_magTocAutoLoopTimer);
+                (window.mylibraryClearBgTimeout || clearTimeout)(_magTocAutoLoopTimer);
                 _magTocAutoLoopTimer = null;
             }
+            if (window.mylibrarySetKeepAwake) window.mylibrarySetKeepAwake('mag_toc_autoloop', on);
             syncAutoLoopMagTocUI();
+            // Notify backend worker immediately so server-side auto-loop continues (or stops) even if the tab is unfocused or closed!
+            fetch(`${BASE_PREFIX}/api/enrich/`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'batch_magazine_toc', sub_action: 'set_autoloop', auto_loop: on })
+            }).catch(() => { });
             if (on) {
                 const btn = document.getElementById('btn-batch-mag-toc');
                 if (btn && !btn.disabled) {
@@ -4239,11 +4329,23 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             if (cntLbl && st && st.items_with_toc != null) {
                 cntLbl.textContent = `${Number(st.items_with_toc || 0).toLocaleString()} TOCs (${Number(st.total_articles_in_db || 0).toLocaleString()} articles)`;
             }
-            if (!banner) return;
+            if (!banner) return false;
             if (!st || (!st.running && !st.finished && !(st.checked > 0))) {
+                const wasActive = _magTocWasRunning || Boolean(btn && btn.disabled) || isAutoLoopMagTocEnabled();
+                if (wasActive && (_magTocEmptyStreak || 0) < 4) {
+                    _magTocEmptyStreak = (_magTocEmptyStreak || 0) + 1;
+                    return true;
+                }
+                _magTocEmptyStreak = 0;
+                _magTocWasRunning = false;
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = `<i class="fa-solid fa-list-ol"></i> <span>Batch AI Extract TOCs</span>`;
+                }
                 banner.style.display = 'none';
-                return;
+                return false;
             }
+            _magTocEmptyStreak = 0;
             banner.style.display = 'block';
             const checked = Number(st.checked || 0);
             const total = Number(st.candidates_total || 0);
@@ -4337,8 +4439,15 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             }
         }
 
+        let _magTocPollInFlight = false;
+        let _magTocEmptyStreak = 0;
+
         async function pollMagazineTocBatch() {
+            if (_magTocPollInFlight) return;
+            _magTocPollInFlight = true;
             let keepPolling = false;
+            const ctrl = new AbortController();
+            const tId = setTimeout(() => ctrl.abort(), 12000);
             try {
                 const urlP = new URLSearchParams(window.location.search || '');
                 const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
@@ -4348,11 +4457,13 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                         action: 'magazine_toc_status',
                         folder: urlP.get('folder') || 'Periodicals',
                         series: urlP.get('series') || ''
-                    })
+                    }),
+                    signal: ctrl.signal
                 });
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const st = await r.json();
-                renderMagazineTocBatchBanner(st);
-                if (st && st.running) {
+                const transientHold = renderMagazineTocBatchBanner(st);
+                if ((st && st.running) || transientHold) {
                     keepPolling = true;
                 } else if (isAutoLoopMagTocEnabled() && st) {
                     const totalCands = Number(st.candidates_total || 0);
@@ -4364,8 +4475,10 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                         try { sessionStorage.removeItem(MAG_TOC_AUTO_LOOP_KEY); } catch (_) { }
                         syncAutoLoopMagTocUI('✓ All TOCs Extracted');
                     } else {
-                        if (_magTocAutoLoopTimer) clearTimeout(_magTocAutoLoopTimer);
-                        _magTocAutoLoopTimer = setTimeout(() => {
+                        const _clr = window.mylibraryClearBgTimeout || clearTimeout;
+                        const _set = window.mylibrarySetBgTimeout || setTimeout;
+                        if (_magTocAutoLoopTimer) _clr(_magTocAutoLoopTimer);
+                        _magTocAutoLoopTimer = _set(() => {
                             if (isAutoLoopMagTocEnabled()) {
                                 window.startMagazineTocBatch();
                             }
@@ -4373,12 +4486,18 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                     }
                 }
             } catch (_) {
-                keepPolling = true;
+                if (_magTocWasRunning || isAutoLoopMagTocEnabled()) keepPolling = true;
+            } finally {
+                clearTimeout(tId);
+                _magTocPollInFlight = false;
             }
             if (keepPolling) {
-                if (_magTocPollTimer) clearTimeout(_magTocPollTimer);
-                _magTocPollTimer = setTimeout(pollMagazineTocBatch, 2500);
+                const _clr = window.mylibraryClearBgTimeout || clearTimeout;
+                const _set = window.mylibrarySetBgTimeout || setTimeout;
+                if (_magTocPollTimer) _clr(_magTocPollTimer);
+                _magTocPollTimer = _set(pollMagazineTocBatch, 3500);
             }
+            if (window.mylibrarySetKeepAwake) window.mylibrarySetKeepAwake('mag_toc_batch', keepPolling || isAutoLoopMagTocEnabled());
         }
 
         window.startMagazineTocBatch = async function () {
@@ -4402,7 +4521,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                         series: curSeries,
                         q: curQ,
                         only_missing_toc: true,
-                        use_batch_api: true
+                        use_batch_api: true,
+                        auto_loop: isAutoLoopMagTocEnabled()
                     })
                 });
                 const st = await r.json();
