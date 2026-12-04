@@ -33,8 +33,8 @@ Access the main catalog at **`http://192.168.1.43:8080/mylibrary/`**.
 - **One-Click On-Demand Enrichment (`✨ Enrich Now`), Batch Review Tools & AI Description Generation**:
   - Click **`✨ Enrich Now`** on any book card or inside **View Details** (or **`✨ Enrich Page`** + **`∞ Auto-Loop`**) to immediately run `epubmeta` on the physical `.epub` / `.pdf` file on the NAS, rewrite its embedded OPF/XMP metadata, and update its cover, ISBN, author, and synopsis in `BookDB`.
   - Check **"Enrich search results on demand"** beneath the search bar (or append `+enrich` to your search query) to automatically enrich top unenriched search results right as you search!
-  - **Switched Title/Author & Batch AI Expand Tools**: On the **In Review** and **No Match** shelves, click **`⇄ Check & Fix Switched`** or **`✨ Batch AI Expand & Synopsis`** to repair and enrich items in the background; the shelf automatically refreshes when a batch finishes.
-  - **AI Generate Description from Content (`POST /mylibrary/api/ai-description/`) & AI Generate Title & Author (`POST /mylibrary/api/ai-title-author/`)**: Read the book's actual front-matter text, table of contents, and opening pages to generate a factual 2–4 sentence synopsis or repair title/author metadata via Gemini AI, saving directly to `BookDB`.
+- **Switched Title/Author & Batch AI Expand Tools**: On the **In Review** and **No Match** shelves (reconciled live in `3.5 ms` against `BookDB`), click **`⇄ Check & Fix Switched`** or **`✨ Batch AI Expand & Synopsis`** to repair and enrich items in the background; the shelf automatically refreshes when a batch finishes.
+  - **Manual AI Budget Bypass vs. Automated `$3.00/day` Cap**: Manual user-initiated actions (`✨ AI Synopsis` `/api/ai-description/`, `✨ AI Title & Author` `/api/ai-title-author/`, `✨ Batch AI Expand & Synopsis`, and `Truncated Summary Repair`) bypass `max_daily_cost_usd` while still logging usage to `ai_usage_daily`, whereas automated background scanner and Auto-Loop enrichment strictly enforce the `$3.00/day` cap.
 - **Instant Autocomplete**: Typing 2+ characters displays matching title and author suggestions.
 - **Virtual Bookshelves & Faceted Filters**: Browse `Interesting Books`, `Bad Metadata`, `Bookmarked & Reading in Moon+` (with `100% Read`, `Unread <100%`, and `Reading 1–99%` progress pills), `Highlights & Notes (.an)`, `Enriched Books`, `Missing / Text Cover`, `Enriched Duplicates`, `Needs Enriching`, `In Review`, `Removed Protection (nodrm)`, **`Packt Books`** (`Computer Mags & FAQ/978`, sorted by most recent file modification date first), `Moved to toMags`, `Recently Published (1 Yr)`, `Purchased on Amazon`, `Kindle+`, `Amazon Bookmarked`, `Purchased on Audible`, `Amazon Only (Not on NAS)`, and `Matched to NAS Books`, or filter by **Catalog Type**, **File Format**, **Enriched Tags**, and **Enriched Collections**.
 - **Book Details Modal & Cover Intelligence**:
@@ -48,13 +48,14 @@ Access the main catalog at **`http://192.168.1.43:8080/mylibrary/`**.
 
 Access the live status dashboard at **`http://192.168.1.43:8080/mylibrary/status/`** and the 3-step unenriched waterfall at **`http://192.168.1.43:8080/mylibrary/unenrichedstatus/`** (or click **Unenriched Waterfall** from the Status Dashboard).
 
-### A0. Unenriched Books Waterfall (`/mylibrary/unenrichedstatus/`)
+### A0. Unenriched Books Waterfall & Estimate to Completion (`/mylibrary/unenrichedstatus/`)
 
 - **1:1 Reconciled `Books` Summary**: Shows exact reconciled counts across `Complete / Enriched`, `Needs Enriching`, `Gemini AI Batch Queue (PENDING_AI_BATCH)`, `In Review`, `No Match`, and `Non-Ebook / Excluded`.
+- **Live Estimate to Completion & Net Book Velocity Banner**: Switch between **`1h Live Pace`**, **`6h Sustained`**, and **`24h Rolling Avg`** velocity windows to view live books/hour, books/day, target completion date/time (`Left to Enrich` vs. `Including AI Batch Queue`), and per-step / per-letter `Est. Time`.
 - **3 Mutually-Exclusive Enrichment Steps** (each row opens `/mylibrary/?enrich_status=needs_enriching&q=...` ready for **∞ Auto-Loop**):
   1. **Step 1 — Unknown Author (`missing:author`)**
-  2. **Step 2 — Known Author + Publication Year (`-missing:author @yyyy@`, newest to oldest)**
-  3. **Step 3 — Known Author + No Publication Year (`-missing:author missing:year fletter:<A-Z|0-9|#>`, bucketed by first character of filename)**
+  2. **Step 2 — Known Author + Publication Year (`has:author @9999..0000@`, newest to oldest)**
+  3. **Step 3 — Known Author + No Publication Year (`has:author missing:year fletter:<A-Z|0-9|#>`, bucketed by first character of filename)**
 
 ### A. Live Pipeline Activity & Next Scan Countdown
 
@@ -124,39 +125,37 @@ In the **Enrichments & Quarantine Explorer** table:
 # Show detailed CLI help and examples
 python mylibrary_cli.py help
 
-# 1. Pipeline, scanner schedule, and remaining catalog/enrichment counts
+# 1. Pipeline status, AI batch queue, daily spend & 3-step Unenriched Waterfall + ETA
 python mylibrary_cli.py status
+python mylibrary_cli.py unenriched-status
 
-# 2. Search the catalog
-python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --limit 10
+# 2. Search the catalog and virtual shelves
+python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --enrich-status enriched --limit 10
+python mylibrary_cli.py search "has:author @9999..0000@" --enrich-status needs_enriching
 
-# 3. Inspect a book by UUID, ISBN, ASIN, SHA-256 hash, or file path
+# 3. Inspect or update a book
 python mylibrary_cli.py book 29b1bc0f-e3f3-4b68-82c3-33549aed7a96
-
-# 4. Update a book's metadata in BookDB
 python mylibrary_cli.py update-book 29b1bc0f-e3f3-4b68-82c3-33549aed7a96 --title "Dune" --authors "Frank Herbert"
 
-# 5. Fast autocomplete suggestions
+# 4. On-demand enrichment & manual Gemini AI expansion (bypasses automated daily budget cap)
+python mylibrary_cli.py enrich <UUID_or_path> --extract-toc
+python mylibrary_cli.py ai-expand <UUID_or_path> --mode all
+python mylibrary_cli.py batch-ai-expand --limit 100 --scope all --wait
+python mylibrary_cli.py fix-switched --wait
+
+# 5. Table of Contents (`catalog_periodical_toc`), Duplicates & Wishlist Check
+python mylibrary_cli.py toc <UUID> --extract
+python mylibrary_cli.py batch-toc --folder Periodicals --limit 50 --wait
+python mylibrary_cli.py duplicates --format EPUB
+python mylibrary_cli.py wishlist-check --title "Project Hail Mary" --author "Andy Weir"
+
+# 6. Autocomplete, enrichment review, history & logs
 python mylibrary_cli.py suggest "Foundation"
-
-# 6. List or search epubmeta enrichments
 python mylibrary_cli.py enrichments --status NEEDS_REVIEW --limit 20
-python mylibrary_cli.py enrichments --status NO_ISBN --search "Lumley"
-
-# 7. Approve an enrichment (full candidate or mix-and-match field overrides)
-python mylibrary_cli.py approve "U:\Media\books\Science Fiction\NEC\Necroscope II_Vamphyri! - Brian Lumley.epub" \
-  --title "Necroscope II: Vamphyri!" --isbn "9781466817715"
-
-# 8. Keep original metadata (mark IGNORED)
-python mylibrary_cli.py ignore "U:\Media\books\Science Fiction\NEC\Necroscope II_Vamphyri! - Brian Lumley.epub"
-
-# 9. Re-queue a file for the next epubmeta scan cycle
-python mylibrary_cli.py requeue "/books/Science Fiction/NEC/Necroscope II_Vamphyri! - Brian Lumley.epub"
-
-# 10. View hourly or daily enrichment history with terminal bar chart
+python mylibrary_cli.py approve "U:\Media\books\...\Book.epub" --title "Custom Title" --isbn "978..."
+python mylibrary_cli.py ignore "U:\Media\books\...\Book.epub"
+python mylibrary_cli.py requeue "/books/.../Book.epub"
 python mylibrary_cli.py history --granularity hour --series SUCCESS
-
-# 11. Tail live scanner.log and epubmeta.log
 python mylibrary_cli.py logs --source both --lines 50 --grep "SUCCESS"
 ```
 
@@ -164,7 +163,7 @@ python mylibrary_cli.py logs --source both --lines 50 --grep "SUCCESS"
 
 ## 5. Model Context Protocol (MCP) Server (`mylibrary_mcp.py`)
 
-`mylibrary_mcp.py` exposes all MyLibrary functions as native MCP tools and resources over stdio JSON-RPC 2.0.
+`mylibrary_mcp.py` exposes all MyLibrary functions as **19 native MCP tools and 3 resources** (`mylibrary://status`, `mylibrary://unenriched-waterfall`, `mylibrary://history/hourly`) over stdio JSON-RPC 2.0.
 
 ### Configuration (`mcp_config.json` / `claude_desktop_config.json`)
 
@@ -174,7 +173,7 @@ python mylibrary_cli.py logs --source both --lines 50 --grep "SUCCESS"
     "mylibrary": {
       "command": "python",
       "args": [
-        "c:\\Users\\oscar\\Repo_Pers\\notgithub\\MyLibrary\\mylibrary_mcp.py"
+        "c:\\Users\\jpbr230\\Repo_Pers\\notgithub\\MyLibrary\\mylibrary_mcp.py"
       ],
       "env": {
         "MYLIBRARY_URL": "http://192.168.1.43:8080/mylibrary",
@@ -185,19 +184,27 @@ python mylibrary_cli.py logs --source both --lines 50 --grep "SUCCESS"
 }
 ```
 
-### Available MCP Tools
+### Available MCP Tools (19)
 
 | Tool Name                          | Description                                                                                                                             |
 | :--------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
-| `mylibrary_get_status`             | Live scanner state, next scan countdown, remaining catalog/enrichment counts, and KPIs                                                  |
-| `mylibrary_search_catalog`         | Search and filter the 1.15M+ item catalog (`query`, `item_type`, `file_format`, `isbn`, `author`, `limit`, `offset`)                    |
+| `mylibrary_get_status`             | Live scanner state, next scan countdown, Gemini AI Batch Queue, daily AI spend, TOC DB & BookDB KPIs                                    |
+| `mylibrary_get_unenriched_waterfall` | 3-step Unenriched Books Waterfall, `1h`/`6h`/`24h` Net Book Velocity, and Estimate to Completion (ETA)                                |
+| `mylibrary_search_catalog`         | Search & filter the 1.33M+ catalog and virtual shelves (`query`, `item_type`, `file_format`, `isbn`, `author`, `enrich_status`, `folder`, `sort`) |
 | `mylibrary_get_book`               | Full book metadata, synopsis, physical file locations, and enrichment history by UUID, ISBN, ASIN, hash, or path                        |
 | `mylibrary_update_book`            | Update `title`, `authors`, `publisher`, `isbn`, `asin`, or `description` in BookDB                                                      |
 | `mylibrary_suggest`                | Fast title/author autocomplete suggestions                                                                                              |
-| `mylibrary_list_enrichments`       | List/search `epubmeta` records (`NEEDS_REVIEW`, `QUARANTINED`, `NO_ISBN`, `SUCCESS`, `FAILED`, `IGNORED`, `ALL`)                        |
+| `mylibrary_enrich_book`            | Run on-demand `epubmeta` enrichment on a book/file with optional hints and AI TOC/synopsis extraction                                   |
+| `mylibrary_ai_expand_book`         | Manual Gemini AI content synopsis / title & author expansion (`all`, `description`, `title_author`; bypasses automated daily cap)       |
+| `mylibrary_batch_ai_expand`        | Start, poll status, or stop `Batch AI Expand & Synopsis` across `In Review` / `No Match`                                                |
+| `mylibrary_batch_fix_switched`     | Start, poll status, or stop `Switched Title/Author` batch checker & fixer                                                               |
+| `mylibrary_manage_toc`             | Read (`get`), AI-extract (`extract`), or run/poll/stop batch extraction (`batch_start`, `batch_status`, `batch_stop`) for `catalog_periodical_toc` |
+| `mylibrary_list_duplicates`        | List Enriched Duplicate book groups with best-copy scoring and Moon+ bookmark protection                                                |
+| `mylibrary_check_wishlist`         | Verify whether one or more books (`title`, `author`, `isbn`, `asin`, `year`) exist in MyLibrary                                         |
+| `mylibrary_list_enrichments`       | List/search `epubmeta` records (`NEEDS_REVIEW`, `QUARANTINED`, `NO_ISBN`, `NOT_FOUND`, `SUCCESS`, `FAILED`, `IGNORED`, `ALL`)           |
 | `mylibrary_approve_enrichment`     | Approve an enrichment item with optional mix-and-match field selection (`title`, `author`, `publisher`, `isbn`, `description`, `cover`) |
 | `mylibrary_ignore_enrichment`      | Keep original metadata and mark an item as `IGNORED`                                                                                    |
-| `mylibrary_requeue_enrichment`     | Re-queue a file in `scanner_state.db` for the next scan cycle                                                                           |
+| `mylibrary_requeue_enrichment`     | Re-queue a file in `BookDB` `processed_files` for the next scan cycle                                                                   |
 | `mylibrary_get_enrichment_history` | Get hourly or daily time-series enrichment metrics (`per_period` and `cumulative`)                                                      |
 | `mylibrary_get_logs`               | Tail `scanner.log` and `epubmeta.log` with optional line count and keyword filter                                                       |
 

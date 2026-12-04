@@ -1397,13 +1397,13 @@
                 data-title="{{ item.title }}" data-top-folder="{{ item.top_folder|default:'' }}"
                 data-enrich-bucket="{% if item.has_tomags_file %}tomags{% elif item.is_enriched %}enriched{% elif selected_enrich_status == 'needs_enriching' or selected_shelf == 'needs_enriching' %}needs_enriching{% elif item.enrich_diag.status == 'NEEDS_REVIEW' %}needs_review{% elif item.enrich_diag %}no_match{% else %}needs_enriching{% endif %}">
                 <!-- Cover Image / Fallback -->
-                <div class="card-header-image">
+                <div class="card-header-image" onclick="if(window.onCardCoverHeaderClick) window.onCardCoverHeaderClick(this, event);">
                     {% if item.cover_thumbnail %}
                     <img src="{{ item.cover_thumbnail }}" alt="{{ item.title }} cover" class="cover-image"
-                        loading="lazy">
+                        draggable="false" loading="lazy">
                     {% elif item.cover_image_url %}
                     <img src="{{ item.cover_image_url }}" alt="{{ item.title }} cover" class="cover-image"
-                        loading="lazy">
+                        draggable="false" loading="lazy">
                     {% else %}
                     <div class="card-icon-fallback">
                         {% if item.item_type == 'BOOK' %}<i class="fa-solid fa-book"></i>
@@ -2062,10 +2062,17 @@
         cursor: zoom-in;
     }
 
+    .card-header-image:has(img.cover-image) {
+        cursor: zoom-in;
+    }
+
     .card-header-image img.cover-image,
+    #modal-cover,
     #er-field-cover-orig img,
     #er-field-cover-cand img {
         cursor: zoom-in;
+        user-select: none;
+        -webkit-user-drag: none;
     }
 
     .modal-cover-zoom-hint {
@@ -2111,9 +2118,9 @@
             <div class="modal-header-section">
                 <div style="display:flex; flex-direction:column; align-items:center; gap:0.5rem;">
                     <div class="modal-cover-wrap"
-                        onclick="openCoverZoomLightbox(document.getElementById('modal-cover')?.src, document.getElementById('modal-title')?.textContent)"
+                        onclick="openCoverZoomLightbox(document.getElementById('modal-cover')?.src, document.getElementById('modal-title')?.textContent, null, document.getElementById('modal-cover'), window._activeModalItem?.itemId || '')"
                         title="Click to zoom in and inspect cover in full resolution">
-                        <img id="modal-cover" src="" alt="Cover thumbnail" style="display: none;">
+                        <img id="modal-cover" src="" alt="Cover thumbnail" draggable="false" style="display: none;">
                         <i id="modal-cover-fallback" class="fa-solid fa-book card-icon-fallback"
                             style="font-size: 4rem; display: none;"></i>
                         <span id="modal-cover-zoom-badge" class="modal-cover-zoom-hint"><i
@@ -2679,7 +2686,7 @@
                 <code>pub:</code>, <code>isbn:</code>, <code>file:</code>, <code>fletter:A</code> (1st character of filename: <code>A-Z</code>, <code>0-9</code>, or <code>#</code>), <code>format:epub</code>, directional year ranges
                 <code>1990..2000</code> (sorts ascending, 1990 first) or <code>2000..1990</code> (sorts descending, 2000
                 first), <code>year:2025</code> / <code>@2026@</code>, <code>is:enriched</code>, <code>is:unenriched</code>, <code>is:interesting</code>,
-                <code>is:badmeta</code>, <code>missing:cover</code>, <code>missing:author</code> / <code>-missing:author</code>, <code>missing:year</code>, <code>-exclude</code>, and <code>sort:newest</code>
+                <code>is:badmeta</code>, <code>missing:cover</code>, <code>missing:author</code> / <code>has:author</code> / <code>-missing:author</code>, <code>missing:year</code>, <code>-exclude</code>, and <code>sort:newest</code>
                 (click <strong>Keywords Guide</strong> under the search bar for all operators). Plain author searches
                 (<code>author:"Connie Willis"</code>) also match contributor authors in
                 <code>catalog_periodical_toc</code>.<br>
@@ -2708,8 +2715,8 @@
                     Inside</strong>, <strong>🖼 Find Cover</strong> (full-color cover preference, <strong>✨ Generate
                     Cover</strong>, and on-the-fly composite PDF cover &amp; white-margin self-healing), or <strong>📰
                     toMag</strong>.<br>
-                • <strong>Unenriched Books Waterfall (<code>/mylibrary/unenrichedstatus/</code>), Enriched Duplicates Manager (<code>/mylibrary/duplicates/</code>) &amp; Status Dashboard
-                    (<code>/mylibrary/status/</code>):</strong> 3-step mutually-exclusive enrichment waterfall (Unknown Author &rarr; By Year &rarr; By Filename 1st Character), 1:1 reconciled BookDB &amp; Gemini AI Batch Queue counters, time-series charts, Table of
+                • <strong>Unenriched Books Waterfall &amp; Estimate to Completion (<code>/mylibrary/unenrichedstatus/</code>), Enriched Duplicates Manager (<code>/mylibrary/duplicates/</code>) &amp; Status Dashboard
+                    (<code>/mylibrary/status/</code>):</strong> 3-step mutually-exclusive enrichment waterfall (Unknown Author &rarr; By Year &rarr; By Filename 1st Character) with live <strong>Estimate to Completion &amp; Net Book Velocity</strong> (<code>1h Live</code>, <code>6h Sustained</code>, <code>24h Avg</code> pace toggles + per-step/letter <code>Est. Time</code>), 1:1 reconciled BookDB &amp; Gemini AI Batch Queue counters, live <code>3.5ms</code> In Review / No Match shelf reconciliation, manual AI budget bypass (<code>$3.00/day</code> automated cap preserved while manual AI Synopsis, Title/Author &amp; Batch AI Expand run unrestricted), time-series charts, Table of
                 Contents &amp; virtual shelf KPI counters, and safe duplicate resolution.<br>
                 • <strong>OPDS 1.2 &amp; Calibre Content Server (<code>/mylibrary/opds/?v=2</code>):</strong> Add
                 <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> in <strong>Moon+ Reader</strong> (includes
@@ -2748,9 +2755,12 @@
                     Sync</strong>
                 <pre
                     style="background:rgba(2,6,23,0.75); border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:0.65rem; font-size:0.75rem; color:#38bdf8; overflow-x:auto; margin:0.2rem 0 0 0;">python scanner/sync_amazon.py               # Automated Chrome sync for Amazon Kindle, Kindle+, Bookmarks &amp; Audible
-python mylibrary_cli.py status
-python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --limit 10
-python mylibrary_cli.py enrichments --status NEEDS_REVIEW --limit 20
+python mylibrary_cli.py status              # Live pipeline, AI Batch Queue, daily AI spend &amp; TOC DB KPIs
+python mylibrary_cli.py unenriched-status   # 3-step Waterfall + 1h/6h/24h Velocity &amp; Estimate to Completion
+python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --enrich-status enriched --limit 10
+python mylibrary_cli.py ai-expand &lt;UUID_or_path&gt; --mode all
+python mylibrary_cli.py batch-ai-expand --limit 100 --scope all --wait
+python mylibrary_cli.py toc &lt;UUID&gt; --extract
 python calibre_moon_sync.py moon-only --apply
 python calibre_moon_sync.py pass1 --apply   # Snapshot Moon+ bookmarks &amp; tag books in Calibre
 python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write updated Moon+ bookmarks</pre>
@@ -2759,7 +2769,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 style="background:rgba(30,41,59,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.75rem 0.9rem;">
                 <strong
                     style="color:#4ade80; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem;">4.
-                    MCP Server (<code>mylibrary_mcp.py</code>)</strong>
+                    MCP Server (<code>mylibrary_mcp.py</code> — 19 Tools &amp; 3 Resources)</strong>
                 <pre
                     style="background:rgba(2,6,23,0.75); border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:0.55rem; font-size:0.71rem; color:#4ade80; overflow-x:auto; margin:0.2rem 0 0 0;">{
   "mcpServers": {
@@ -2790,7 +2800,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 GET|POST /mylibrary/api/book-preview/ (Peek &amp; AI Vision)<br>
                 GET|POST /mylibrary/api/duplicates/ (Duplicates API)<br>
                 GET /mylibrary/opds/?v=2 &amp; /opds/packt/ (OPDS 1.2)<br>
-                GET /mylibrary/api/status/ &amp; /api/catalog/
+                GET /mylibrary/api/unenriched-status/ (Waterfall &amp; ETA)<br>
+                GET /mylibrary/api/status/ &amp; /api/catalog/?enrich_status=
             </div>
         </div>
     </div>
@@ -2798,7 +2809,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
 <!-- Full-Screen Interactive Cover Zoom Lightbox -->
 <div id="cover-zoom-lightbox"
-    style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(2, 6, 23, 0.94); backdrop-filter:blur(8px); flex-direction:column; user-select:none;">
+    style="display:none; position:fixed; inset:0; z-index:2147483000; background:rgba(2, 6, 23, 0.96); will-change:opacity; flex-direction:column; user-select:none;">
     <div
         style="display:flex; justify-content:space-between; align-items:center; padding:0.75rem 1.25rem; background:rgba(15, 23, 42, 0.92); border-bottom:1px solid rgba(255,255,255,0.12); gap:0.8rem; flex-wrap:wrap; z-index:2;">
         <div style="display:flex; align-items:center; gap:0.6rem; min-width:0;">
@@ -3104,7 +3115,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
 {% block extra_js %}
 <script>window.VX_UNLOCKED = {% if vx_unlocked %}true{% else %}false{% endif %};</script>
-<script src="{% static 'js/search.js' %}?v=20261130g"></script>
+<script src="{% static 'js/search.js' %}?v=20261202b"></script>
 <script>
     (function () {
         const BASE_PREFIX = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';

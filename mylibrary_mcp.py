@@ -2,18 +2,18 @@
 """
 MyLibrary Model Context Protocol (MCP) Server (`mylibrary_mcp.py`)
 ==================================================================
-Exposes all MyLibrary Catalog, Pipeline Status, and epubmeta Enrichment functions
-as MCP Tools and Resources for AI agents (Antigravity, Claude Desktop, Cursor, etc.).
+Exposes all MyLibrary Catalog, Unenriched Waterfall + ETA, AI Expansion, TOC DB,
+Duplicates, Wishlist Check, Pipeline Status, and epubmeta Enrichment functions
+as 19 MCP Tools and 3 Resources for AI agents (Antigravity, Claude Desktop, Cursor, etc.).
 
-Works zero-dependency over stdio using built-in JSON-RPC 2.0 MCP protocol (or
-via `mcp.server.fastmcp.FastMCP` if installed).
+Works zero-dependency over stdio using built-in JSON-RPC 2.0 MCP protocol.
 
 MCP Configuration Example (`mcp_config.json` / `claude_desktop_config.json`):
 {
   "mcpServers": {
     "mylibrary": {
       "command": "python",
-      "args": ["c:\\Users\\oscar\\Repo_Pers\\notgithub\\MyLibrary\\mylibrary_mcp.py"],
+      "args": ["c:\\Users\\jpbr230\\Repo_Pers\\notgithub\\MyLibrary\\mylibrary_mcp.py"],
       "env": {
         "MYLIBRARY_URL": "http://192.168.1.43:8080/mylibrary",
         "MYLIBRARY_PATH_PREFIX": "U:\\\\Media"
@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional
 from mylibrary_cli import DEFAULT_BASE_URL, DEFAULT_PATH_PREFIX, MyLibraryClient
 
 SERVER_NAME = "mylibrary-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.2.0"
 
 client = MyLibraryClient(
     base_url=os.environ.get("MYLIBRARY_URL", DEFAULT_BASE_URL),
@@ -42,7 +42,7 @@ client = MyLibraryClient(
 
 
 # ==============================================================================
-# Tool Definitions & Execution Dispatcher
+# Tool Definitions & Execution Dispatcher (19 Tools)
 # ==============================================================================
 
 TOOLS_SPEC: List[Dict[str, Any]] = [
@@ -50,8 +50,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "name": "mylibrary_get_status",
         "description": (
             "Get live MyLibrary pipeline status, scanner state (Active/Standby/Idle), "
-            "next scheduled scan timestamp and countdown, remaining files to catalog, "
-            "remaining EPUBs to enrich, current cycle lookup progress, and BookDB/SQLite KPIs."
+            "next scheduled scan countdown, Gemini AI Batch Queue (`PENDING_AI_BATCH`), daily AI spend vs cap, "
+            "Table of Contents (`catalog_periodical_toc`) stats, remaining queues, and BookDB KPIs."
         ),
         "inputSchema": {
             "type": "object",
@@ -59,17 +59,35 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
     },
     {
-        "name": "mylibrary_search_catalog",
+        "name": "mylibrary_get_unenriched_waterfall",
         "description": (
-            "Search and filter the 1.33M+ item MyLibrary BookDB catalog by keyword query "
-            "(title, author, ISBN, description, toc:, cat:, tag:, directional year ranges like 1990..2000 "
-            "[1990 first] or 2000..1990 [2000 first], @yyyy@, is:enriched), item type, file format, exact ISBN/ASIN, or author. "
-            "Returns matching books with mapped NAS paths (e.g. U:\\Media\\books\\...)."
+            "Get the 1:1 reconciled Unenriched Books Waterfall breakdown (`Step 1: Unknown Author`, "
+            "`Step 2: Known Author + Year`, `Step 3: Known Author + No Year by 1st Filename Character`), "
+            "live Net Book Velocity (`1h Live`, `6h Sustained`, `24h Rolling Avg`), and Estimate to Completion (ETA)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search query (title, author, ISBN, synopsis)"},
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Force live DB recomputation instead of cached snapshot",
+                },
+            },
+        },
+    },
+    {
+        "name": "mylibrary_search_catalog",
+        "description": (
+            "Search and filter the 1.33M+ item MyLibrary BookDB catalog and virtual shelves by keyword query "
+            "(title, author, ISBN, description, toc:, cat:, tag:, fletter:, has:author, missing:author, missing:year, "
+            "directional year ranges like 1990..2000 [ascending] or 2000..1990 [descending], @yyyy@, is:enriched), "
+            "item type, file format, virtual shelf (`enrich_status`), folder, or sort order."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query and structured operators"},
                 "item_type": {
                     "type": "string",
                     "description": "Optional item type filter: BOOK, MAGAZINE, KINDLE, AUDIBLE, AUDIOBOOK",
@@ -80,6 +98,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 },
                 "isbn": {"type": "string", "description": "Optional exact ISBN or ASIN filter"},
                 "author": {"type": "string", "description": "Optional author substring filter"},
+                "enrich_status": {
+                    "type": "string",
+                    "description": (
+                        "Optional virtual shelf filter: enriched, needs_enriching, in_review, no_match, "
+                        "missing_cover, interesting, bad_metadata, removed_protection, tomags"
+                    ),
+                },
+                "folder": {"type": "string", "description": "Optional folder/collection filter (e.g. Periodicals, Packt)"},
+                "sort": {"type": "string", "description": "Optional sort order: newest, oldest, title, author, updated"},
                 "limit": {"type": "integer", "description": "Max items to return (default 20, max 200)", "default": 20},
                 "offset": {"type": "integer", "description": "Pagination offset (default 0)", "default": 0},
             },
@@ -131,18 +158,177 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "mylibrary_enrich_book",
+        "description": (
+            "Run on-demand `epubmeta` enrichment on a single book or file by UUID or path, "
+            "with optional title/author/ISBN hints and AI Table of Contents or synopsis extraction."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "identifier": {"type": "string", "description": "CatalogItem UUID or container/mapped file path"},
+                "force": {"type": "boolean", "default": False, "description": "Force re-evaluation"},
+                "re_enrich": {"type": "boolean", "default": False, "description": "Re-enrich an already enriched book"},
+                "extract_toc_ai": {"type": "boolean", "default": False, "description": "Extract Table of Contents via AI"},
+                "ai_describe_no_match": {"type": "boolean", "default": False, "description": "Generate AI synopsis on No Match"},
+                "hint_title": {"type": "string", "description": "Optional title hint"},
+                "hint_authors": {"type": "string", "description": "Optional author(s) hint"},
+                "hint_isbn": {"type": "string", "description": "Optional ISBN hint"},
+            },
+            "required": ["identifier"],
+        },
+    },
+    {
+        "name": "mylibrary_ai_expand_book",
+        "description": (
+            "Run manual Gemini AI content-based expansion (`mode`: `all`, `description`, or `title_author`) "
+            "on a book/document from its front-matter text and rendered cover/page images. "
+            "Bypasses the automated daily cost cap while still recording token/USD usage."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "identifier": {"type": "string", "description": "Book UUID, ISBN, or container/mapped file path"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["all", "description", "title_author"],
+                    "default": "all",
+                    "description": "Fields to extract/expand (`all`, `description`, or `title_author`)",
+                },
+                "apply_immediately": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Save extracted metadata/synopsis directly to BookDB (`false` for dry-run preview)",
+                },
+            },
+            "required": ["identifier"],
+        },
+    },
+    {
+        "name": "mylibrary_batch_ai_expand",
+        "description": (
+            "Start, poll status, or stop the background `Batch AI Expand & Synopsis` worker across "
+            "`In Review` (`NEEDS_REVIEW`) and/or `No Match` (`NO_ISBN`, `NOT_FOUND`, `FAILED`) books."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "status", "stop"],
+                    "default": "status",
+                    "description": "Batch action (`start`, `status`, or `stop`)",
+                },
+                "limit": {"type": "integer", "default": 100, "description": "Max items to process (0 = all)"},
+                "target_scope": {
+                    "type": "string",
+                    "enum": ["all", "in_review", "no_match"],
+                    "default": "all",
+                    "description": "Target shelf scope",
+                },
+                "mark_enriched": {"type": "boolean", "default": True},
+                "only_missing_desc": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "mylibrary_batch_fix_switched",
+        "description": (
+            "Start, poll status, or stop the background `Switched Title/Author` batch checker & fixer "
+            "for No Match / In Review items."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "status", "stop"],
+                    "default": "status",
+                },
+                "dry_run": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "default": 0},
+                "only_likely": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "mylibrary_manage_toc",
+        "description": (
+            "Read (`get`), AI-extract (`extract`), or run/poll/stop batch extraction (`batch_start`, `batch_status`, `batch_stop`) "
+            "for Table of Contents (`catalog_periodical_toc`) across magazines, conference proceedings, and books."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["get", "extract", "batch_start", "batch_status", "batch_stop"],
+                    "default": "get",
+                },
+                "item_id": {"type": "string", "description": "CatalogItem UUID (required for `get` and `extract`)"},
+                "force_refresh": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "default": 100, "description": "Batch limit (for `batch_start`)"},
+                "folder": {"type": "string", "default": "Periodicals"},
+                "series": {"type": "string", "default": ""},
+                "query": {"type": "string", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "mylibrary_list_duplicates",
+        "description": "List Enriched Duplicate book groups from `/api/duplicates/` with best-copy scoring and Moon+ bookmark protection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["all", "exact_hash", "same_isbn"], "default": "all"},
+                "file_format": {"type": "string", "description": "Optional format filter (EPUB, PDF, MOBI, AZW3)"},
+                "query": {"type": "string", "description": "Optional title/author/ISBN search filter"},
+                "page": {"type": "integer", "default": 1},
+                "page_size": {"type": "integer", "default": 25},
+                "refresh": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "mylibrary_check_wishlist",
+        "description": (
+            "Check whether one or more books (by title, author, ISBN, ASIN, and optional year) "
+            "already exist in MyLibrary (`POST /api/wishlist/check/`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "books": {
+                    "type": "array",
+                    "description": "List of book dicts `{title, author, isbn, asin, year}` to verify against MyLibrary",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "author": {"type": "string"},
+                            "isbn": {"type": "string"},
+                            "asin": {"type": "string"},
+                            "year": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            "required": ["books"],
+        },
+    },
+    {
         "name": "mylibrary_list_enrichments",
         "description": (
-            "List and search epubmeta conversion/enrichment records from scanner_state.db "
-            "with Before vs. After metadata comparison (title, author, publisher, ISBN, description, cover). "
-            "Filter by status: NEEDS_REVIEW, QUARANTINED, NO_ISBN, SUCCESS, FAILED, IGNORED, or ALL."
+            "List and search epubmeta conversion/enrichment records from BookDB `processed_files` "
+            "with Before vs. After metadata comparison. "
+            "Filter by status: NEEDS_REVIEW, QUARANTINED, NO_ISBN, NOT_FOUND, SUCCESS, FAILED, IGNORED, or ALL."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "status": {
                     "type": "string",
-                    "enum": ["ALL", "SUCCESS", "NEEDS_REVIEW", "NO_ISBN", "QUARANTINED", "FAILED", "IGNORED"],
+                    "enum": ["ALL", "SUCCESS", "NEEDS_REVIEW", "NO_ISBN", "NOT_FOUND", "QUARANTINED", "FAILED", "IGNORED"],
                     "default": "NEEDS_REVIEW",
                     "description": "Enrichment status filter",
                 },
@@ -158,7 +344,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "mylibrary_approve_enrichment",
         "description": (
-            "Approve a NEEDS_REVIEW or NO_ISBN enrichment item in scanner_state.db and BookDB. "
+            "Approve a NEEDS_REVIEW or NO_ISBN enrichment item in BookDB. "
             "Supports full candidate approval or mix-and-match field selection (passing custom/original "
             "title, author, publisher, isbn, description, or cover)."
         ),
@@ -195,7 +381,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "mylibrary_requeue_enrichment",
-        "description": "Remove a file from processed_files in scanner_state.db so epubmeta re-scans it on the next cycle.",
+        "description": "Remove a file from processed_files in BookDB so epubmeta re-scans it on the next cycle.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -249,6 +435,8 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Any:
     args = arguments or {}
     if name == "mylibrary_get_status":
         return client.get_status()
+    if name == "mylibrary_get_unenriched_waterfall":
+        return client.get_unenriched_status(refresh=bool(args.get("refresh", False)))
     if name == "mylibrary_search_catalog":
         return client.search_catalog(
             query=args.get("query", ""),
@@ -256,6 +444,9 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Any:
             file_format=args.get("file_format"),
             isbn=args.get("isbn"),
             author=args.get("author"),
+            enrich_status=args.get("enrich_status"),
+            folder=args.get("folder"),
+            sort=args.get("sort"),
             limit=int(args.get("limit", 20)),
             offset=int(args.get("offset", 0)),
         )
@@ -270,6 +461,66 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Any:
         return client.update_book(args["identifier"], updates)
     if name == "mylibrary_suggest":
         return client.suggest(args["query"])
+    if name == "mylibrary_enrich_book":
+        return client.enrich_item(
+            args["identifier"],
+            force=bool(args.get("force", False)),
+            re_enrich=bool(args.get("re_enrich", False)),
+            extract_toc_ai=bool(args.get("extract_toc_ai", False)),
+            ai_describe_no_match=bool(args.get("ai_describe_no_match", False)),
+            hint_title=str(args.get("hint_title") or ""),
+            hint_authors=str(args.get("hint_authors") or ""),
+            hint_isbn=str(args.get("hint_isbn") or ""),
+        )
+    if name == "mylibrary_ai_expand_book":
+        return client.ai_expand_item(
+            args["identifier"],
+            mode=str(args.get("mode") or "all"),
+            apply_immediately=bool(args.get("apply_immediately", True)),
+        )
+    if name == "mylibrary_batch_ai_expand":
+        return client.ai_expand_batch(
+            action=str(args.get("action") or "status"),
+            limit=int(args.get("limit", 100)),
+            mark_enriched=bool(args.get("mark_enriched", True)),
+            only_missing_desc=bool(args.get("only_missing_desc", True)),
+            target_scope=str(args.get("target_scope") or "all"),
+        )
+    if name == "mylibrary_batch_fix_switched":
+        return client.fix_switched_batch(
+            action=str(args.get("action") or "status"),
+            dry_run=bool(args.get("dry_run", False)),
+            limit=int(args.get("limit", 0)),
+            only_likely=bool(args.get("only_likely", False)),
+        )
+    if name == "mylibrary_manage_toc":
+        act = str(args.get("action") or "get").strip().lower()
+        if act == "get":
+            return client.get_toc(str(args.get("item_id") or ""))
+        if act == "extract":
+            return client.extract_toc(
+                str(args.get("item_id") or ""),
+                force_refresh=bool(args.get("force_refresh", True)),
+            )
+        sub_map = {"batch_start": "start", "batch_status": "status", "batch_stop": "stop"}
+        return client.batch_magazine_toc(
+            action=sub_map.get(act, "status"),
+            limit=int(args.get("limit", 100)),
+            folder=str(args.get("folder") or "Periodicals"),
+            series=str(args.get("series") or ""),
+            query=str(args.get("query") or ""),
+        )
+    if name == "mylibrary_list_duplicates":
+        return client.list_duplicates(
+            mode=str(args.get("mode") or "all"),
+            file_format=str(args.get("file_format") or ""),
+            query=str(args.get("query") or ""),
+            page=int(args.get("page", 1)),
+            page_size=int(args.get("page_size", 25)),
+            refresh=bool(args.get("refresh", False)),
+        )
+    if name == "mylibrary_check_wishlist":
+        return client.check_wishlist(list(args.get("books") or []))
     if name == "mylibrary_list_enrichments":
         return client.list_enrichments(
             status=args.get("status", "NEEDS_REVIEW"),
@@ -321,7 +572,6 @@ def handle_rpc_message(msg: Dict[str, Any]) -> None:
     msg_id = msg.get("id")
     params = msg.get("params") or {}
 
-    # Notifications have no id
     if msg_id is None:
         return
 
@@ -383,7 +633,13 @@ def handle_rpc_message(msg: Dict[str, Any]) -> None:
                     {
                         "uri": "mylibrary://status",
                         "name": "MyLibrary Pipeline & Catalog Status",
-                        "description": "Live scanner state, next scan schedule, remaining queues, and BookDB/epubmeta KPIs",
+                        "description": "Live scanner state, next scan schedule, AI batch queue, daily spend, TOC DB, and BookDB KPIs",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uri": "mylibrary://unenriched-waterfall",
+                        "name": "MyLibrary Unenriched Books Waterfall & ETA",
+                        "description": "3-step Unenriched Books Waterfall, 1h/6h/24h Net Book Velocity, and Estimate to Completion",
                         "mimeType": "application/json",
                     },
                     {
@@ -400,6 +656,8 @@ def handle_rpc_message(msg: Dict[str, Any]) -> None:
         try:
             if uri == "mylibrary://status":
                 data = client.get_status()
+            elif uri == "mylibrary://unenriched-waterfall":
+                data = client.get_unenriched_status(refresh=False)
             elif uri == "mylibrary://history/hourly":
                 data = client.get_history("hour")
             else:

@@ -3062,6 +3062,7 @@ const initCatalogSearch = () => {
                     if (fallbackEl) fallbackEl.style.display = 'none';
                     imgEl = document.createElement('img');
                     imgEl.className = 'cover-image';
+                    imgEl.draggable = false;
                     imgEl.src = data.cover_url;
                     headerImg.insertBefore(imgEl, headerImg.firstChild);
                 }
@@ -3080,6 +3081,7 @@ const initCatalogSearch = () => {
                             if (oFb) oFb.style.display = 'none';
                             oImg = document.createElement('img');
                             oImg.className = 'cover-image';
+                            oImg.draggable = false;
                             oImg.src = data.cover_url;
                             oHdr.insertBefore(oImg, oHdr.firstChild);
                         }
@@ -4549,16 +4551,51 @@ const initCatalogSearch = () => {
         });
     }
 
-    window.openCoverZoomLightbox = function (src, titleText = '', onApplyCallback = null) {
-        if (!src || src === window.location.href) return;
+    let _coverZoomReqToken = 0;
+    let _lastCoverZoomOpenAt = 0;
+
+    window.openCoverZoomLightbox = function (src, titleText = '', onApplyCallback = null, sourceImg = null, itemId = '') {
+        const effectiveSrc = (sourceImg && (sourceImg.currentSrc || sourceImg.src)) || src;
+        if (!effectiveSrc || effectiveSrc === window.location.href) return;
         const lb = document.getElementById('cover-zoom-lightbox');
         const img = document.getElementById('cover-zoom-img');
         const titleEl = document.getElementById('cover-zoom-title');
         const applyBtn = document.getElementById('cover-zoom-apply-btn');
         if (!lb || !img) return;
 
+        // Ensure lightbox is attached directly to document.body at top z-index so no modal or GPU filter layer obscures/delays painting
+        if (lb.parentElement !== document.body) {
+            document.body.appendChild(lb);
+        }
+        lb.style.zIndex = '2147483000';
+
         _bindCoverZoomListenersOnce();
-        img.src = src;
+
+        const reqTok = ++_coverZoomReqToken;
+        let instantSrc = effectiveSrc;
+        // If sourceImg is already decoded on-screen over HTTP, snapshot its bitmap so zoom opens in <2ms even when HTTP/1.1 sockets are busy
+        if (
+            sourceImg
+            && sourceImg.complete
+            && sourceImg.naturalWidth > 0
+            && !effectiveSrc.startsWith('data:')
+            && !effectiveSrc.startsWith('blob:')
+        ) {
+            try {
+                const c = document.createElement('canvas');
+                c.width = sourceImg.naturalWidth;
+                c.height = sourceImg.naturalHeight;
+                const ctx = c.getContext('2d');
+                if (ctx) {
+                    ctx.drawImage(sourceImg, 0, 0);
+                    instantSrc = c.toDataURL('image/jpeg', 0.95);
+                }
+            } catch (_) {
+                instantSrc = effectiveSrc;
+            }
+        }
+
+        img.src = instantSrc;
         if (titleEl) {
             titleEl.textContent = titleText || 'Book Cover Preview';
         }
@@ -4579,9 +4616,26 @@ const initCatalogSearch = () => {
         _coverZoomY = 0;
         _applyCoverZoomTransform();
         lb.style.display = 'flex';
+        // Force immediate layout/compositor paint so lightbox renders on the very first click
+        void lb.offsetHeight;
+
+        // If the card only held a compressed base64 thumbnail, upgrade asynchronously to full-res cover if available
+        if (itemId && effectiveSrc.startsWith('data:')) {
+            const hiUrl = `${BASE_PREFIX}/opds/cover/${encodeURIComponent(itemId)}.jpg`;
+            const hiImg = new Image();
+            hiImg.onload = () => {
+                if (reqTok !== _coverZoomReqToken || lb.style.display === 'none') return;
+                const curW = (sourceImg && sourceImg.naturalWidth) || img.naturalWidth || 0;
+                if (hiImg.naturalWidth > curW) {
+                    img.src = hiUrl;
+                }
+            };
+            hiImg.src = hiUrl;
+        }
     };
 
     window.closeCoverZoomLightbox = function () {
+        _coverZoomReqToken++;
         const lb = document.getElementById('cover-zoom-lightbox');
         if (lb) lb.style.display = 'none';
         _coverZoomDragging = false;
@@ -4603,21 +4657,46 @@ const initCatalogSearch = () => {
         _applyCoverZoomTransform();
     };
 
-    // Delegated click listener so clicking ANY book cover (on a shelf card, in Book Details, or in Review Modal) pops up the zoomed cover
+    window.onCardCoverHeaderClick = function (headerEl, ev) {
+        if (!headerEl) return;
+        if (ev && ev.target && ev.target.closest('a, button, .card-type-badge')) return;
+        const cardImg = headerEl.querySelector('img.cover-image');
+        if (!cardImg || !(cardImg.currentSrc || cardImg.src)) return;
+        const now = Date.now();
+        if (now - _lastCoverZoomOpenAt < 120) return;
+        _lastCoverZoomOpenAt = now;
+        if (ev) ev.stopPropagation();
+        const card = headerEl.closest('.media-card');
+        const itemId = card?.getAttribute('data-item-id') || '';
+        const titleTxt = (card?.querySelector('.card-title')?.textContent || cardImg.alt || 'Book Cover').trim();
+        window.openCoverZoomLightbox(cardImg.currentSrc || cardImg.src, titleTxt, null, cardImg, itemId);
+    };
+
+    // Prevent native HTML5 image drag on cover thumbnails from swallowing clicks when the mouse moves slightly
+    document.addEventListener('dragstart', ev => {
+        if (ev.target && ev.target.closest && ev.target.closest('.card-header-image img.cover-image, #modal-cover, #er-field-cover-orig img, #er-field-cover-cand img')) {
+            ev.preventDefault();
+        }
+    });
+
+    // Delegated click listener so clicking ANY book cover (anywhere inside .card-header-image, in Book Details, or in Review Modal) pops up the zoomed cover
     document.addEventListener('click', ev => {
-        const cardImg = ev.target.closest('.card-header-image img.cover-image');
-        if (cardImg && cardImg.src) {
-            ev.stopPropagation();
-            const card = cardImg.closest('.media-card');
-            const titleTxt = (card?.querySelector('.card-title')?.textContent || cardImg.alt || 'Book Cover').trim();
-            window.openCoverZoomLightbox(cardImg.src, titleTxt);
-            return;
+        if (!ev.target || !ev.target.closest) return;
+        if (!ev.target.closest('a, button, .card-type-badge')) {
+            const headerEl = ev.target.closest('.card-header-image');
+            if (headerEl) {
+                const cardImg = headerEl.querySelector('img.cover-image');
+                if (cardImg && (cardImg.currentSrc || cardImg.src)) {
+                    window.onCardCoverHeaderClick(headerEl, ev);
+                    return;
+                }
+            }
         }
         const erImg = ev.target.closest('#er-field-cover-orig img, #er-field-cover-cand img');
         if (erImg && erImg.src) {
             ev.stopPropagation();
             const curT = (document.getElementById('er-input-title')?.value || 'Book Cover').trim();
-            window.openCoverZoomLightbox(erImg.src, curT);
+            window.openCoverZoomLightbox(erImg.src, curT, null, erImg);
         }
     });
 

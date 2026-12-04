@@ -543,19 +543,19 @@ class _PrecomputedCountPaginator(Paginator):
             cid for cid in (win.get('candidate_ids') or ())
             if cid not in excl_set and str(cid) not in excl_set
         ]
-        if _time.time() < float(win.get('exhausted_until') or 0.0):
+        if not matched_ids and _time.time() < float(win.get('exhausted_until') or 0.0):
             if len(matched_ids) != len(win.get('candidate_ids') or ()):
                 win['candidate_ids'] = matched_ids[:2500]
                 _save_fast_exclude_window(cache_key, win)
-            self._req_fill_memo = (list(matched_ids), True, win, int(win.get('next_cursor') or 0), str(win.get('last_title') or ''))
-            return matched_ids, win, int(win.get('next_cursor') or 0), str(win.get('last_title') or ''), False
+            self._req_fill_memo = (list(matched_ids), True, win, 0, '')
+            return matched_ids, win, 0, '', False
         seen_matched = set(matched_ids)
         cursor = int(win.get('next_cursor') or 0)
         last_title = str(win.get('last_title') or '')
         initial_cursor = cursor
         initial_last_title = last_title
         key_parts = cache_key.split('|')
-        sort_part = key_parts[4] if (key_parts and key_parts[0] in ('v2', 'v3', 'v4') and len(key_parts) > 4) else (key_parts[3] if len(key_parts) > 3 else '')
+        sort_part = key_parts[4] if (key_parts and key_parts[0] in ('v2', 'v3', 'v4', 'v5') and len(key_parts) > 4) else (key_parts[3] if len(key_parts) > 3 else '')
         qs_order_by = tuple(getattr(getattr(self.object_list, 'query', None), 'order_by', ()) or ())
         use_title_keyset = sort_part in ('', 'title_asc') and qs_order_by in ((), ('title',))
         target_fill = max(min_needed + 24, 96)
@@ -593,6 +593,7 @@ class _PrecomputedCountPaginator(Paginator):
         sql_batch_sz = max(target_fill + 32, 128)
 
         for pass_idx in range(2):
+            hit_end_of_pass = False
             while len(matched_ids) < target_fill:
                 if len(matched_ids) >= min_needed and _time.monotonic() >= scan_deadline:
                     break
@@ -602,7 +603,7 @@ class _PrecomputedCountPaginator(Paginator):
                     scan_qs = base_unproc_qs.filter(title__gt=last_title) if last_title else base_unproc_qs
                     cand_rows = list(scan_qs.values_list('id', 'title')[:sql_batch_sz])
                     if not cand_rows:
-                        exhausted_scan = True
+                        hit_end_of_pass = True
                         break
                     last_title = str(cand_rows[-1][1] or last_title)
                     cursor += len(cand_rows)
@@ -612,12 +613,12 @@ class _PrecomputedCountPaginator(Paginator):
                             matched_ids.append(cid)
                             seen_matched.add(cid)
                     if len(cand_rows) < sql_batch_sz:
-                        exhausted_scan = True
+                        hit_end_of_pass = True
                         break
                 else:
                     cand_batch = list(base_unproc_qs.values_list('id', flat=True)[cursor:cursor + sql_batch_sz])
                     if not cand_batch:
-                        exhausted_scan = True
+                        hit_end_of_pass = True
                         break
                     cursor += len(cand_batch)
                     window_dirty = True
@@ -626,9 +627,17 @@ class _PrecomputedCountPaginator(Paginator):
                             matched_ids.append(cid)
                             seen_matched.add(cid)
                     if len(cand_batch) < sql_batch_sz:
-                        exhausted_scan = True
+                        hit_end_of_pass = True
                         break
-            if exhausted_scan or len(matched_ids) >= min_needed or (initial_cursor == 0 and not initial_last_title) or pass_idx == 1:
+
+            started_from_zero = (initial_cursor == 0 and not initial_last_title)
+            if started_from_zero or pass_idx == 1:
+                if hit_end_of_pass:
+                    exhausted_scan = True
+                    cursor = 0
+                    last_title = ''
+                break
+            if len(matched_ids) >= min_needed:
                 break
             cursor = 0
             last_title = ''
@@ -639,7 +648,7 @@ class _PrecomputedCountPaginator(Paginator):
             win['candidate_ids'] = matched_ids[:2500]
             win['next_cursor'] = cursor
             win['last_title'] = last_title
-            win['exhausted_until'] = (_time.time() + 45.0) if exhausted_scan else 0.0
+            win['exhausted_until'] = (_time.time() + 8.0) if (exhausted_scan and not matched_ids) else 0.0
             _save_fast_exclude_window(cache_key, win)
         self._req_fill_memo = (list(matched_ids), exhausted_scan, win, cursor, last_title)
         return matched_ids, win, cursor, last_title, window_dirty
@@ -720,7 +729,9 @@ class _PrecomputedCountPaginator(Paginator):
                 win['candidate_ids'] = matched_ids[:2500]
                 win['next_cursor'] = cursor
                 win['last_title'] = last_title
+                win['exhausted_until'] = 0.0
                 _save_fast_exclude_window(cache_key, win)
+                self._req_fill_memo = None
                 if len(page_items) < need_cnt and len(matched_ids) < top + 24:
                     matched_ids, win, cursor, last_title, _ = self._fill_fast_exclude_window(min_needed=top + 48)
                 if self._precomputed_count is None:
@@ -728,7 +739,7 @@ class _PrecomputedCountPaginator(Paginator):
                         self.__dict__['count'] = len(matched_ids[:1200])
                     except Exception:
                         pass
-                if len(page_items) < need_cnt and len(matched_ids) >= bottom + need_cnt:
+                if len(page_items) < need_cnt and len(matched_ids) > bottom:
                     refill_slice = [cid for cid in matched_ids[bottom:top + 24] if cid not in items_by_id]
                     if refill_slice:
                         for it_extra in CatalogItem.objects.filter(id__in=refill_slice).order_by().prefetch_related('files'):
@@ -1343,7 +1354,7 @@ class DashboardView(ListView):
         if fast_exclude_ids_set is not None:
             final_qs._fast_exclude_ids_set = fast_exclude_ids_set
             final_qs._fast_exclude_cache_key = (
-                f"v4|{query}|{shelf}|{enrich_status}|{sort_by}|"
+                f"v5|{query}|{shelf}|{enrich_status}|{sort_by}|"
                 f"{','.join(sorted(item_types))}|{','.join(sorted(file_formats))}|"
                 f"{','.join(sorted(selected_tags))}|{','.join(sorted(selected_folders))}|{','.join(sorted(selected_series))}|"
                 f"{selected_author}|{read_status}|{vx_unlocked}"
@@ -3763,11 +3774,55 @@ def _compute_unenriched_books_waterfall_from_db() -> dict:
     ORDER BY 1;
     """
 
+    from datetime import datetime as _dt, timedelta as _td, timezone as _py_tz
+
+    now_utc = _dt.now(_py_tz.utc)
+    cut_1h = (now_utc - _td(hours=1)).isoformat()
+    cut_6h = (now_utc - _td(hours=6)).isoformat()
+    cut_24h = (now_utc - _td(hours=24)).isoformat()
+
+    eta_sql = """
+    WITH recent_pf AS (
+        SELECT
+            CASE
+                WHEN left(pf.file_path, 28) = '/volume1/common/Media/Books/' THEN '/books/' || substr(pf.file_path, 29)
+                ELSE pf.file_path
+            END AS norm_path,
+            pf.updated_at
+        FROM public.processed_files pf
+        WHERE pf.updated_at >= %s
+          AND UPPER(COALESCE(pf.status, '')) <> 'PENDING_AI_BATCH'
+    )
+    SELECT
+        COUNT(DISTINCT fl.catalog_item_id) FILTER (WHERE rp.updated_at >= %s) AS books_1h,
+        COUNT(DISTINCT fl.catalog_item_id) FILTER (WHERE rp.updated_at >= %s) AS books_6h,
+        COUNT(DISTINCT fl.catalog_item_id) AS books_24h,
+        COUNT(*) FILTER (WHERE rp.updated_at >= %s) AS files_1h,
+        COUNT(*) FILTER (WHERE rp.updated_at >= %s) AS files_6h,
+        COUNT(*) AS files_24h
+    FROM recent_pf rp
+    JOIN public.catalog_filelocation fl ON fl.file_path = rp.norm_path;
+    """
+
+    books_1h = books_6h = books_24h = 0
+    files_1h = files_6h = files_24h = 0
     with _dj_conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM public.catalog_catalogitem WHERE item_type = 'BOOK';")
         total_books_db = int((cur.fetchone() or [0])[0] or 0)
         cur.execute(sql)
         raw_rows = cur.fetchall()
+        try:
+            cur.execute(eta_sql, (cut_24h, cut_1h, cut_6h, cut_1h, cut_6h))
+            erow = cur.fetchone()
+            if erow:
+                books_1h = int(erow[0] or 0)
+                books_6h = int(erow[1] or 0)
+                books_24h = int(erow[2] or 0)
+                files_1h = int(erow[3] or 0)
+                files_6h = int(erow[4] or 0)
+                files_24h = int(erow[5] or 0)
+        except Exception:
+            pass
 
     query_ms = round((_time.perf_counter() - t0) * 1000.0, 1)
 
@@ -3982,24 +4037,133 @@ def _compute_unenriched_books_waterfall_from_db() -> dict:
     }
 
     now_local = _dj_tz.localtime(_dj_tz.now())
+    rate_1h = round(float(books_1h), 1)
+    rate_6h = round(books_6h / 6.0, 1)
+    rate_24h = round(books_24h / 24.0, 1)
+
+    if rate_6h > 0:
+        default_eta_window = '6h'
+        active_rate_hr = rate_6h
+    elif rate_1h > 0:
+        default_eta_window = '1h'
+        active_rate_hr = rate_1h
+    else:
+        default_eta_window = '24h'
+        active_rate_hr = rate_24h
+
+    def _calc_eta_fields(item_count: int, rate_hr: float, base_dt=now_local) -> dict:
+        cnt = max(0, int(item_count or 0))
+        if cnt == 0:
+            return {
+                'eta_str': 'Done',
+                'eta_hours': 0.0,
+                'finish_at': base_dt.strftime('%b %d, %Y %I:%M %p %Z'),
+                'finish_short': 'Complete',
+            }
+        if not rate_hr or rate_hr <= 0:
+            return {
+                'eta_str': 'Paused',
+                'eta_hours': None,
+                'finish_at': '—',
+                'finish_short': 'Paused',
+            }
+        hrs = cnt / float(rate_hr)
+        total_mins = max(1, int(round(hrs * 60.0)))
+        days = total_mins // 1440
+        rem_h = (total_mins % 1440) // 60
+        rem_m = total_mins % 60
+        if days > 0:
+            dur_str = f"~{days}d {rem_h}h"
+        elif rem_h > 0:
+            dur_str = f"~{rem_h}h {rem_m}m"
+        else:
+            dur_str = f"~{rem_m}m"
+        fin_dt = base_dt + _td(seconds=hrs * 3600.0)
+        return {
+            'eta_str': dur_str,
+            'eta_hours': round(hrs, 2),
+            'finish_at': fin_dt.strftime('%a %b %d, %Y at %I:%M %p %Z'),
+            'finish_short': fin_dt.strftime('%a %b %d, %I:%M %p'),
+        }
+
+    for yr_row in year_rows:
+        yr_row['eta_str'] = _calc_eta_fields(yr_row['total'], active_rate_hr)['eta_str']
+
+    for let_row in letter_rows:
+        let_row['eta_str'] = _calc_eta_fields(let_row['total'], active_rate_hr)['eta_str']
+
+    eta_totals = _calc_eta_fields(grand['total'], active_rate_hr)
+    total_with_ai_cnt = grand['total'] + stat_pending_ai
+    eta_with_ai = _calc_eta_fields(total_with_ai_cnt, active_rate_hr)
+    eta_pending_ai_only = _calc_eta_fields(stat_pending_ai, active_rate_hr)
+
+    eta_step1 = _calc_eta_fields(step1['total'], active_rate_hr)
+    eta_step2 = _calc_eta_fields(step2['total'], active_rate_hr)
+    eta_step2_cum = _calc_eta_fields(step1['total'] + step2['total'], active_rate_hr)
+    eta_step3 = _calc_eta_fields(step3['total'], active_rate_hr)
+
+    def _window_summary(label: str, win_key: str, b_cnt: int, f_cnt: int, hrs_span: float) -> dict:
+        r_hr = round(b_cnt / hrs_span, 1)
+        r_day = int(round(r_hr * 24.0))
+        t_est = _calc_eta_fields(grand['total'], r_hr)
+        all_est = _calc_eta_fields(total_with_ai_cnt, r_hr)
+        return {
+            'key': win_key,
+            'label': label,
+            'books_processed': b_cnt,
+            'files_processed': f_cnt,
+            'books_per_hour': r_hr,
+            'books_per_day': r_day,
+            'left_eta_str': t_est['eta_str'],
+            'left_finish_at': t_est['finish_at'],
+            'left_finish_short': t_est['finish_short'],
+            'with_ai_eta_str': all_est['eta_str'],
+            'with_ai_finish_at': all_est['finish_at'],
+            'with_ai_finish_short': all_est['finish_short'],
+        }
+
+    eta_summary = {
+        'default_window': default_eta_window,
+        'active_books_per_hour': active_rate_hr,
+        'active_books_per_day': int(round(active_rate_hr * 24.0)),
+        'left_to_enrich_count': grand['total'],
+        **eta_totals,
+        'total_with_pending_ai_count': total_with_ai_cnt,
+        'with_ai_eta_str': eta_with_ai['eta_str'],
+        'with_ai_finish_at': eta_with_ai['finish_at'],
+        'with_ai_finish_short': eta_with_ai['finish_short'],
+        'pending_ai_eta_str': eta_pending_ai_only['eta_str'],
+        'windows': {
+            '1h': _window_summary('1h Live Pace', '1h', books_1h, files_1h, 1.0),
+            '6h': _window_summary('6h Sustained', '6h', books_6h, files_6h, 6.0),
+            '24h': _window_summary('24h Rolling Avg', '24h', books_24h, files_24h, 24.0),
+        },
+    }
+
     payload = {
         'ok': True,
         'generated_at': now_local.strftime('%Y-%m-%d %H:%M:%S %Z'),
         'generated_epoch': _time.time(),
         'query_ms': query_ms,
         'reconciliation': reconciliation,
+        'eta': eta_summary,
         'totals': {
             **grand,
+            **eta_totals,
             **_mk_urls(''),
         },
         'step1_unknown_author': {
             **step1,
+            **eta_step1,
+            'cum_finish_short': eta_step1['finish_short'],
             'pct_of_total': _pct(step1['total'], grand['total']),
             'remaining_after': rem_after_1,
             **_mk_urls('missing:author'),
         },
         'step2_has_year': {
             **step2,
+            **eta_step2,
+            'cum_finish_short': eta_step2_cum['finish_short'],
             'pct_of_total': _pct(step2['total'], grand['total']),
             'remaining_after': rem_after_2,
             'years': year_rows,
@@ -4007,6 +4171,8 @@ def _compute_unenriched_books_waterfall_from_db() -> dict:
         },
         'step3_no_year': {
             **step3,
+            **eta_step3,
+            'cum_finish_short': eta_totals['finish_short'],
             'pct_of_total': _pct(step3['total'], grand['total']),
             'remaining_after': 0,
             'letters': letter_rows,
@@ -4793,13 +4959,27 @@ def _serialize_catalog_item(item: CatalogItem, include_cover: bool = False, path
 class CatalogSearchAPIView(APIView):
     """
     REST API endpoint to search, filter, and paginate the MyLibrary Catalog (BookDB).
-    Supports query `q`, `type`, `format`, `isbn`, `author`, `limit`, `offset`, `path_prefix`.
+    Supports query `q`, `type`, `format`, `isbn`, `author`, `enrich_status`, `folder`, `sort`,
+    `limit`, `offset`, and `path_prefix`.
     """
 
     def get(self, request):
+        from .opds import (
+            get_bad_metadata_item_ids,
+            get_enriched_item_ids_index,
+            get_interesting_item_ids,
+            get_needs_cover_enriched_shelf,
+            get_packt_books_shelf_ids,
+            get_removed_protection_item_ids,
+            get_tomags_item_ids,
+        )
+
         query = (request.GET.get('q') or '').strip()
         isbn_filter = (request.GET.get('isbn') or '').strip()
         author_filter = (request.GET.get('author') or '').strip()
+        enrich_status = (request.GET.get('enrich_status') or '').strip().lower()
+        folder_filter = (request.GET.get('folder') or '').strip()
+        sort_by = (request.GET.get('sort') or '').strip().lower()
         path_prefix = (request.GET.get('path_prefix') or 'U:\\Media').strip()
         include_cover = (request.GET.get('include_cover') or '').lower() in ('1', 'true', 'yes')
 
@@ -4831,14 +5011,90 @@ class CatalogSearchAPIView(APIView):
             qs = qs.filter(Q(isbn__in=isbn_cands) | Q(asin__in=isbn_cands))
         if author_filter:
             qs = qs.filter(build_author_q_filter(author_filter))
+        if folder_filter:
+            f_low = folder_filter.lower()
+            if f_low == 'periodicals':
+                qs = qs.filter(files__file_path__startswith='/periodicals/').distinct()
+            elif f_low in ('packt', 'packt books'):
+                qs = qs.filter(id__in=get_packt_books_shelf_ids())
+            else:
+                qs = qs.filter(
+                    Q(files__file_path__startswith=f'/books/{folder_filter}/')
+                    | Q(files__file_path__icontains=f'/{folder_filter}/')
+                ).distinct()
 
-        if not query and not isbn_filter and not author_filter and not file_formats and not item_types:
-            stats, _ = _get_cached_dashboard_meta()
-            total = stats['total_items']
+        fast_exclude_ids_set = None
+        if enrich_status:
+            if enrich_status in ('interesting', 'starred'):
+                qs = qs.filter(id__in=get_interesting_item_ids())
+            elif enrich_status in ('bad_metadata', 'badmeta'):
+                qs = qs.filter(id__in=get_bad_metadata_item_ids())
+            elif enrich_status in ('removed_protection', 'nodrm'):
+                qs = qs.filter(id__in=get_removed_protection_item_ids())
+            elif enrich_status in ('tomags', 'to_mags'):
+                qs = qs.filter(id__in=get_tomags_item_ids(sync_disk=True))
+            elif enrich_status in ('missing_cover', 'missing_covers', 'needs_cover'):
+                nc_data = get_needs_cover_enriched_shelf()
+                qs = qs.filter(id__in=nc_data.get('item_ids', []))
+            elif enrich_status in ('enriched', 'in_review', 'needs_review', 'no_match', 'no_isbn', 'not_found', 'needs_enriching'):
+                enr_idx = get_enriched_item_ids_index()
+                if enrich_status == 'enriched':
+                    qs = qs.filter(id__in=enr_idx['enriched_ids'])
+                elif enrich_status in ('no_match', 'no_isbn', 'not_found'):
+                    qs = qs.filter(id__in=enr_idx.get('no_match_ids') or [])
+                elif enrich_status in ('in_review', 'needs_review'):
+                    rev_type = (request.GET.get('review_type') or '').strip().lower()
+                    target_rev = enr_idx['needs_review_ids'] if rev_type == 'all' else (enr_idx.get('strict_in_review_ids') or [])
+                    qs = qs.filter(id__in=target_rev)
+                elif enrich_status == 'needs_enriching':
+                    if not item_types:
+                        qs = qs.filter(item_type='BOOK')
+                    qs = qs.extra(
+                        where=[
+                            "NOT ("
+                            "((catalog_catalogitem.isbn IS NOT NULL AND btrim(catalog_catalogitem.isbn) <> '') "
+                            "OR (catalog_catalogitem.asin IS NOT NULL AND btrim(catalog_catalogitem.asin) <> '') "
+                            "OR catalog_catalogitem.pub_date IS NOT NULL) "
+                            "AND catalog_catalogitem.description IS NOT NULL AND btrim(catalog_catalogitem.description) <> '' "
+                            "AND catalog_catalogitem.authors IS NOT NULL AND btrim(catalog_catalogitem.authors) <> '' "
+                            "AND lower(btrim(catalog_catalogitem.authors)) NOT IN ('unknown', 'unknown author')"
+                            ")"
+                        ]
+                    )
+                    excl_ids = enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx['enriched_ids']
+                    tm_excl = set(get_tomags_item_ids(sync_disk=False))
+                    fast_exclude_ids_set = (enr_idx.get('excluded_from_needs_enriching_ids_set') or set(excl_ids)) | tm_excl
+
+        if sort_by in ('newest', 'pub_desc', 'year_desc'):
+            qs = qs.order_by(F('pub_date').desc(nulls_last=True), 'title')
+        elif sort_by in ('oldest', 'pub_asc', 'year_asc'):
+            qs = qs.order_by(F('pub_date').asc(nulls_last=True), 'title')
+        elif sort_by in ('title', 'title_asc'):
+            qs = qs.order_by('title')
+        elif sort_by in ('author', 'authors', 'author_asc'):
+            qs = qs.order_by('authors', 'title')
+        elif sort_by in ('updated', 'recent'):
+            qs = qs.order_by('-updated_at', 'title')
+
+        if fast_exclude_ids_set is not None:
+            page_num = (offset // max(1, limit)) + 1
+            page_items, total, _, _ = _fill_fast_exclude_window(qs, fast_exclude_ids_set, page=page_num, per_page=limit)
         else:
-            total = qs.count()
+            if (
+                not query
+                and not isbn_filter
+                and not author_filter
+                and not file_formats
+                and not item_types
+                and not enrich_status
+                and not folder_filter
+            ):
+                stats, _ = _get_cached_dashboard_meta()
+                total = stats['total_items']
+            else:
+                total = qs.count()
+            page_items = list(qs[offset:offset + limit])
 
-        page_items = list(qs[offset:offset + limit])
         try:
             from .opds import attach_latest_edition_info_to_items
             attach_latest_edition_info_to_items(page_items)
@@ -4859,6 +5115,9 @@ class CatalogSearchAPIView(APIView):
                 'format': file_formats,
                 'isbn': isbn_filter,
                 'author': author_filter,
+                'enrich_status': enrich_status,
+                'folder': folder_filter,
+                'sort': sort_by,
             },
             'items': serialized,
         })

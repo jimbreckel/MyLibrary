@@ -3,9 +3,15 @@
 MyLibrary CLI & Python Client SDK (`mylibrary_cli.py`)
 ======================================================
 Command-line interface and programmatic client for all functions in MyLibrary:
-  - Catalog Search, Filtering, Autocomplete & Book Details (1.07M+ items)
+  - Catalog Search, Virtual Shelves (`--enrich-status`, `--folder`), Autocomplete & Book Details (1.33M+ items)
   - Metadata Editing in BookDB
-  - Live Pipeline, Scanner Schedule & Queue Status (Remaining to Catalog / Enrich)
+  - Live Pipeline, Scanner Schedule, Gemini AI Batch Queue & Daily Spend (`status`)
+  - 3-Step Unenriched Books Waterfall + 1h/6h/24h Velocity & Estimate to Completion (`unenriched-status`)
+  - On-Demand Book Enrichment (`enrich`) & Manual Gemini AI Synopsis / Title & Author Expansion (`ai-expand`)
+  - Batch AI Expand & Synopsis (`batch-ai-expand`) and Batch Switched Title/Author Repair (`fix-switched`)
+  - Table of Contents (`catalog_periodical_toc`) Inspection, AI Extraction & Batch TOC Extraction (`toc`, `batch-toc`)
+  - Enriched Duplicates Manager Listing & Safe Resolution (`duplicates`)
+  - Wishlist / Book Site Ownership Verification (`wishlist-check`)
   - epubmeta Enrichment Explorer (`NEEDS_REVIEW`, `QUARANTINED`, `NO_ISBN`, `SUCCESS`, `FAILED`, `IGNORED`)
   - Interactive / Mix-and-Match Field Approval, Keep Original (`ignore`), and Re-queue (`requeue`)
   - Time-Series Enrichment History (Hourly / Daily curves & terminal bar charts)
@@ -23,6 +29,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,6 +65,11 @@ def normalize_to_container_path(user_path: str, prefix: str = DEFAULT_PATH_PREFI
     return p.replace("\\", "/")
 
 
+def _looks_like_uuid(val: str) -> bool:
+    import re as _re
+    return bool(_re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", (val or "").strip()))
+
+
 class MyLibraryClient:
     """Zero-dependency HTTP client for the MyLibrary REST API."""
 
@@ -66,7 +78,7 @@ class MyLibraryClient:
         base_url: str = DEFAULT_BASE_URL,
         path_prefix: str = DEFAULT_PATH_PREFIX,
         api_token: Optional[str] = None,
-        timeout: int = 30,
+        timeout: int = 90,
     ):
         self.base_url = base_url.rstrip("/")
         self.path_prefix = path_prefix
@@ -79,6 +91,7 @@ class MyLibraryClient:
         method: str = "GET",
         params: Optional[Dict[str, Any]] = None,
         json_body: Optional[Dict[str, Any]] = None,
+        timeout: Optional[int] = None,
     ) -> Any:
         url = f"{self.base_url}/{path.lstrip('/')}"
         if params:
@@ -106,7 +119,7 @@ class MyLibraryClient:
 
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
@@ -120,9 +133,15 @@ class MyLibraryClient:
         except urllib.error.URLError as e:
             raise RuntimeError(f"Connection error to {url}: {e.reason}") from e
 
-    # --- Status & Pipeline ---
+    # --- Status, Pipeline & Unenriched Waterfall ---
     def get_status(self) -> Dict[str, Any]:
         return self._request("/api/status/")
+
+    def get_unenriched_status(self, refresh: bool = False) -> Dict[str, Any]:
+        return self._request(
+            "/api/unenriched-status/",
+            params={"refresh": "1" if refresh else ""},
+        )
 
     # --- Catalog Search, Suggest & Detail ---
     def search_catalog(
@@ -132,6 +151,9 @@ class MyLibraryClient:
         file_format: Optional[str] = None,
         isbn: Optional[str] = None,
         author: Optional[str] = None,
+        enrich_status: Optional[str] = None,
+        folder: Optional[str] = None,
+        sort: Optional[str] = None,
         limit: int = 25,
         offset: int = 0,
         include_cover: bool = False,
@@ -144,6 +166,9 @@ class MyLibraryClient:
                 "format": file_format,
                 "isbn": isbn,
                 "author": author,
+                "enrich_status": enrich_status,
+                "folder": folder,
+                "sort": sort,
                 "limit": limit,
                 "offset": offset,
                 "path_prefix": self.path_prefix,
@@ -168,6 +193,227 @@ class MyLibraryClient:
 
     def suggest(self, query: str) -> List[Dict[str, Any]]:
         return self._request("/api/suggest/", params={"q": query})
+
+    # --- On-Demand Enrichment & Manual AI Expansion ---
+    def enrich_item(
+        self,
+        identifier: str,
+        force: bool = False,
+        re_enrich: bool = False,
+        extract_toc_ai: bool = False,
+        ai_describe_no_match: bool = False,
+        hint_title: str = "",
+        hint_authors: str = "",
+        hint_isbn: str = "",
+    ) -> Dict[str, Any]:
+        ident = (identifier or "").strip()
+        body: Dict[str, Any] = {
+            "force": bool(force),
+            "re_enrich": bool(re_enrich),
+            "extract_toc_ai": bool(extract_toc_ai),
+            "ai_describe_no_match": bool(ai_describe_no_match),
+        }
+        if hint_title:
+            body["hint_title"] = hint_title
+        if hint_authors:
+            body["hint_authors"] = hint_authors
+        if hint_isbn:
+            body["hint_isbn"] = hint_isbn
+        if "\\" in ident or ident.startswith("/"):
+            body["file_path"] = normalize_to_container_path(ident, self.path_prefix)
+        else:
+            body["item_id"] = ident
+        return self._request("/api/enrich/", method="POST", json_body=body, timeout=150)
+
+    def ai_expand_item(
+        self,
+        identifier: str,
+        mode: str = "all",
+        apply_immediately: bool = True,
+        title: str = "",
+        authors: str = "",
+        publisher: str = "",
+        isbn: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Manual Gemini AI Content Synopsis / Title & Author / All-metadata generator.
+        Manual calls automatically bypass `max_daily_cost_usd` while still logging usage to `ai_usage_daily`.
+        """
+        ident = (identifier or "").strip()
+        body: Dict[str, Any] = {
+            "mode": (mode or "all").strip().lower(),
+            "apply_immediately": bool(apply_immediately),
+        }
+        if title:
+            body["title"] = title
+        if authors:
+            body["authors"] = authors
+        if publisher:
+            body["publisher"] = publisher
+        if isbn:
+            body["isbn"] = isbn
+        if "\\" in ident or ident.startswith("/"):
+            body["file_path"] = normalize_to_container_path(ident, self.path_prefix)
+        elif _looks_like_uuid(ident):
+            body["item_id"] = ident
+        else:
+            body["isbn"] = body.get("isbn") or ident
+        endpoint = "/api/ai-title-author/" if body["mode"] == "title_author" else "/api/ai-description/"
+        return self._request(endpoint, method="POST", json_body=body, timeout=150)
+
+    # --- Batch AI Expand & Switched Title/Author Batch ---
+    def ai_expand_batch(
+        self,
+        action: str = "start",
+        limit: int = 100,
+        mark_enriched: bool = True,
+        only_missing_desc: bool = True,
+        target_scope: str = "all",
+    ) -> Dict[str, Any]:
+        act = (action or "start").strip().lower()
+        api_action = (
+            "stop_ai_nomatch"
+            if act == "stop"
+            else ("ai_nomatch_status" if act == "status" else "batch_ai_nomatch")
+        )
+        return self._request(
+            "/api/enrich/",
+            method="POST",
+            json_body={
+                "action": api_action,
+                "sub_action": act,
+                "limit": int(limit or 0),
+                "mark_enriched": bool(mark_enriched),
+                "only_missing_desc": bool(only_missing_desc),
+                "target_scope": (target_scope or "all").strip().lower(),
+            },
+        )
+
+    def fix_switched_batch(
+        self,
+        action: str = "start",
+        dry_run: bool = False,
+        limit: int = 0,
+        only_likely: bool = False,
+    ) -> Dict[str, Any]:
+        act = (action or "start").strip().lower()
+        api_action = (
+            "stop_fix_switched"
+            if act == "stop"
+            else ("fix_switched_status" if act == "status" else "batch_fix_switched")
+        )
+        return self._request(
+            "/api/enrich/",
+            method="POST",
+            json_body={
+                "action": api_action,
+                "sub_action": act,
+                "dry_run": bool(dry_run),
+                "limit": int(limit or 0),
+                "only_likely": bool(only_likely),
+            },
+        )
+
+    # --- Table of Contents (`catalog_periodical_toc`) ---
+    def get_toc(self, item_id: str) -> Dict[str, Any]:
+        return self._request(
+            "/api/enrich/",
+            method="POST",
+            json_body={"action": "get_magazine_toc", "item_id": item_id.strip()},
+        )
+
+    def extract_toc(self, item_id: str, force_refresh: bool = True) -> Dict[str, Any]:
+        return self._request(
+            "/api/enrich/",
+            method="POST",
+            json_body={
+                "action": "extract_magazine_toc",
+                "item_id": item_id.strip(),
+                "force_refresh": bool(force_refresh),
+            },
+            timeout=150,
+        )
+
+    def batch_magazine_toc(
+        self,
+        action: str = "start",
+        limit: int = 100,
+        folder: str = "Periodicals",
+        series: str = "",
+        query: str = "",
+        only_missing_toc: bool = True,
+        use_batch_api: bool = True,
+    ) -> Dict[str, Any]:
+        act = (action or "start").strip().lower()
+        api_action = (
+            "stop_magazine_toc"
+            if act == "stop"
+            else ("magazine_toc_status" if act == "status" else "batch_magazine_toc")
+        )
+        return self._request(
+            "/api/enrich/",
+            method="POST",
+            json_body={
+                "action": api_action,
+                "sub_action": act,
+                "limit": int(limit or 0),
+                "folder": folder,
+                "series": series,
+                "q": query,
+                "only_missing_toc": bool(only_missing_toc),
+                "use_batch_api": bool(use_batch_api),
+            },
+        )
+
+    # --- Enriched Duplicates & Wishlist Check ---
+    def list_duplicates(
+        self,
+        mode: str = "all",
+        file_format: str = "",
+        query: str = "",
+        exclude_unfinished_bookmarks: bool = True,
+        require_all_enriched: bool = False,
+        page: int = 1,
+        page_size: int = 25,
+        refresh: bool = False,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "/api/duplicates/",
+            params={
+                "mode": mode,
+                "format": file_format,
+                "q": query,
+                "exclude_bm": "1" if exclude_unfinished_bookmarks else "0",
+                "all_enr": "1" if require_all_enriched else "0",
+                "page": page,
+                "page_size": page_size,
+                "refresh": "1" if refresh else "0",
+            },
+        )
+
+    def resolve_duplicate(
+        self,
+        keep_file_id: str,
+        remove_file_ids: List[str],
+        allow_unfinished_bookmark: bool = False,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "/api/duplicates/",
+            method="POST",
+            json_body={
+                "action": "resolve_one",
+                "keep_file_id": keep_file_id.strip(),
+                "remove_file_ids": [x.strip() for x in remove_file_ids if x and x.strip()],
+                "allow_unfinished_bookmark": bool(allow_unfinished_bookmark),
+            },
+        )
+
+    def check_wishlist(self, books: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return self._request(
+            "/api/wishlist/check/",
+            method="POST",
+            json_body={"books": books},
+        )
 
     # --- epubmeta Enrichments & Review Workflow ---
     def list_enrichments(
@@ -217,30 +463,6 @@ class MyLibraryClient:
             json_body={"action": "requeue", "file_path": container_path},
         )
 
-    def fix_switched_batch(
-        self,
-        action: str = "start",
-        dry_run: bool = False,
-        limit: int = 0,
-        only_likely: bool = False,
-    ) -> Dict[str, Any]:
-        api_action = (
-            "stop_fix_switched"
-            if action == "stop"
-            else ("fix_switched_status" if action == "status" else "batch_fix_switched")
-        )
-        return self._request(
-            "/api/enrich/",
-            method="POST",
-            json_body={
-                "action": api_action,
-                "sub_action": action,
-                "dry_run": bool(dry_run),
-                "limit": int(limit or 0),
-                "only_likely": bool(only_likely),
-            },
-        )
-
     # --- Time-Series History & Logs ---
     def get_history(self, granularity: str = "hour") -> Dict[str, Any]:
         return self._request("/api/status/history/", params={"granularity": granularity})
@@ -265,36 +487,94 @@ def _print_status(data: Dict[str, Any]) -> None:
     sc = data.get("scanner", {})
     cat = data.get("catalog", {})
     conv = data.get("conversion", {})
+    feat = data.get("features", {})
     counts = conv.get("status_counts", {})
+    ai_usage = conv.get("ai_usage") or {}
 
     state_str = "ACTIVE (Scanning)" if sc.get("is_scanning") else ("STANDBY" if sc.get("daemon_active") else "IDLE")
-    print("=" * 76)
+    print("=" * 78)
     print(f" MYLIBRARY PIPELINE & CATALOG STATUS   [{data.get('generated_at', '')}]")
-    print("=" * 76)
+    print("=" * 78)
     print(f" Scanner State   : {state_str}")
     print(f" Activity        : {sc.get('current_activity', '')}")
     print(f" Next Scan       : {sc.get('next_scan_at', 'N/A')} ({sc.get('next_scan_countdown', '—')}) | Interval: {sc.get('scan_interval_hours', 4)}h")
     print(f" Last Log Event  : {sc.get('last_log_update', 'N/A')}")
-    print("-" * 76)
-    print(" CATALOG & IMPORT METRICS (BookDB + SQLite)")
+    print("-" * 78)
+    print(" CATALOG & FEATURE METRICS (PostgreSQL BookDB)")
     print(f"   Catalog Items        : {cat.get('total_items', 0):,}")
     print(f"   Physical Files       : {cat.get('total_files', 0):,} (Valid: {cat.get('valid_files', 0):,} | DRM: {cat.get('drm_files', 0):,} | Invalid: {cat.get('invalid_files', 0):,})")
     print(f"   Tracked File States  : {conv.get('tracked_files_count', 0):,} (Discovered on NAS: {conv.get('discovered_files_total', 0):,})")
     print(f"   Remaining to Catalog : {conv.get('remaining_to_catalog', 0):,} {conv.get('catalog_sync_chunk_info', '')}")
     print(f"   Local Metadata Cache : {conv.get('metadata_cache_count', 0):,}")
     print(f"   Rich Metadata Cover  : {cat.get('complete_metadata_pct', 0)}% complete | ISBN: {cat.get('with_isbn', 0):,} | Covers: {cat.get('with_cover', 0):,}")
-    print("-" * 76)
-    print(" EPUBMETA ENRICHMENT QUEUE")
+    if feat:
+        print(f"   Table of Contents DB : {feat.get('toc_total_entries', 0):,} entries across {feat.get('toc_total_items', 0):,} items ({feat.get('toc_distinct_authors', 0):,} authors)")
+    print("-" * 78)
+    print(" EPUBMETA & GEMINI AI ENRICHMENT QUEUE")
     print(f"   Total Processed      : {conv.get('total_processed', 0):,} (Success Rate: {conv.get('success_rate', 0)}%)")
     print(f"     - Enriched (OK)    : {counts.get('SUCCESS', 0):,}")
+    print(f"     - Pending AI Batch : {counts.get('PENDING_AI_BATCH', 0):,}")
     print(f"     - Needs Review     : {counts.get('NEEDS_REVIEW', 0):,}")
-    print(f"     - No ISBN (As-Is)  : {counts.get('NO_ISBN', 0):,}")
+    print(f"     - No Match / ISBN  : {(counts.get('NO_ISBN', 0) + counts.get('NOT_FOUND', 0)):,}")
     print(f"     - Quarantined      : {counts.get('QUARANTINED', 0):,}")
     print(f"     - Failed / Ignored : {counts.get('FAILED', 0):,} / {counts.get('IGNORED', 0):,}")
     print(f"   Remaining to Enrich  : {conv.get('remaining_to_enrich', 0):,}")
-    print(f"   Current Cycle Batch  : {conv.get('cycle_net_used', 0)} / {conv.get('cycle_net_cap', 2500)} lookups ({conv.get('cycle_net_remaining', 0)} left in cycle | {conv.get('cycle_inspected', 0)} inspected)")
-    print(f"   Complete in BookDB   : {conv.get('skipped_complete_bookdb', 0):,} (auto-skipped)")
-    print("=" * 76)
+    if ai_usage:
+        cap_v = ai_usage.get("max_daily_cost_usd")
+        cap_s = f"${float(cap_v):.2f}" if cap_v is not None else "No Cap"
+        print(f"   Gemini AI Today      : ${float(ai_usage.get('estimated_cost_usd') or 0.0):.4f} / {cap_s} ({ai_usage.get('requests_count', 0):,} reqs)")
+    print("=" * 78)
+
+
+def _print_unenriched_status(data: Dict[str, Any]) -> None:
+    rec = data.get("reconciliation") or {}
+    eta = data.get("eta") or {}
+    tot = data.get("totals") or {}
+    s1 = data.get("step1_unknown_author") or {}
+    s2 = data.get("step2_has_year") or {}
+    s3 = data.get("step3_no_year") or {}
+    wins = eta.get("windows") or {}
+
+    print("=" * 84)
+    print(f" UNENRICHED BOOKS WATERFALL & ESTIMATE TO COMPLETION  [{data.get('generated_at', '')}]")
+    print("=" * 84)
+    print(
+        f" BookDB Total Books : {rec.get('total_books', 0):,}  |  Complete/Enriched: {rec.get('verified_complete_books', 0):,} "
+        f"({rec.get('verified_complete_pct', 0)}%)"
+    )
+    print(
+        f" Left to Enrich     : {tot.get('total', 0):,}  |  AI Batch Queue: {rec.get('pending_ai_books', 0):,}  |  "
+        f"In Review: {rec.get('in_review_books', 0):,}  |  No Match: {rec.get('no_match_books', 0):,}"
+    )
+    print("-" * 84)
+    print(
+        f" ESTIMATE TO COMPLETION ({eta.get('default_window', '6h').upper()} PACE: "
+        f"{eta.get('active_books_per_hour', 0):,.1f} books/hr | ~{eta.get('active_books_per_day', 0):,}/day)"
+    )
+    print(f"   • Left to Enrich ETA      : {eta.get('eta_str', '—')}  (Target: {eta.get('finish_at', '—')})")
+    print(f"   • Including AI Queue ETA  : {eta.get('with_ai_eta_str', '—')}  (Target: {eta.get('with_ai_finish_at', '—')})")
+    for wk in ("1h", "6h", "24h"):
+        w = wins.get(wk) or {}
+        if w:
+            print(
+                f"   • [{w.get('label', wk):<15}] {w.get('books_per_hour', 0):>7,.1f} books/hr "
+                f"({w.get('books_per_day', 0):>8,}/day) -> ETA {w.get('left_eta_str', '—')} ({w.get('left_finish_short', '—')})"
+            )
+    print("-" * 84)
+    print(" 3-STEP MUTUALLY-EXCLUSIVE WATERFALL")
+    print(
+        f"   Step 1 (Unknown Author)           : {s1.get('total', 0):>9,} books ({s1.get('pct_of_total', 0):>5.1f}%) | "
+        f"Est: {s1.get('eta_str', '—'):<10} | Query: `missing:author`"
+    )
+    print(
+        f"   Step 2 (Known Author + Pub Year)  : {s2.get('total', 0):>9,} books ({s2.get('pct_of_total', 0):>5.1f}%) | "
+        f"Est: {s2.get('eta_str', '—'):<10} | Query: `has:author @9999..0000@`"
+    )
+    print(
+        f"   Step 3 (Known Author + No Year)   : {s3.get('total', 0):>9,} books ({s3.get('pct_of_total', 0):>5.1f}%) | "
+        f"Est: {s3.get('eta_str', '—'):<10} | Query: `has:author missing:year`"
+    )
+    print("=" * 84)
 
 
 def _print_search_results(data: Dict[str, Any]) -> None:
@@ -399,7 +679,7 @@ def _print_history(data: Dict[str, Any], series: str = "ALL") -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mylibrary",
-        description="CLI for MyLibrary Catalog Search, Pipeline Status, and epubmeta Enrichments.",
+        description="CLI for MyLibrary Catalog Search, Waterfall ETA, AI Expansion, TOC DB, Duplicates, and Enrichments.",
     )
     parser.add_argument("--url", default=DEFAULT_BASE_URL, help=f"MyLibrary base URL (default: {DEFAULT_BASE_URL})")
     parser.add_argument("--prefix", default=DEFAULT_PATH_PREFIX, help=f"Local/mapped path prefix for NAS files (default: {DEFAULT_PATH_PREFIX})")
@@ -407,24 +687,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # 1. status
-    sub.add_parser("status", help="Show live pipeline status, next scan countdown, and remaining catalog/enrichment counts")
+    # 1. status & unenriched-status
+    sub.add_parser("status", help="Show live pipeline status, AI batch queue, daily spend, and catalog KPIs")
+
+    p_unr = sub.add_parser("unenriched-status", help="Show 3-step Unenriched Waterfall, 1h/6h/24h velocity, and Estimate to Completion")
+    p_unr.add_argument("--refresh", action="store_true", help="Force live DB recomputation instead of cached snapshot")
 
     # 2. search
-    p_search = sub.add_parser("search", help="Search and filter the BookDB catalog")
-    p_search.add_argument("query", nargs="?", default="", help="Search query (title, author, ISBN, description)")
+    p_search = sub.add_parser("search", help="Search and filter the BookDB catalog and virtual shelves")
+    p_search.add_argument("query", nargs="?", default="", help="Search query (supports author:, toc:, cat:, has:author, fletter:, yyyy..zzzz, etc.)")
     p_search.add_argument("--type", dest="item_type", help="Filter by type: BOOK, MAGAZINE, KINDLE, AUDIBLE, AUDIOBOOK")
     p_search.add_argument("--format", dest="file_format", help="Filter by file format: EPUB, PDF, MOBI, AZW3, MP3, M4B")
     p_search.add_argument("--isbn", help="Filter by exact ISBN or ASIN")
     p_search.add_argument("--author", help="Filter by author name")
+    p_search.add_argument(
+        "--enrich-status",
+        dest="enrich_status",
+        help="Filter by shelf: enriched, needs_enriching, in_review, no_match, missing_cover, interesting, bad_metadata, removed_protection, tomags",
+    )
+    p_search.add_argument("--folder", help="Filter by collection/folder (e.g. Periodicals, Packt, Role Playing Games)")
+    p_search.add_argument("--sort", help="Sort order: newest, oldest, title, author, updated")
     p_search.add_argument("--limit", type=int, default=20, help="Number of results (default: 20, max: 200)")
     p_search.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
 
-    # 3. book
+    # 3. book & update-book
     p_book = sub.add_parser("book", help="Get full details, file locations, and enrichment history for a book")
     p_book.add_argument("identifier", help="Book UUID, ISBN, ASIN, SHA-256 hash, or file path")
 
-    # 4. update-book
     p_upd = sub.add_parser("update-book", help="Update a catalog item's metadata in BookDB")
     p_upd.add_argument("identifier", help="Book UUID, ISBN, or ASIN")
     p_upd.add_argument("--title", help="New title")
@@ -434,23 +723,83 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--asin", help="New ASIN")
     p_upd.add_argument("--description", help="New description/synopsis")
 
-    # 5. suggest
+    # 4. suggest
     p_sug = sub.add_parser("suggest", help="Get fast autocomplete suggestions for a title/author prefix")
     p_sug.add_argument("query", help="Prefix string (at least 2 characters)")
 
-    # 6. enrichments
+    # 5. enrich & ai-expand & batch-ai-expand
+    p_enr_one = sub.add_parser("enrich", help="Run on-demand epubmeta enrichment on a book UUID or file path")
+    p_enr_one.add_argument("identifier", help="Book UUID or container/mapped file path")
+    p_enr_one.add_argument("--force", action="store_true", help="Force re-evaluation even if already processed")
+    p_enr_one.add_argument("--re-enrich", action="store_true", help="Re-enrich an already enriched item")
+    p_enr_one.add_argument("--extract-toc", action="store_true", help="Also extract Table of Contents via AI")
+    p_enr_one.add_argument("--ai-describe", action="store_true", help="Generate AI synopsis if No Match")
+    p_enr_one.add_argument("--hint-title", default="", help="Optional title hint")
+    p_enr_one.add_argument("--hint-authors", default="", help="Optional author(s) hint")
+    p_enr_one.add_argument("--hint-isbn", default="", help="Optional ISBN hint")
+
+    p_ai = sub.add_parser(
+        "ai-expand",
+        help="Manual Gemini AI content synopsis / title & author expansion (bypasses automated daily budget cap)",
+    )
+    p_ai.add_argument("identifier", help="Book UUID, ISBN, or container/mapped file path")
+    p_ai.add_argument("--mode", choices=["all", "description", "title_author"], default="all", help="Expansion mode (default: all)")
+    p_ai.add_argument("--dry-run", action="store_true", help="Preview extracted metadata/synopsis without saving to BookDB")
+
+    p_bai = sub.add_parser(
+        "batch-ai-expand",
+        help="Start, poll, or stop Batch AI Expand & Synopsis across In Review / No Match books",
+    )
+    p_bai.add_argument("--limit", type=int, default=100, help="Max items to process (0 = all, default: 100)")
+    p_bai.add_argument("--scope", choices=["all", "in_review", "no_match"], default="all", help="Target shelf scope (default: all)")
+    p_bai.add_argument("--status", action="store_true", help="Check current/last batch status without starting a new run")
+    p_bai.add_argument("--stop", action="store_true", help="Stop a running Batch AI Expand worker cleanly")
+    p_bai.add_argument("--wait", action="store_true", help="Poll and display live progress until batch finishes")
+
+    # 6. toc & batch-toc
+    p_toc = sub.add_parser("toc", help="View or AI-extract Table of Contents (`catalog_periodical_toc`) for an item")
+    p_toc.add_argument("item_id", help="CatalogItem UUID")
+    p_toc.add_argument("--extract", action="store_true", help="Run AI Table of Contents extraction and save to BookDB")
+    p_toc.add_argument("--force", action="store_true", help="Force re-extraction even if TOC entries already exist")
+
+    p_btoc = sub.add_parser("batch-toc", help="Start, poll, or stop Batch AI Extract TOCs for periodicals/series")
+    p_btoc.add_argument("--limit", type=int, default=100, help="Max issues to extract (0 = all in view, default: 100)")
+    p_btoc.add_argument("--folder", default="Periodicals", help="Folder filter (default: Periodicals)")
+    p_btoc.add_argument("--series", default="", help="Optional magazine series filter")
+    p_btoc.add_argument("--search", "-q", default="", help="Optional search query filter")
+    p_btoc.add_argument("--status", action="store_true", help="Check current/last TOC batch status")
+    p_btoc.add_argument("--stop", action="store_true", help="Stop running TOC batch")
+    p_btoc.add_argument("--wait", action="store_true", help="Poll live progress until batch finishes")
+
+    # 7. duplicates & wishlist-check
+    p_dup = sub.add_parser("duplicates", help="List or resolve Enriched Duplicate book groups")
+    p_dup.add_argument("--mode", default="all", choices=["all", "exact_hash", "same_isbn"], help="Duplicate grouping mode")
+    p_dup.add_argument("--format", dest="file_format", default="", help="Filter by format (EPUB, PDF, MOBI, AZW3)")
+    p_dup.add_argument("--search", "-q", default="", help="Search duplicate title/author/ISBN")
+    p_dup.add_argument("--page", type=int, default=1, help="Page number (default: 1)")
+    p_dup.add_argument("--refresh", action="store_true", help="Force duplicate scan refresh")
+    p_dup.add_argument("--resolve-keep", default="", help="FileLocation UUID to keep when resolving a duplicate group")
+    p_dup.add_argument("--resolve-remove", default="", help="Comma-separated FileLocation UUID(s) to move to /books_bad/duplicates/")
+
+    p_wl = sub.add_parser("wishlist-check", help="Check whether a book already exists in MyLibrary")
+    p_wl.add_argument("--title", default="", help="Book title")
+    p_wl.add_argument("--author", default="", help="Book author")
+    p_wl.add_argument("--isbn", default="", help="ISBN-13 or ISBN-10")
+    p_wl.add_argument("--asin", default="", help="Amazon ASIN")
+    p_wl.add_argument("--year", default="", help="Publication year")
+
+    # 8. enrichments, approve, ignore, requeue
     p_enr = sub.add_parser("enrichments", help="List and search epubmeta conversion/enrichment items")
     p_enr.add_argument(
         "--status",
         default="NEEDS_REVIEW",
-        choices=["ALL", "SUCCESS", "NEEDS_REVIEW", "NO_ISBN", "QUARANTINED", "FAILED", "IGNORED"],
+        choices=["ALL", "SUCCESS", "NEEDS_REVIEW", "NO_ISBN", "NOT_FOUND", "QUARANTINED", "FAILED", "IGNORED"],
         help="Status filter (default: NEEDS_REVIEW)",
     )
     p_enr.add_argument("--search", "-q", default="", help="Search filename, title, author, ISBN, or error note")
     p_enr.add_argument("--limit", type=int, default=25, help="Max items to return (default: 25)")
     p_enr.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
 
-    # 7. approve
     p_app = sub.add_parser(
         "approve",
         help="Approve a NEEDS_REVIEW or NO_ISBN enrichment item (supports full approval or mix-and-match field overrides)",
@@ -463,15 +812,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--description", help="Override description to save")
     p_app.add_argument("--cover", help="Override cover URL/data URI to save")
 
-    # 8. ignore
     p_ign = sub.add_parser("ignore", help="Keep original metadata and mark item as IGNORED")
     p_ign.add_argument("file_path", help="Container path (/books/...) or mapped path (U:\\Media\\books\\...)")
 
-    # 9. requeue
-    p_req = sub.add_parser("requeue", help="Re-queue a file in scanner_state.db for the next epubmeta scan cycle")
+    p_req = sub.add_parser("requeue", help="Re-queue a file in BookDB processed_files for the next epubmeta scan cycle")
     p_req.add_argument("file_path", help="Container path (/books/...) or mapped path (U:\\Media\\books\\...)")
 
-    # 10. history
+    # 9. history, logs, fix-switched, help
     p_hist = sub.add_parser("history", help="View hourly or daily enrichment history over time")
     p_hist.add_argument("--granularity", choices=["hour", "day"], default="hour", help="Time bucket granularity")
     p_hist.add_argument(
@@ -481,13 +828,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Metric series to chart",
     )
 
-    # 11. logs
     p_logs = sub.add_parser("logs", help="Tail live scanner.log and epubmeta.log")
     p_logs.add_argument("--source", choices=["scanner", "epubmeta", "both"], default="both", help="Log source")
     p_logs.add_argument("--lines", type=int, default=50, help="Number of lines to tail (default: 50)")
     p_logs.add_argument("--grep", default="", help="Optional case-insensitive filter keyword")
 
-    # 11b. fix-switched
     p_sw = sub.add_parser(
         "fix-switched",
         help="Batch check No Match items for switched Title/Author and enrich/fix verified matches",
@@ -499,7 +844,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--stop", action="store_true", help="Request a running batch to stop cleanly")
     p_sw.add_argument("--wait", action="store_true", help="Poll and display live progress until batch finishes")
 
-    # 12. help
     sub.add_parser("help", help="Show complete CLI, REST API, and MCP Server guide with examples")
 
     return parser
@@ -517,72 +861,59 @@ def _print_detailed_help() -> None:
    --json              Output raw JSON on any command for scripting
 
 2. CLI COMMAND EXAMPLES
-   • Pipeline, Next Scan Countdown & Remaining Queues:
+   • Pipeline Status, Unenriched Waterfall & Live Estimate to Completion:
      python mylibrary_cli.py status
+     python mylibrary_cli.py unenriched-status
+     python mylibrary_cli.py unenriched-status --refresh
 
-   • Search the 1.33M+ BookDB Catalog (supports directional `yyyy..zzzz` ranges & operators):
+   • Search the 1.33M+ BookDB Catalog & Virtual Shelves:
      python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --limit 10
-     python mylibrary_cli.py search "author:Asimov 1990..2000"   # 1990 first (ascending)
-     python mylibrary_cli.py search "cat:Fiction 2000..1990"     # 2000 first (descending)
+     python mylibrary_cli.py search "has:author @9999..0000@" --enrich-status needs_enriching
+     python mylibrary_cli.py search "" --enrich-status in_review
+     python mylibrary_cli.py search "toc:Willis" --type MAGAZINE
 
-   • Inspect a Single Book (by UUID, ISBN, ASIN, SHA-256 hash, or path):
-     python mylibrary_cli.py book 29b1bc0f-e3f3-4b68-82c3-33549aed7a96
+   • On-Demand Enrichment & Manual Gemini AI Expansion (bypasses daily automated cap):
+     python mylibrary_cli.py enrich <UUID_or_path> --extract-toc
+     python mylibrary_cli.py ai-expand <UUID_or_path> --mode all
+     python mylibrary_cli.py batch-ai-expand --limit 100 --scope all --wait
+     python mylibrary_cli.py fix-switched --wait
 
-   • Update Book Metadata in BookDB:
-     python mylibrary_cli.py update-book <UUID_or_ISBN> --title "..." --authors "..." --isbn "..."
+   • Table of Contents (`catalog_periodical_toc`), Duplicates & Wishlist Check:
+     python mylibrary_cli.py toc <UUID> --extract
+     python mylibrary_cli.py batch-toc --folder Periodicals --series "Asimov's" --limit 50 --wait
+     python mylibrary_cli.py duplicates --format EPUB
+     python mylibrary_cli.py wishlist-check --title "Project Hail Mary" --author "Andy Weir"
 
-   • Autocomplete Title / Author Suggestions:
-     python mylibrary_cli.py suggest "Asimov"
-
-   • List / Search epubmeta Enrichments (ALL, SUCCESS, NEEDS_REVIEW, NO_ISBN, QUARANTINED, FAILED, IGNORED):
+   • Inspect / Edit Books & Review Enrichments:
+     python mylibrary_cli.py book <UUID_ISBN_SHA256_or_path>
+     python mylibrary_cli.py update-book <UUID_or_ISBN> --title "..." --authors "..."
      python mylibrary_cli.py enrichments --status NEEDS_REVIEW --limit 20
-     python mylibrary_cli.py enrichments --status NO_ISBN --search "Lumley"
-
-   • Approve an Enrichment (Full Candidate or Mix-and-Match Field Overrides):
-     python mylibrary_cli.py approve "U:\\Media\\books\\...\\Book.epub" --title "Custom Title" --isbn "978..."
-
-   • Keep Original Metadata (Mark IGNORED) or Re-queue for Next Scan Cycle:
-     python mylibrary_cli.py ignore "U:\\Media\\books\\...\\Book.epub"
+     python mylibrary_cli.py approve "U:\\Media\\books\\...\\Book.epub" --title "Custom Title"
+     python mylibrary_cli.py ignore "/books/.../Book.epub"
      python mylibrary_cli.py requeue "/books/.../Book.epub"
-
-   • Time-Series Enrichment History & Terminal Bar Chart:
      python mylibrary_cli.py history --granularity hour --series SUCCESS
-
-   • Tail Live Scanner & epubmeta Logs:
      python mylibrary_cli.py logs --source both --lines 50 --grep "SUCCESS"
 
 3. REST API, OPDS 1.2 & CALIBRE CONTENT SERVER ENDPOINTS
-   GET          /mylibrary/opds/                       OPDS 1.2 Root Catalog (Moon+ Reader / KOReader)
-   GET          /mylibrary/opds/enriched/              Enriched EPUBs shelf (`epubmeta` verified)
-   GET          /mylibrary/opds/search/?q=<query>      OpenSearch acquisition feed
-   GET          /mylibrary/opds/download/<id>/<file>   Stream book + auto-migrate Moon+ WebDAV bookmarks
-   GET          /mylibrary/opds/cover/<id>.jpg         Stream book cover artwork
-   GET          /mylibrary/opds/ajax/books             Calibre Content Server JSON emulation
-   GET|POST     /mylibrary/login/                      External web login page (auto-triggered outside LAN)
-   GET          /mylibrary/api/status/                 Live pipeline, schedule & queue metrics
-   GET          /mylibrary/api/catalog/                Search & filter catalog (?q=&type=&format=&isbn=&author=)
+   GET          /mylibrary/opds/?v=2                   OPDS 1.2 Root Catalog (Moon+ Reader / KOReader)
+   GET          /mylibrary/api/status/                 Live pipeline, AI spend, TOC DB & queue metrics
+   GET          /mylibrary/api/unenriched-status/      3-step Unenriched Waterfall + 1h/6h/24h Velocity & ETA
+   GET          /mylibrary/api/catalog/                Search & filter (?q=&type=&format=&enrich_status=&folder=&sort=)
    GET|PATCH    /mylibrary/api/catalog/<identifier>/   Book detail, physical files, enrichment history & update
-   POST         /mylibrary/api/calibre/check-enriched/ Batch SHA-256/ISBN/Moon+ enrichment lookup
-   GET          /mylibrary/api/suggest/?q=<prefix>     Fast autocomplete suggestions
+   POST         /mylibrary/api/enrich/                 On-demand enrich, TOC extract & Batch AI / Switched / TOC jobs
+   POST         /mylibrary/api/ai-description/         Manual AI Content Synopsis & Metadata (bypasses daily auto cap)
+   POST         /mylibrary/api/ai-title-author/        Manual AI Title & Author extraction from cover/front-matter
+   GET|POST     /mylibrary/api/duplicates/             Enriched Duplicates Manager scan & safe resolution API
+   POST         /mylibrary/api/wishlist/check/         Batch/single book ownership check (Wishlists & Book Sites)
    GET|POST     /mylibrary/api/status/items/           Enrichment explorer + approve / ignore / requeue actions
    GET          /mylibrary/api/status/history/         Hourly/daily time-series (?granularity=hour|day)
    GET          /mylibrary/api/logs/                   Tail scanner.log & epubmeta.log (?source=both&lines=60)
-   POST         /mylibrary/api/enrich/                 On-demand epubmeta enrichment for a book or file
-   POST         /mylibrary/api/wishlist/check/         Batch/single book check for Chrome Extension (Wishlists & Book Sites)
-   GET|POST     /mylibrary/api/duplicates/             Enriched Duplicates Manager scan & resolution API
-   POST         /mylibrary/api/interesting/toggle/     Toggle ☆ Interesting book status
-   POST         /mylibrary/api/bad-metadata/toggle/    Toggle ⚑ Bad Metadata status
-   GET|POST     /mylibrary/api/cover-search/           Multi-source web cover search & apply
-   GET|POST     /mylibrary/api/book-preview/           Inside-book page/cover preview & Gemini AI Vision re-evaluation
-   GET          /mylibrary/api/unenriched-status/      3-step Unenriched Books Waterfall & 1:1 BookDB reconciliation
+   GET|POST     /mylibrary/api/cover-search/           Multi-source full-color web cover search & apply
+   POST         /mylibrary/api/cover-generate/         AI custom cover generator & revert to original cover
+   GET          /mylibrary/api/book-preview/           Inside-book page/cover preview & ISBN detection
+   GET|POST     /mylibrary/api/audiobook/              Audiobook chapter metadata, streaming & bookmark sync
 
-4. CALIBRE & MOON+ READER SYNC UTILITY (`calibre_moon_sync.py`)
-   python calibre_moon_sync.py moon-only --apply       Migrate Moon+ WebDAV .po & .an bookmark filenames
-   python calibre_moon_sync.py pass1 --apply           Pass 1: Snapshot Moon+ bookmarks & tag books in Calibre
-   python calibre_moon_sync.py pass2 --apply           Pass 2: Replace Calibre books & write updated Moon+ bookmarks
-   python calibre_moon_sync.py inspect-an "Death_s End"
-
-5. MODEL CONTEXT PROTOCOL (MCP) SERVER (`mylibrary_mcp.py`)
+4. MODEL CONTEXT PROTOCOL (MCP) SERVER (`mylibrary_mcp.py` — 19 Tools & 3 Resources)
    Add to `mcp_config.json` / `claude_desktop_config.json`:
    {
      "mcpServers": {
@@ -624,6 +955,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 _print_status(res)
 
+        elif args.command == "unenriched-status":
+            res = client.get_unenriched_status(refresh=args.refresh)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                _print_unenriched_status(res)
+
         elif args.command == "search":
             res = client.search_catalog(
                 query=args.query,
@@ -631,6 +969,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 file_format=args.file_format,
                 isbn=args.isbn,
                 author=args.author,
+                enrich_status=args.enrich_status,
+                folder=args.folder,
+                sort=args.sort,
                 limit=args.limit,
                 offset=args.offset,
             )
@@ -665,6 +1006,156 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 for s in res:
                     print(f"• {s.get('title')} — {s.get('authors')} ({s.get('type')})")
+
+        elif args.command == "enrich":
+            res = client.enrich_item(
+                args.identifier,
+                force=args.force,
+                re_enrich=args.re_enrich,
+                extract_toc_ai=args.extract_toc,
+                ai_describe_no_match=args.ai_describe,
+                hint_title=args.hint_title,
+                hint_authors=args.hint_authors,
+                hint_isbn=args.hint_isbn,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"Enrich [{res.get('status') or ('OK' if res.get('ok') else 'ERR')}]: {res.get('title') or args.identifier} — {res.get('authors') or ''}")
+                if res.get("message") or res.get("error"):
+                    print(f"  Note: {res.get('message') or res.get('error')}")
+
+        elif args.command == "ai-expand":
+            res = client.ai_expand_item(
+                args.identifier,
+                mode=args.mode,
+                apply_immediately=(not args.dry_run),
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"AI Expand [{'DRY RUN' if args.dry_run else 'SAVED'}] (gemini_used={res.get('gemini_used')}):")
+                print(f"  Title       : {res.get('suggested_title') or res.get('title') or '—'}")
+                print(f"  Authors     : {res.get('suggested_authors') or res.get('authors') or '—'}")
+                print(f"  ISBN        : {res.get('suggested_isbn') or res.get('isbn') or '—'}")
+                print(f"  Description : {res.get('description') or '—'}")
+
+        elif args.command == "batch-ai-expand":
+            sub_act = "stop" if args.stop else ("status" if args.status else "start")
+            res = client.ai_expand_batch(action=sub_act, limit=args.limit, target_scope=args.scope)
+            if args.wait and not args.status and not args.stop:
+                while res.get("running"):
+                    if not args.json:
+                        print(
+                            f"\r[Batch AI Expand] Checked {res.get('checked', 0)}/{res.get('candidates_total', 0)} | "
+                            f"Expanded: {res.get('expanded_count', 0)} | Skipped: {res.get('skipped_count', 0)} | "
+                            f"{str(res.get('current_item') or '')[:48]:<48}",
+                            end="",
+                            flush=True,
+                        )
+                    time.sleep(2.0)
+                    res = client.ai_expand_batch(action="status")
+                if not args.json:
+                    print()
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                st_lbl = "RUNNING" if res.get("running") else ("FINISHED" if res.get("finished") else "IDLE")
+                print(f"Batch AI Expand & Synopsis — State: {st_lbl}")
+                print(
+                    f"  Processed : {res.get('checked', 0):,} / {res.get('candidates_total', 0):,} | "
+                    f"Expanded: {res.get('expanded_count', 0):,} | Skipped: {res.get('skipped_count', 0):,}"
+                )
+                print(
+                    f"  Upgrades  : New ISBNs: {res.get('isbn_found_count', 0):,} | "
+                    f"Catalog Matches: {res.get('catalog_upgraded_count', 0):,} | Covers: {res.get('cover_upgraded_count', 0):,}"
+                )
+                if res.get("current_item"):
+                    print(f"  Status    : {res.get('current_item')}")
+
+        elif args.command == "toc":
+            res = client.extract_toc(args.item_id, force_refresh=args.force) if args.extract else client.get_toc(args.item_id)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                entries = res.get("toc_entries") or []
+                print(f"Table of Contents ({len(entries)} entries) for {args.item_id}:")
+                for idx, e in enumerate(entries, 1):
+                    pg = f" (p. {e['page_label']})" if e.get("page_label") else ""
+                    au = f" — {e['authors']}" if e.get("authors") else ""
+                    sec = f"[{e['section']}] " if e.get("section") else ""
+                    print(f"  {idx:>2}. {sec}{e.get('entry_title')}{au}{pg}")
+
+        elif args.command == "batch-toc":
+            sub_act = "stop" if args.stop else ("status" if args.status else "start")
+            res = client.batch_magazine_toc(
+                action=sub_act,
+                limit=args.limit,
+                folder=args.folder,
+                series=args.series,
+                query=args.search,
+            )
+            if args.wait and not args.status and not args.stop:
+                while res.get("running"):
+                    if not args.json:
+                        print(
+                            f"\r[Batch TOC] Checked {res.get('checked', 0)}/{res.get('candidates_total', 0)} | "
+                            f"Extracted: {res.get('extracted_count', 0)} | {str(res.get('current_item') or '')[:50]:<50}",
+                            end="",
+                            flush=True,
+                        )
+                    time.sleep(2.0)
+                    res = client.batch_magazine_toc(action="status")
+                if not args.json:
+                    print()
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"Batch Magazine/Proceedings TOC — Running: {res.get('running')} | Checked: {res.get('checked', 0)}/{res.get('candidates_total', 0)} | Extracted: {res.get('extracted_count', 0)}")
+                if res.get("current_item"):
+                    print(f"  Status: {res.get('current_item')}")
+
+        elif args.command == "duplicates":
+            if args.resolve_keep and args.resolve_remove:
+                rem_list = [x.strip() for x in args.resolve_remove.split(",") if x.strip()]
+                res = client.resolve_duplicate(args.resolve_keep, rem_list)
+                if args.json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    print(f"Resolved duplicate group (ok={res.get('ok')}): removed {res.get('removed_count', 0)} file(s)")
+            else:
+                res = client.list_duplicates(
+                    mode=args.mode,
+                    file_format=args.file_format,
+                    query=args.search,
+                    page=args.page,
+                    refresh=args.refresh,
+                )
+                if args.json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    summ = res.get("summary") or {}
+                    groups = res.get("groups") or []
+                    print(f"Enriched Duplicates — Groups: {summ.get('total_groups', len(groups)):,} | Redundant Files: {summ.get('redundant_files', 0):,} ({summ.get('reclaimable_mb', 0)} MB)")
+                    for g in groups[:20]:
+                        print(f"  • {g.get('title')} — {g.get('authors')} [{g.get('file_format')}] ({len(g.get('files') or [])} copies)")
+
+        elif args.command == "wishlist-check":
+            res = client.check_wishlist([{
+                "title": args.title,
+                "author": args.author,
+                "isbn": args.isbn,
+                "asin": args.asin,
+                "year": args.year,
+            }])
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                r0 = (res.get("results") or [{}])[0]
+                owned = r0.get("owned") or r0.get("in_library")
+                print(f"{'IN MYLIBRARY' if owned else 'NOT IN MYLIBRARY'}: {args.title or args.isbn or args.asin}")
+                if r0.get("matched_title"):
+                    print(f"  Matched: {r0.get('matched_title')} — {r0.get('matched_authors')} (ID: {r0.get('item_id')})")
 
         elif args.command == "enrichments":
             res = client.list_enrichments(
@@ -702,7 +1193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
-                print(f"Re-queued for next scan cycle: {res.get('file_path')} (deleted={res.get('deleted')})")
+                print(f"Re-queued for next scan cycle: {res.get('file_path')}")
 
         elif args.command == "history":
             res = client.get_history(granularity=args.granularity)
@@ -728,7 +1219,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                         print(ln)
 
         elif args.command == "fix-switched":
-            import time as _time_sw
             sub_act = "stop" if args.stop else ("status" if args.status else "start")
             res = client.fix_switched_batch(
                 action=sub_act,
@@ -748,7 +1238,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             end="",
                             flush=True,
                         )
-                    _time_sw.sleep(2.0)
+                    time.sleep(2.0)
                     res = client.fix_switched_batch(action="status")
                 if not args.json:
                     print()

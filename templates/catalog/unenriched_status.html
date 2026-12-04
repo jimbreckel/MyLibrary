@@ -315,12 +315,79 @@
 </div>
 {% endif %}
 
+{% if report.eta %}
+<!-- Estimate to Completion & Live Enrichment Velocity Banner -->
+<div style="background:linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(30, 27, 75, 0.72)); border:1px solid rgba(168, 85, 247, 0.35); border-radius:14px; padding:1rem 1.25rem; margin-bottom:1.3rem; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem; box-shadow:0 10px 28px rgba(0,0,0,0.3);">
+    <div style="display:flex; flex-wrap:wrap; align-items:center; gap:1.35rem;">
+        <div>
+            <div style="font-size:0.72rem; text-transform:uppercase; letter-spacing:0.06em; color:#c084fc; font-weight:800; display:flex; align-items:center; gap:0.4rem;">
+                <i class="fa-solid fa-flag-checkered"></i>
+                <span>Estimated Time to Completion (Left to Enrich)</span>
+            </div>
+            <div style="display:flex; align-items:baseline; gap:0.65rem; margin-top:0.2rem; flex-wrap:wrap;">
+                <span id="eta-headline-duration" data-eta-count="{{ report.totals.total }}" style="font-size:1.75rem; font-weight:900; color:#f8fafc; font-variant-numeric:tabular-nums;">{{ report.eta.eta_str }}</span>
+                <span style="font-size:0.84rem; color:#cbd5e1;">
+                    Target Finish: <strong id="eta-headline-finish" style="color:#4ade80;">{{ report.eta.finish_at }}</strong>
+                </span>
+            </div>
+            {% if report.reconciliation.pending_ai_books %}
+            <div style="font-size:0.75rem; color:#94a3b8; margin-top:0.2rem;">
+                Including <strong style="color:#f9a8d4;">{{ report.reconciliation.pending_ai_books|intcomma }}</strong> Pending AI Batch ({{ report.eta.total_with_pending_ai_count|intcomma }} total):
+                <strong id="eta-with-ai-duration" data-eta-count="{{ report.eta.total_with_pending_ai_count }}" style="color:#f9a8d4;">{{ report.eta.with_ai_eta_str }}</strong>
+                (<span id="eta-with-ai-finish">{{ report.eta.with_ai_finish_at }}</span>)
+            </div>
+            {% endif %}
+        </div>
+
+        <div style="height:42px; width:1px; background:rgba(255,255,255,0.1);" class="eta-divider"></div>
+
+        <div>
+            <div style="font-size:0.72rem; text-transform:uppercase; letter-spacing:0.06em; color:#38bdf8; font-weight:800;">
+                <i class="fa-solid fa-gauge-high"></i> Current Net Book Velocity
+            </div>
+            <div style="font-size:1.15rem; font-weight:800; color:#e0f2fe; margin-top:0.2rem; font-variant-numeric:tabular-nums;">
+                <span id="eta-active-rate-hr">{{ report.eta.active_books_per_hour|floatformat:0|intcomma }}</span> <span style="font-size:0.8rem; font-weight:600; color:#94a3b8;">books/hr</span>
+                &middot;
+                <span id="eta-active-rate-day" style="color:#38bdf8;">{{ report.eta.active_books_per_day|intcomma }}</span> <span style="font-size:0.8rem; font-weight:600; color:#94a3b8;">books/day</span>
+            </div>
+            <div style="font-size:0.73rem; color:#94a3b8; margin-top:0.15rem;">
+                Distinct Catalog Books resolved in <code>BookDB</code> (Auto-Loop + Scanner + AI Batch)
+            </div>
+        </div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; align-items:flex-end; gap:0.38rem;">
+        <span style="font-size:0.72rem; color:#94a3b8; font-weight:700; text-transform:uppercase; letter-spacing:0.04em;">Pace Basis (Click to Switch):</span>
+        <div style="display:flex; flex-wrap:wrap; gap:0.38rem;">
+            <button type="button" class="sort-pill-btn eta-pace-btn {% if report.eta.default_window == '1h' %}active{% endif %}"
+                data-win="1h" data-rate="{{ report.eta.windows.1h.books_per_hour }}"
+                onclick="selectEtaPaceWindow('1h', this)"
+                title="Last 1 hour: {{ report.eta.windows.1h.books_processed|intcomma }} distinct books ({{ report.eta.windows.1h.files_processed|intcomma }} files)">
+                1h Live ({{ report.eta.windows.1h.books_per_hour|floatformat:0|intcomma }}/hr)
+            </button>
+            <button type="button" class="sort-pill-btn eta-pace-btn {% if report.eta.default_window == '6h' %}active{% endif %}"
+                data-win="6h" data-rate="{{ report.eta.windows.6h.books_per_hour }}"
+                onclick="selectEtaPaceWindow('6h', this)"
+                title="Last 6 hours: {{ report.eta.windows.6h.books_processed|intcomma }} distinct books ({{ report.eta.windows.6h.files_processed|intcomma }} files)">
+                6h Sustained ({{ report.eta.windows.6h.books_per_hour|floatformat:0|intcomma }}/hr)
+            </button>
+            <button type="button" class="sort-pill-btn eta-pace-btn {% if report.eta.default_window == '24h' %}active{% endif %}"
+                data-win="24h" data-rate="{{ report.eta.windows.24h.books_per_hour }}"
+                onclick="selectEtaPaceWindow('24h', this)"
+                title="Last 24 hours: {{ report.eta.windows.24h.books_processed|intcomma }} distinct books ({{ report.eta.windows.24h.files_processed|intcomma }} files)">
+                24h Avg ({{ report.eta.windows.24h.books_per_hour|floatformat:0|intcomma }}/hr)
+            </button>
+        </div>
+    </div>
+</div>
+{% endif %}
+
 <!-- Top KPI Summary Cards -->
 <div class="unr-kpi-grid">
     <a href="{{ report.totals.url_all }}" class="unr-kpi-card" title="Click to open all {{ report.totals.total|intcomma }} remaining unenriched books">
         <div class="unr-kpi-label">
             <span>Total Left to Enrich</span>
-            <i class="fa-solid fa-layer-group" style="color:#c084fc;"></i>
+            <span style="color:#4ade80; font-family:monospace;" data-eta-cell="{{ report.totals.total }}">{{ report.totals.eta_str }}</span>
         </div>
         <div class="unr-kpi-val" style="color:#e9d5ff;">{{ report.totals.total|intcomma }}</div>
         <div class="unr-kpi-sub">
@@ -334,7 +401,7 @@
     <a href="{{ report.step1_unknown_author.url_all }}" class="unr-kpi-card" title="Step 1 (Removed First): Books with Unknown / Blank Author">
         <div class="unr-kpi-label">
             <span>1. Unknown Author</span>
-            <span style="color:#fb7185;">{{ report.step1_unknown_author.pct_of_total }}%</span>
+            <span style="color:#fb7185;">{{ report.step1_unknown_author.pct_of_total }}% &middot; <span data-eta-cell="{{ report.step1_unknown_author.total }}">{{ report.step1_unknown_author.eta_str }}</span></span>
         </div>
         <div class="unr-kpi-val" style="color:#fda4af;">{{ report.step1_unknown_author.total|intcomma }}</div>
         <div class="unr-kpi-sub">
@@ -345,7 +412,7 @@
     <a href="{{ report.step2_has_year.url_all }}" class="unr-kpi-card" title="Step 2 (Removed Second): Known-author books that have a publication year">
         <div class="unr-kpi-label">
             <span>2. Has Year (Known Author)</span>
-            <span style="color:#34d399;">{{ report.step2_has_year.pct_of_total }}%</span>
+            <span style="color:#34d399;">{{ report.step2_has_year.pct_of_total }}% &middot; <span data-eta-cell="{{ report.step2_has_year.total }}">{{ report.step2_has_year.eta_str }}</span></span>
         </div>
         <div class="unr-kpi-val" style="color:#6ee7b7;">{{ report.step2_has_year.total|intcomma }}</div>
         <div class="unr-kpi-sub">
@@ -356,7 +423,7 @@
     <a href="{{ report.step3_no_year.url_all }}" class="unr-kpi-card" title="Step 3 → 4: Remaining known-author books with no publication year, broken out below by 1st filename character">
         <div class="unr-kpi-label">
             <span>3 &rarr; 4. No Year &rarr; By Filename</span>
-            <span style="color:#38bdf8;">{{ report.step3_no_year.pct_of_total }}%</span>
+            <span style="color:#38bdf8;">{{ report.step3_no_year.pct_of_total }}% &middot; <span data-eta-cell="{{ report.step3_no_year.total }}">{{ report.step3_no_year.eta_str }}</span></span>
         </div>
         <div class="unr-kpi-val" style="color:#7dd3fc;">{{ report.step3_no_year.total|intcomma }}</div>
         <div class="unr-kpi-sub">
@@ -385,6 +452,7 @@
                     <th>Waterfall Bucket</th>
                     <th>Catalog Search Filter</th>
                     <th class="num">Count</th>
+                    <th class="num">Est. Time</th>
                     <th class="num">% of Left</th>
                     <th class="num">Remaining After Step</th>
                     <th class="num">EPUB</th>
@@ -399,6 +467,7 @@
                     <td><strong>Total Books Left to Enrich</strong></td>
                     <td><a href="{{ report.totals.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> ?enrich_status=needs_enriching</a></td>
                     <td class="num"><strong><a href="{{ report.totals.url_all }}" class="cnt-link">{{ report.totals.total|intcomma }}</a></strong></td>
+                    <td class="num" style="color:#4ade80; font-weight:700;" data-eta-cell="{{ report.totals.total }}">{{ report.totals.eta_str }}</td>
                     <td class="num">100.0%</td>
                     <td class="num">{{ report.totals.total|intcomma }}</td>
                     <td class="num"><a href="{{ report.totals.url_epub }}" class="cnt-link cnt-epub">{{ report.totals.epub|intcomma }}</a></td>
@@ -414,6 +483,7 @@
                     </td>
                     <td><a href="{{ report.step1_unknown_author.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> {{ report.step1_unknown_author.query }}</a></td>
                     <td class="num"><strong><a href="{{ report.step1_unknown_author.url_all }}" class="cnt-link">{{ report.step1_unknown_author.total|intcomma }}</a></strong></td>
+                    <td class="num" style="color:#fda4af; font-weight:700;" data-eta-cell="{{ report.step1_unknown_author.total }}">{{ report.step1_unknown_author.eta_str }}</td>
                     <td class="num">{{ report.step1_unknown_author.pct_of_total }}%</td>
                     <td class="num" style="color:#cbd5e1; font-weight:700;">{{ report.step1_unknown_author.remaining_after|intcomma }}</td>
                     <td class="num"><a href="{{ report.step1_unknown_author.url_epub }}" class="cnt-link {% if report.step1_unknown_author.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ report.step1_unknown_author.epub|intcomma }}</a></td>
@@ -429,6 +499,7 @@
                     </td>
                     <td><a href="{{ report.step2_has_year.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> {{ report.step2_has_year.query }}</a></td>
                     <td class="num"><strong><a href="{{ report.step2_has_year.url_all }}" class="cnt-link">{{ report.step2_has_year.total|intcomma }}</a></strong></td>
+                    <td class="num" style="color:#6ee7b7; font-weight:700;" data-eta-cell="{{ report.step2_has_year.total }}">{{ report.step2_has_year.eta_str }}</td>
                     <td class="num">{{ report.step2_has_year.pct_of_total }}%</td>
                     <td class="num" style="color:#cbd5e1; font-weight:700;">{{ report.step2_has_year.remaining_after|intcomma }}</td>
                     <td class="num"><a href="{{ report.step2_has_year.url_epub }}" class="cnt-link {% if report.step2_has_year.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ report.step2_has_year.epub|intcomma }}</a></td>
@@ -444,6 +515,7 @@
                     </td>
                     <td><a href="{{ report.step3_no_year.url_all }}" class="query-chip"><i class="fa-solid fa-arrow-up-right-from-square"></i> {{ report.step3_no_year.query }}</a></td>
                     <td class="num"><strong><a href="{{ report.step3_no_year.url_all }}" class="cnt-link">{{ report.step3_no_year.total|intcomma }}</a></strong></td>
+                    <td class="num" style="color:#7dd3fc; font-weight:700;" data-eta-cell="{{ report.step3_no_year.total }}">{{ report.step3_no_year.eta_str }}</td>
                     <td class="num">{{ report.step3_no_year.pct_of_total }}%</td>
                     <td class="num" style="color:#4ade80; font-weight:800;">0</td>
                     <td class="num"><a href="{{ report.step3_no_year.url_epub }}" class="cnt-link {% if report.step3_no_year.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ report.step3_no_year.epub|intcomma }}</a></td>
@@ -476,6 +548,7 @@
                     <th style="width:28%;">Share</th>
                     <th>Filter</th>
                     <th class="num">Total</th>
+                    <th class="num">Est. Time</th>
                     <th class="num">% of Year Pool</th>
                     <th class="num">EPUB</th>
                     <th class="num">PDF</th>
@@ -494,6 +567,7 @@
                     </td>
                     <td><a href="{{ y.url_all }}" class="query-chip">{{ y.query }}</a></td>
                     <td class="num"><strong><a href="{{ y.url_all }}" class="cnt-link">{{ y.total|intcomma }}</a></strong></td>
+                    <td class="num" style="color:#94a3b8; font-size:0.78rem;" data-eta-cell="{{ y.total }}">{{ y.eta_str }}</td>
                     <td class="num">{{ y.pct_of_step2 }}%</td>
                     <td class="num"><a href="{{ y.url_epub }}" class="cnt-link {% if y.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ y.epub|intcomma }}</a></td>
                     <td class="num"><a href="{{ y.url_pdf }}" class="cnt-link {% if y.pdf %}cnt-pdf{% else %}cnt-zero{% endif %}">{{ y.pdf|intcomma }}</a></td>
@@ -506,6 +580,7 @@
                 <tr>
                     <td colspan="3">Total Known Author + Has Year (Removed Before Step 3)</td>
                     <td class="num">{{ report.step2_has_year.total|intcomma }}</td>
+                    <td class="num" style="color:#6ee7b7;" data-eta-cell="{{ report.step2_has_year.total }}">{{ report.step2_has_year.eta_str }}</td>
                     <td class="num">100.0%</td>
                     <td class="num cnt-epub">{{ report.step2_has_year.epub|intcomma }}</td>
                     <td class="num cnt-pdf">{{ report.step2_has_year.pdf|intcomma }}</td>
@@ -552,6 +627,7 @@
                     <th style="width:28%;">Volume &amp; Format Mix</th>
                     <th>Filter</th>
                     <th class="num">Total</th>
+                    <th class="num">Est. Time</th>
                     <th class="num">% of No-Year</th>
                     <th class="num">EPUB</th>
                     <th class="num">PDF</th>
@@ -583,6 +659,7 @@
                     </td>
                     <td><a href="{{ row.url_all }}" class="query-chip">{{ row.query }}</a></td>
                     <td class="num"><strong><a href="{{ row.url_all }}" class="cnt-link">{{ row.total|intcomma }}</a></strong></td>
+                    <td class="num" style="color:#94a3b8; font-size:0.78rem;" data-eta-cell="{{ row.total }}">{{ row.eta_str }}</td>
                     <td class="num">{{ row.pct_of_step3 }}%</td>
                     <td class="num"><a href="{{ row.url_epub }}" class="cnt-link {% if row.epub %}cnt-epub{% else %}cnt-zero{% endif %}">{{ row.epub|intcomma }}</a></td>
                     <td class="num"><a href="{{ row.url_pdf }}" class="cnt-link {% if row.pdf %}cnt-pdf{% else %}cnt-zero{% endif %}">{{ row.pdf|intcomma }}</a></td>
@@ -595,6 +672,7 @@
                 <tr>
                     <td colspan="3">Total Known Author + No Year (Step 3 &rarr; 4)</td>
                     <td class="num">{{ report.step3_no_year.total|intcomma }}</td>
+                    <td class="num" style="color:#7dd3fc;" data-eta-cell="{{ report.step3_no_year.total }}">{{ report.step3_no_year.eta_str }}</td>
                     <td class="num">100.0%</td>
                     <td class="num cnt-epub">{{ report.step3_no_year.epub|intcomma }}</td>
                     <td class="num cnt-pdf">{{ report.step3_no_year.pdf|intcomma }}</td>
@@ -607,6 +685,86 @@
 </section>
 
 <script>
+    const ETA_PACE_STORAGE_KEY = 'mylibrary_unr_eta_pace';
+    const REPORT_GEN_EPOCH_MS = {{ report.generated_epoch|default:0 }} * 1000;
+
+    function formatEtaDurationFromRate(countVal, ratePerHour) {
+        const cnt = Math.max(0, Number(countVal) || 0);
+        if (cnt === 0) return 'Done';
+        const rate = Number(ratePerHour) || 0;
+        if (rate <= 0) return 'Paused';
+        const hrs = cnt / rate;
+        const totalMins = Math.max(1, Math.round(hrs * 60));
+        const days = Math.floor(totalMins / 1440);
+        const remH = Math.floor((totalMins % 1440) / 60);
+        const remM = totalMins % 60;
+        if (days > 0) return `~${days}d ${remH}h`;
+        if (remH > 0) return `~${remH}h ${remM}m`;
+        return `~${remM}m`;
+    }
+
+    function formatFinishDateFromRate(countVal, ratePerHour) {
+        const cnt = Math.max(0, Number(countVal) || 0);
+        const baseMs = REPORT_GEN_EPOCH_MS > 0 ? REPORT_GEN_EPOCH_MS : Date.now();
+        if (cnt === 0) return 'Complete';
+        const rate = Number(ratePerHour) || 0;
+        if (rate <= 0) return '—';
+        const fin = new Date(baseMs + (cnt / rate) * 3600000);
+        return fin.toLocaleString(undefined, {
+            weekday: 'short',
+            month: 'short',
+            day: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            timeZoneName: 'short',
+        });
+    }
+
+    function selectEtaPaceWindow(winKey, btnEl) {
+        const targetBtn = btnEl || document.querySelector(`.eta-pace-btn[data-win="${winKey}"]`);
+        if (!targetBtn) return;
+        document.querySelectorAll('.eta-pace-btn').forEach(b => b.classList.remove('active'));
+        targetBtn.classList.add('active');
+        try { localStorage.setItem(ETA_PACE_STORAGE_KEY, winKey); } catch (_) { }
+
+        const rateHr = parseFloat(targetBtn.getAttribute('data-rate') || '0') || 0;
+        const rateDay = Math.round(rateHr * 24);
+
+        const hrEl = document.getElementById('eta-active-rate-hr');
+        const dayEl = document.getElementById('eta-active-rate-day');
+        if (hrEl) hrEl.textContent = Math.round(rateHr).toLocaleString();
+        if (dayEl) dayEl.textContent = rateDay.toLocaleString();
+
+        const headDur = document.getElementById('eta-headline-duration');
+        const headFin = document.getElementById('eta-headline-finish');
+        if (headDur) {
+            const leftCnt = parseInt(headDur.getAttribute('data-eta-count') || '0', 10) || 0;
+            headDur.textContent = formatEtaDurationFromRate(leftCnt, rateHr);
+            if (headFin) headFin.textContent = formatFinishDateFromRate(leftCnt, rateHr);
+        }
+
+        const aiDur = document.getElementById('eta-with-ai-duration');
+        const aiFin = document.getElementById('eta-with-ai-finish');
+        if (aiDur) {
+            const aiCnt = parseInt(aiDur.getAttribute('data-eta-count') || '0', 10) || 0;
+            aiDur.textContent = formatEtaDurationFromRate(aiCnt, rateHr);
+            if (aiFin) aiFin.textContent = formatFinishDateFromRate(aiCnt, rateHr);
+        }
+
+        document.querySelectorAll('[data-eta-cell]').forEach(el => {
+            const c = parseInt(el.getAttribute('data-eta-cell') || '0', 10) || 0;
+            el.textContent = formatEtaDurationFromRate(c, rateHr);
+        });
+    }
+
+    try {
+        const savedWin = localStorage.getItem(ETA_PACE_STORAGE_KEY);
+        if (savedWin && document.querySelector(`.eta-pace-btn[data-win="${savedWin}"]`)) {
+            selectEtaPaceWindow(savedWin);
+        }
+    } catch (_) { }
+
     function sortLetterRows(mode, btnEl) {
         document.querySelectorAll('.sort-pill-btn').forEach(b => b.classList.remove('active'));
         if (btnEl) btnEl.classList.add('active');

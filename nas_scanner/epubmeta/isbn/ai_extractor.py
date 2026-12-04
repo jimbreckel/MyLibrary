@@ -79,20 +79,28 @@ class GeminiBookExtractor:
         "- If you cannot determine another field, set it to null (or empty list for authors/subjects).\n"
     )
 
+    _MODEL_ALIASES = {
+        "gemini-3.5-flash-lite": "gemini-2.5-flash-lite",
+        "gemini-3.8-flash": "gemini-2.5-flash",
+    }
+
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gemini-3.5-flash-lite",
+        model: str = "gemini-2.5-flash-lite",
         raise_on_quota: bool = False,
         state_tracker: Optional[Any] = None,
         max_daily_cost_usd: Optional[float] = None,
         input_price_per_1m: Optional[float] = None,
         output_price_per_1m: Optional[float] = None,
         batch_mode: bool = False,
+        bypass_daily_budget: bool = False,
     ):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        self.model = model or "gemini-3.5-flash-lite"
+        raw_m = (model or "gemini-2.5-flash-lite").strip()
+        self.model = self._MODEL_ALIASES.get(raw_m.lower(), raw_m)
         self.raise_on_quota = raise_on_quota
+        self.bypass_daily_budget = bool(bypass_daily_budget)
         self.state_tracker = state_tracker
         self.max_daily_cost_usd = (
             float(max_daily_cost_usd) if max_daily_cost_usd is not None else None
@@ -208,7 +216,7 @@ class GeminiBookExtractor:
 
     def _check_daily_budget(self) -> None:
         """Verify that today's cumulative AI spend has not reached max_daily_cost_usd."""
-        if self._is_daily_budget_bypassed():
+        if getattr(self, "bypass_daily_budget", False) or self._is_daily_budget_bypassed():
             return
         if self.max_daily_cost_usd is None:
             return
@@ -227,7 +235,6 @@ class GeminiBookExtractor:
         # Reserve a $0.002 safety margin for the upcoming request so we never overshoot the cap
         if spent + 0.002 > self.max_daily_cost_usd or spent >= self.max_daily_cost_usd:
             self.quota_exhausted = True
-            _set_gemini_cooldown(900.0)
             msg = (
                 f"Daily AI budget cap reached (${spent:.4f} / ${self.max_daily_cost_usd:.2f} USD "
                 f"across {reqs} requests today)"
@@ -235,7 +242,7 @@ class GeminiBookExtractor:
             if self.raise_on_quota:
                 from ..exceptions import RateLimitExceededError
                 raise RateLimitExceededError("Gemini AI Daily Budget", msg)
-            logger.warning("%s. Disabling Gemini AI until tomorrow UTC.", msg)
+            logger.warning("%s. Disabling automated Gemini AI until tomorrow UTC.", msg)
 
     def _record_call_usage(self, response: Any, fallback_chars: int) -> None:
         """Extract token counts from Gemini response and persist cost to SQLite state tracker."""
@@ -280,7 +287,9 @@ class GeminiBookExtractor:
 
     @property
     def is_available(self) -> bool:
-        if getattr(self, "quota_exhausted", False) or _check_gemini_cooldown():
+        if getattr(self, "quota_exhausted", False):
+            return False
+        if not getattr(self, "bypass_daily_budget", False) and _check_gemini_cooldown():
             self.quota_exhausted = True
             return False
         return bool(self.api_key)
@@ -366,8 +375,9 @@ class GeminiBookExtractor:
         if images:
             from google.genai import types
             for i, img_bytes in enumerate(images[:3]):  # Send up to 3 front pages
+                mime = "image/jpeg" if img_bytes[:2] == b"\xff\xd8" else ("image/webp" if img_bytes[:4] == b"RIFF" else "image/png")
                 contents.append(
-                    types.Part.from_bytes(data=img_bytes, mime_type="image/png")
+                    types.Part.from_bytes(data=img_bytes, mime_type=mime)
                 )
 
         if len(contents) == 1 or (len(contents) == 2 and file_path_hint and not text and not images):
@@ -498,7 +508,8 @@ class GeminiBookExtractor:
         if images:
             from google.genai import types
             for img_bytes in images[:4]:
-                contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/png"))
+                mime = "image/jpeg" if img_bytes[:2] == b"\xff\xd8" else ("image/webp" if img_bytes[:4] == b"RIFF" else "image/png")
+                contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
                 has_payload = True
 
         if not has_payload:
@@ -508,37 +519,53 @@ class GeminiBookExtractor:
         if not self.is_available:
             return {}
 
-        try:
-            client = self._get_client()
-            from google.genai import types
-            config = types.GenerateContentConfig(
-                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
-            )
-            response = client.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=config,
-            )
-            self._record_call_usage(
-                response,
-                fallback_chars=len(text[:16000]) if text else 3500,
-            )
-            raw_text = response.text or ""
-            return self.parse_ai_response_text(raw_text)
-        except Exception as exc:
-            err_str = str(exc)
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "Quota exceeded" in err_str:
-                self.quota_exhausted = True
-                _set_gemini_cooldown(900.0)
-                if self.raise_on_quota:
-                    from ..exceptions import RateLimitExceededError
-                    retry_match = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str, re.IGNORECASE)
-                    retry_sec = float(retry_match.group(1)) if retry_match else None
-                    raise RateLimitExceededError("Gemini AI", err_str, retry_after=retry_sec) from exc
-                logger.warning("Gemini AI daily quota reached (429 RESOURCE_EXHAUSTED). Cooling down AI for 15m.")
-            else:
-                logger.warning("Gemini AI description generation failed: %s", exc)
-            return {}
+        client = self._get_client()
+        from google.genai import types
+        config = types.GenerateContentConfig(
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+        )
+        backoffs = (2.0, 5.0, 10.0)
+        for attempt in range(len(backoffs) + 1):
+            try:
+                response = client.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=config,
+                )
+                self._record_call_usage(
+                    response,
+                    fallback_chars=len(text[:16000]) if text else 3500,
+                )
+                raw_text = response.text or ""
+                return self.parse_ai_response_text(raw_text)
+            except Exception as exc:
+                err_str = str(exc)
+                err_low = err_str.lower()
+                is_transient = any(
+                    tok in err_low
+                    for tok in ("503", "500", "502", "504", "unavailable", "deadline_exceeded", "timed out", "connection")
+                )
+                is_rpm_429 = (
+                    ("429" in err_str or "resource_exhausted" in err_low)
+                    and "perday" not in err_low
+                    and "free_tier" not in err_low
+                )
+                if (is_transient or is_rpm_429) and attempt < len(backoffs):
+                    time.sleep(backoffs[attempt])
+                    continue
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "Quota exceeded" in err_str:
+                    self.quota_exhausted = True
+                    _set_gemini_cooldown(900.0)
+                    if self.raise_on_quota:
+                        from ..exceptions import RateLimitExceededError
+                        retry_match = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str, re.IGNORECASE)
+                        retry_sec = float(retry_match.group(1)) if retry_match else None
+                        raise RateLimitExceededError("Gemini AI", err_str, retry_after=retry_sec) from exc
+                    logger.warning("Gemini AI quota reached (429 RESOURCE_EXHAUSTED). Cooling down AI for 15m.")
+                else:
+                    logger.warning("Gemini AI description generation failed: %s", exc)
+                return {}
+        return {}
 
     def submit_queued_batch_jobs(self, chunk_size: int = 250) -> List[str]:
         """
