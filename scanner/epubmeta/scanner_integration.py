@@ -256,6 +256,16 @@ class EnrichmentSession:
         )
 
         if not self.enabled or (not new_candidates and not backfill_candidates and not has_pending_ai_work):
+            if self.enabled and not new_candidates and not backfill_candidates and not has_pending_ai_work:
+                try:
+                    if GeminiBookExtractor.clear_daily_cost_bypass_if_full_conversion():
+                        print(
+                            "[QUOTA RESUME] Full enrichment conversion reached (0 remaining eligible books). "
+                            "Resumed daily AI budget cap.",
+                            flush=True,
+                        )
+                except Exception:
+                    pass
             return {
                 "enriched_synced_paths": enriched_synced_paths,
                 "quarantined_paths": quarantined_paths,
@@ -631,13 +641,37 @@ class EnrichmentSession:
                     flush=True,
                 )
 
+        # If we just finished all eligible books and have no pending/active AI batch work,
+        # full conversion has been reached -> automatically resume the daily AI budget cap.
+        try:
+            rem_pending_ai = bool(
+                self.ai_batch_mode
+                and self.tracker
+                and (
+                    self.tracker.get_active_ai_batch_jobs()
+                    or self.tracker.get_queued_ai_batch_items(limit=1)
+                )
+            )
+            if total_eligible <= (success_count + fail_count + len(quarantined_paths)) and not rem_pending_ai:
+                if GeminiBookExtractor.clear_daily_cost_bypass_if_full_conversion():
+                    print(
+                        "[QUOTA RESUME] Full enrichment conversion reached (0 remaining eligible books). "
+                        "Resumed daily AI budget cap.",
+                        flush=True,
+                    )
+        except Exception:
+            pass
+
         elapsed = time.time() - start_time
         ai_spend_str = ""
         if self.tracker and hasattr(self.tracker, "get_daily_ai_usage"):
             daily_ai = self.tracker.get_daily_ai_usage()
             spent_today = float(daily_ai.get("estimated_cost_usd") or 0.0)
             reqs_today = int(daily_ai.get("requests_count") or 0)
-            cap_part = f"/${float(max_daily_cost):.2f}" if max_daily_cost is not None else ""
+            if ai._is_daily_budget_bypassed():
+                cap_part = " [quota paused]"
+            else:
+                cap_part = f"/${float(max_daily_cost):.2f}" if max_daily_cost is not None else ""
             ai_spend_str = f" (${spent_today:.4f}{cap_part} today, {reqs_today} reqs)"
 
         print(

@@ -1197,4 +1197,95 @@ class KindlePCControlAPIView(APIView):
         return Response({"ok": False, "error": f"Unknown action: {action}"}, status=status.HTTP_400_BAD_REQUEST)
 
 
+class KUBorrowedHistoryAPIView(APIView):
+    """
+    Kindle+ (Kindle Unlimited) Borrowed History & Included Audiobook API (`/mylibrary/api/sync/ku-history/`).
+    - GET:
+        * Default JSON: counts, incremental sync checkpoints (`known_keys`, `known_asins`), and items.
+        * `?format=csv`: downloads semicolon-delimited UTF-8 file (`ku_audiolist.csv`) with
+          Title;Author;Includes Audiobook;ASIN;Borrowed On;Status;In MyLibrary Book;In MyLibrary Audiobook.
+    - POST:
+        * `action="reconcile"`: re-matches all stored KU items against MyLibrary Books & Audiobooks.
+        * Otherwise upserts `{ items: [...], incremental: true/false }` and reconciles against MyLibrary.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from django.http import HttpResponse
+        from .opds import (
+            format_ku_history_semicolon_csv,
+            get_dynamic_ku_history_shelf,
+            get_next_missing_ku_audiobooks,
+        )
+
+        next_audio = request.GET.get("next_audio")
+        if next_audio is not None and str(next_audio).strip() != "":
+            try:
+                lim = max(1, min(int(next_audio), 200))
+            except ValueError:
+                lim = 30
+            order_mode = (request.GET.get("order") or "oldest").strip().lower()
+            return Response(get_next_missing_ku_audiobooks(limit=lim, order=order_mode), status=status.HTTP_200_OK)
+
+        force_ref = request.GET.get("refresh") == "1"
+        ku = get_dynamic_ku_history_shelf(force_refresh=force_ref)
+        fmt = (request.GET.get("export") or request.GET.get("output") or "").strip().lower()
+        if fmt in ("csv", "audiolist", "semicolon"):
+            csv_text = format_ku_history_semicolon_csv(ku.get("items") or [])
+            resp = HttpResponse(csv_text, content_type="text/csv; charset=utf-8")
+            resp["Content-Disposition"] = 'attachment; filename="ku_audiolist.csv"'
+            return resp
+
+        include_items = request.GET.get("include_items", "1") != "0"
+        payload = {
+            "ok": True,
+            "counts": ku.get("counts") or {},
+            "known_keys": ku.get("known_keys") or [],
+            "known_asins": ku.get("known_asins") or [],
+        }
+        if include_items:
+            payload["items"] = ku.get("items") or []
+        return Response(payload, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        from .opds import (
+            reconcile_ku_borrowed_with_mylibrary,
+            save_and_reconcile_ku_borrowed_items,
+            get_dynamic_ku_history_shelf,
+            update_ku_borrowed_statuses,
+        )
+        from .views import _MAIN_DASHBOARD_CACHE
+
+        body = clean_val(request.data or {})
+        action = str(body.get("action") or "").strip().lower()
+        if action == "reconcile":
+            rec = reconcile_ku_borrowed_with_mylibrary()
+            ku = get_dynamic_ku_history_shelf(force_refresh=True)
+            _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
+            return Response({
+                "ok": True,
+                "reconcile": rec,
+                "counts": ku.get("counts") or {},
+            }, status=status.HTTP_200_OK)
+        if action == "update_status":
+            res_st = update_ku_borrowed_statuses(
+                returned_asins=body.get("returned_asins") or [],
+                borrowed_asins=body.get("borrowed_asins") or [],
+            )
+            _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
+            return Response(res_st, status=status.HTTP_200_OK)
+
+        items = body.get("items") or []
+        if not isinstance(items, list):
+            return Response({"ok": False, "error": "'items' must be a list."}, status=status.HTTP_400_BAD_REQUEST)
+
+        incremental = bool(body.get("incremental", True))
+        reconcile = bool(body.get("reconcile", True))
+        res = save_and_reconcile_ku_borrowed_items(items, incremental=incremental, reconcile=reconcile)
+        _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
+        return Response(res, status=status.HTTP_200_OK)
+
+
+
 

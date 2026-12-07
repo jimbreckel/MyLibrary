@@ -43,24 +43,42 @@
   function safeSendMessage(message, callback) {
     if (!isExtensionContextValid()) {
       teardownInvalidatedContext();
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Extension was updated/reloaded — please refresh this MyLibrary tab (F5) and try again.' });
+      }
       return;
     }
     try {
       chrome.runtime.sendMessage(message, (resp) => {
         try {
           const lastErr = chrome.runtime && chrome.runtime.lastError;
-          if (lastErr && /context invalidated/i.test(lastErr.message || '')) {
-            teardownInvalidatedContext();
+          if (lastErr) {
+            if (/context invalidated/i.test(lastErr.message || '')) {
+              teardownInvalidatedContext();
+              if (typeof callback === 'function') {
+                callback({ ok: false, error: 'Extension was updated/reloaded — please refresh this MyLibrary tab (F5) and try again.' });
+              }
+              return;
+            }
+            if (typeof callback === 'function') {
+              callback(resp || { ok: false, error: lastErr.message || 'Extension message error' });
+            }
             return;
           }
         } catch (_) {
           teardownInvalidatedContext();
+          if (typeof callback === 'function') {
+            callback({ ok: false, error: 'Extension context invalidated — please refresh this tab (F5).' });
+          }
           return;
         }
         if (typeof callback === 'function') callback(resp);
       });
-    } catch (_) {
+    } catch (e) {
       teardownInvalidatedContext();
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: (e && e.message) || 'Extension context invalidated — please refresh this tab (F5).' });
+      }
     }
   }
 
@@ -1058,20 +1076,72 @@
       pageObserver.observe(document.body, { childList: true, subtree: true });
     }
 
-    // Bridge messages from the MyLibrary web UI (e.g. Amazon Only (Not on NAS) -> Send to Kindle)
-    window.addEventListener('message', (ev) => {
-      if (!ev || !ev.data || ev.data.source !== 'MYLIBRARY_WEB_UI') return;
-      const reqId = ev.data.reqId || '';
-      const action = ev.data.action || '';
-      if (action === 'PING_EXTENSION') {
-        window.postMessage({ source: 'MYLIBRARY_EXTENSION', reqId, ok: true, version: '1.4.0' }, '*');
-        return;
-      }
+    // Bridge messages from the MyLibrary web UI (top-level frame only, never iframes)
+    if (window.top === window.self) {
+      window.addEventListener('message', (ev) => {
+        if (!ev || !ev.data || ev.data.source !== 'MYLIBRARY_WEB_UI') return;
+        const reqId = ev.data.reqId || '';
+        const action = ev.data.action || '';
+        if (action === 'PING_EXTENSION') {
+          window.postMessage({
+            source: 'MYLIBRARY_EXTENSION',
+            reqId,
+            ok: true,
+            version: '1.5.0',
+            supportsKuAutomation: true
+          }, '*');
+          return;
+        }
       if (action === 'CHECK_ANNAS_SINGLE' || action === 'OPEN_ANNAS_SESSION_TAB') {
         safeSendMessage(
           {
             type: action,
             book: ev.data.book || {}
+          },
+          (resp) => {
+            window.postMessage(
+              {
+                source: 'MYLIBRARY_EXTENSION',
+                reqId,
+                ...(resp || { ok: false, error: 'No response from MyLibrary extension background worker' })
+              },
+              '*'
+            );
+          }
+        );
+        return;
+      }
+      if (action === 'RETURN_ALL_KU' || action === 'RETURN_AND_CHECKOUT_KU_AUDIO') {
+        safeSendMessage(
+          {
+            type: action,
+            items: ev.data.items || [],
+            targetCount: ev.data.targetCount || 19,
+            returnFirst: ev.data.returnFirst !== false,
+            mylibraryBaseUrl: ev.data.mylibraryBaseUrl || ''
+          },
+          (resp) => {
+            window.postMessage(
+              {
+                source: 'MYLIBRARY_EXTENSION',
+                reqId,
+                ...(resp || { ok: false, error: 'No response from MyLibrary extension background worker' })
+              },
+              '*'
+            );
+          }
+        );
+        return;
+      }
+      if (action === 'SYNC_KU_HISTORY') {
+        safeSendMessage(
+          {
+            type: 'SYNC_KU_HISTORY',
+            incremental: ev.data.incremental !== false,
+            stopAfterKnown: ev.data.stopAfterKnown || 5,
+            knownKeys: ev.data.knownKeys || [],
+            knownAsins: ev.data.knownAsins || [],
+            mylibraryBaseUrl: ev.data.mylibraryBaseUrl || ''
           },
           (resp) => {
             window.postMessage(
@@ -1112,6 +1182,7 @@
         );
       }
     });
+    }
 
     // If we are on Amazon Manage Your Content & Devices (/hz/mycd/digital-console/alldevices or /device-details),
     // mount a floating "MyLibrary Device & Download Cleaner" banner that drives the real page!
@@ -1506,6 +1577,549 @@
       }
       btn.disabled = false;
     };
+  }
+
+  // Listen for MyLibrary Kindle+ automation commands from background.js (top-level frame ONLY — never inside iframes!)
+  if (window.top === window.self && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+    const showKuOverlayBanner = (text, bgColor) => {
+      try {
+        let el = document.getElementById('mylibrary-ku-runner-banner');
+        if (!el) {
+          el = document.createElement('div');
+          el.id = 'mylibrary-ku-runner-banner';
+          el.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;max-width:460px;padding:10px 14px;border-radius:10px;font-family:system-ui,sans-serif;font-size:13px;font-weight:700;color:#fff;box-shadow:0 8px 24px rgba(0,0,0,0.45);border:1px solid rgba(251,146,60,0.75);';
+          (document.body || document.documentElement).appendChild(el);
+        }
+        el.style.background = bgColor || 'rgba(15,23,42,0.95)';
+        el.textContent = text;
+      } catch (_) {}
+    };
+
+    const isAmazonCheckpointOrSignIn = () => {
+      const href = (location.href || '').toLowerCase();
+      const bodyTxt = (document.body ? (document.body.innerText || '') : '').toLowerCase();
+      if (href.includes('/checkpoint/') || href.includes('/ap/signin') || href.includes('/errors/validatecaptcha')) {
+        return true;
+      }
+      if (bodyTxt.includes('check the box to continue') || bodyTxt.includes('enter the characters you see below')) {
+        return true;
+      }
+      return false;
+    };
+
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || !msg.type) return false;
+
+      if (msg.type === 'KU_JOB_PROGRESS') {
+        window.postMessage({
+          source: 'MYLIBRARY_EXTENSION_PROGRESS',
+          text: msg.text || '',
+          level: msg.level || 'info'
+        }, '*');
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (msg.type === 'EXEC_SYNC_KU_HISTORY_ON_PAGE') {
+        (async () => {
+          try {
+            if (isAmazonCheckpointOrSignIn()) {
+              showKuOverlayBanner('⏸ MyLibrary KU Sweep paused — please clear Amazon verification; it will resume automatically.', 'rgba(180,83,9,0.96)');
+              sendResponse({ ok: false, checkpoint: true });
+              return;
+            }
+            const incremental = msg.incremental !== false;
+            const stopAfterKnown = Math.max(1, parseInt(msg.stopAfterKnown || 5, 10));
+            const knownKeysSet = new Set((msg.knownKeys || []).map((k) => String(k).toUpperCase()));
+            const knownAsinsSet = new Set((msg.knownAsins || []).map((a) => String(a).toUpperCase()));
+
+            const sendProg = (text) => {
+              showKuOverlayBanner(text, 'rgba(15,23,42,0.95)');
+              try { chrome.runtime.sendMessage({ type: 'KU_FORWARD_PROGRESS', originTabId: msg.originTabId, text }); } catch (_) {}
+            };
+
+            const parseContainerItems = (rootEl) => {
+              const out = [];
+              const nodes = rootEl.querySelectorAll('div.item[id^="item-"]');
+              nodes.forEach((node) => {
+                const asin = (node.id || '').replace(/^item-/i, '').trim().toUpperCase();
+                if (!asin) return;
+                let title = '';
+                const hid = node.querySelector(`#itemTitle-${asin}`);
+                if (hid && hid.textContent) title = hid.textContent.replace(/\s+/g, ' ').trim();
+                if (!title) {
+                  const img = node.querySelector('a.kuCoverImageLink img[alt]');
+                  if (img) title = (img.getAttribute('alt') || '').replace(/,\s*\d+\s+of\s+\d+\s*$/i, '').replace(/\s+/g, ' ').trim();
+                }
+                if (!title) {
+                  const sp = node.querySelector('.a-size-base-plus.a-text-bold');
+                  if (sp) title = (sp.textContent || '').replace(/\s+/g, ' ').trim();
+                }
+                if (!title) return;
+                let author = 'Unknown Author';
+                const spans = node.querySelectorAll('.a-span5 span.a-size-base');
+                for (const s of spans) {
+                  const txt = (s.textContent || '').replace(/\s+/g, ' ').trim();
+                  if (/^by\s+/i.test(txt)) {
+                    author = txt.replace(/^by\s+/i, '').trim() || 'Unknown Author';
+                    break;
+                  }
+                }
+                const badgeImg = node.querySelector('img[alt*="Kindle+" i], img[src*="21I32Rj92SL"], img[src*="11zl3rerDjL"]');
+                const badgeSrc = badgeImg ? (badgeImg.getAttribute('src') || '') : '';
+                const hasAudiobook = /21I32Rj92SL/i.test(badgeSrc) || (badgeImg && badgeImg.naturalWidth > 70);
+                const col3 = node.querySelector('.desktopThirdColumn');
+                const col3Txt = col3 ? (col3.innerText || '') : (node.innerText || '');
+                const dm = col3Txt.match(/Borrowed\s+on:\s*([^\n\r]+)/i);
+                const borrowedOn = dm && dm[1] ? dm[1].trim() : '';
+                const isReturned = /\bReturned\b/i.test(col3Txt) && !node.querySelector(`#returnActionContainer-${asin}:not(.aok-hidden)`);
+                out.push({
+                  asin,
+                  title,
+                  author,
+                  has_audiobook: Boolean(hasAudiobook),
+                  borrowed_on: borrowedOn,
+                  status: isReturned ? 'Returned' : 'Current'
+                });
+              });
+              return out;
+            };
+
+            // Try to extract CSRF token from live page DOM / HTML for fast same-origin POST /kindle-dbs/hz/ajax/getLoans
+            let csrfToken = '';
+            const metaCsrf = document.querySelector('meta[name="anti-csrftoken-a2z"], input[name="anti-csrftoken-a2z"]');
+            if (metaCsrf) csrfToken = (metaCsrf.getAttribute('content') || metaCsrf.value || '').trim();
+            if (!csrfToken) {
+              const rawHtml = document.documentElement ? document.documentElement.innerHTML : '';
+              for (const pat of [
+                /anti-csrftoken-a2z["']?\s*[:=]\s*["']([^"']+)["']/i,
+                /["']x-csrftoken["']\s*[:=]\s*["']([^"']+)["']/i,
+                /&quot;csrfToken&quot;\s*:\s*&quot;([^&]+)&quot;/i,
+                /"csrfToken"\s*:\s*"([^"]+)"/i,
+                /csrfToken\s*[:=]\s*["']([^"']+)["']/i
+              ]) {
+                const m = rawHtml.match(pat);
+                if (m && m[1]) {
+                  csrfToken = m[1].trim();
+                  break;
+                }
+              }
+            }
+
+            const collected = [];
+            const seenKey = new Set();
+            let consecutiveKnown = 0;
+            let stoppedEarly = false;
+            let pagesFetched = 0;
+
+            const ingestBatch = (batch) => {
+              for (const it of batch) {
+                const keyUp = `${it.asin}|${it.borrowed_on}`.toUpperCase();
+                if (seenKey.has(keyUp)) continue;
+                seenKey.add(keyUp);
+                collected.push(it);
+                if (incremental && (knownKeysSet.has(keyUp) || (!it.borrowed_on && knownAsinsSet.has(it.asin)))) {
+                  consecutiveKnown += 1;
+                  if (consecutiveKnown >= stopAfterKnown) {
+                    stoppedEarly = true;
+                    return false;
+                  }
+                } else {
+                  consecutiveKnown = 0;
+                }
+              }
+              return true;
+            };
+
+            // Strategy A: Fast same-origin POST /kindle-dbs/hz/ajax/getLoans (from inside amazon.com!)
+            let apiWorked = false;
+            const maxPages = incremental ? 100 : 400;
+            const parser = new DOMParser();
+            for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+              const startIndex = pageIdx * 20;
+              const headers = {
+                'Content-Type': 'application/json',
+                'Accept': 'text/html, */*; q=0.01',
+                'X-Requested-With': 'XMLHttpRequest'
+              };
+              if (csrfToken) headers['x-csrftoken'] = csrfToken;
+
+              let r;
+              try {
+                r = await fetch('/kindle-dbs/hz/ajax/getLoans', {
+                  method: 'POST',
+                  headers,
+                  credentials: 'include',
+                  body: JSON.stringify({
+                    programChannelPairs: [{ programName: 'KINDLE_UNLIMITED', channelName: 'ALL_YOU_CAN_READ' }],
+                    includeActive: true,
+                    includeExpired: true,
+                    startIndex,
+                    sortField: 'DATE',
+                    sortDirection: 'DESCENDING',
+                    queryToken: null
+                  })
+                });
+              } catch (_) {
+                break;
+              }
+              if (!r || !r.ok) {
+                break;
+              }
+              const htmlChunk = await r.text();
+              const docChunk = parser.parseFromString(htmlChunk, 'text/html');
+              const batch = parseContainerItems(docChunk);
+              if (!batch.length) {
+                if (pageIdx > 0) apiWorked = true;
+                break;
+              }
+              apiWorked = true;
+              pagesFetched += 1;
+              const keepGoing = ingestBatch(batch);
+              const lastDate = batch[batch.length - 1] ? batch[batch.length - 1].borrowed_on : '';
+              if (pagesFetched === 1 || pagesFetched % 3 === 0 || !keepGoing) {
+                const audioCnt = collected.filter((x) => x.has_audiobook).length;
+                sendProg(`📚 KU Sweep (API): page ${pagesFetched} — ${collected.length.toLocaleString()} titles (${audioCnt.toLocaleString()} w/ audio)${lastDate ? ', down to ' + lastDate : ''}...`);
+              }
+              if (!keepGoing || batch.length < 20) break;
+              await new Promise((res) => setTimeout(res, 160));
+            }
+
+            // Strategy B: Fallback to real page infinite scrolling if API returned 400/403 (uses Amazon's own JS + token!)
+            if (!apiWorked) {
+              const scrollPass = async (passLabel) => {
+                sendProg(`📚 KU Sweep (${passLabel}): scrolling Kindle+ Central...`);
+                let prevDomCount = 0;
+                let stagnantRounds = 0;
+                for (let round = 0; round < 350; round++) {
+                  if (isAmazonCheckpointOrSignIn()) {
+                    return { checkpoint: true };
+                  }
+                  const domItems = parseContainerItems(document);
+                  const keepGoing = ingestBatch(domItems);
+                  pagesFetched = Math.max(pagesFetched, Math.ceil(domItems.length / 20));
+                  const audioCnt = collected.filter((x) => x.has_audiobook).length;
+                  const lastDate = domItems.length ? domItems[domItems.length - 1].borrowed_on : '';
+                  if (round === 0 || round % 3 === 0 || !keepGoing) {
+                    sendProg(`📚 KU Sweep (${passLabel}): ${collected.length.toLocaleString()} titles (${audioCnt.toLocaleString()} w/ audio)${lastDate ? ', at ' + lastDate : ''}...`);
+                  }
+                  if (!keepGoing) break;
+                  if (domItems.length === prevDomCount) {
+                    stagnantRounds += 1;
+                    if (stagnantRounds >= 7) break;
+                    // Gentle scroll nudge to re-trigger Amazon's IntersectionObserver
+                    window.scrollTo(0, Math.max(0, document.body.scrollHeight - 600));
+                    await new Promise((res) => setTimeout(res, 250));
+                  } else {
+                    stagnantRounds = 0;
+                    prevDomCount = domItems.length;
+                  }
+                  window.scrollTo(0, document.body.scrollHeight);
+                  await new Promise((res) => setTimeout(res, 1400));
+                }
+                return { checkpoint: false };
+              };
+
+              const p1 = await scrollPass('Newest-Oldest');
+              if (p1.checkpoint) {
+                sendResponse({ ok: false, checkpoint: true });
+                return;
+              }
+              // On Full Sweep, also flip Sort to "Borrow Date: Oldest-Newest" to capture older history if Amazon caps single-pass scroll
+              if (!incremental) {
+                window.scrollTo(0, 0);
+                await new Promise((res) => setTimeout(res, 500));
+                const sortSel = document.querySelector('select[aria-label*="sortLoans" i], #sortLoansDropdown, select[id*="sort" i]');
+                let switched = false;
+                if (sortSel && sortSel.options) {
+                  const oldOpt = Array.from(sortSel.options).find((o) => /oldest-newest/i.test(o.textContent || o.value || ''));
+                  if (oldOpt) {
+                    sortSel.value = oldOpt.value;
+                    sortSel.dispatchEvent(new Event('change', { bubbles: true }));
+                    switched = true;
+                  }
+                }
+                if (!switched) {
+                  const sortTrigger = Array.from(document.querySelectorAll('span.a-dropdown-prompt, span[data-action="a-dropdown-button"]'))
+                    .find((el) => /newest-oldest/i.test((el.innerText || '').trim()));
+                  if (sortTrigger) {
+                    sortTrigger.click();
+                    await new Promise((res) => setTimeout(res, 450));
+                    const oldLink = Array.from(document.querySelectorAll('a.a-dropdown-link, li.a-dropdown-item a'))
+                      .find((a) => /oldest-newest/i.test((a.innerText || '').trim()) && a.offsetParent !== null);
+                    if (oldLink) {
+                      oldLink.click();
+                      switched = true;
+                    }
+                  }
+                }
+                if (switched) {
+                  await new Promise((res) => setTimeout(res, 2200));
+                  const p2 = await scrollPass('Oldest-Newest');
+                  if (p2.checkpoint) {
+                    sendResponse({ ok: false, checkpoint: true });
+                    return;
+                  }
+                }
+              }
+            }
+
+            const finalAudio = collected.filter((x) => x.has_audiobook).length;
+            showKuOverlayBanner(`✅ Captured ${collected.length.toLocaleString()} KU titles (${finalAudio.toLocaleString()} w/ audio) — saving to MyLibrary...`, 'rgba(21,128,61,0.95)');
+            sendResponse({
+              ok: true,
+              items: collected,
+              pagesFetched,
+              stoppedEarly,
+              usedApi: apiWorked
+            });
+          } catch (err) {
+            sendResponse({ ok: false, error: err ? err.message : 'KU sweep error on page' });
+          }
+        })();
+        return true;
+      }
+
+      if (msg.type === 'EXEC_RETURN_ALL_KU_ON_PAGE') {
+        (async () => {
+          try {
+            if (isAmazonCheckpointOrSignIn()) {
+              showKuOverlayBanner('⏸ MyLibrary KU Return paused — please clear Amazon verification; it will resume automatically.', 'rgba(180,83,9,0.96)');
+              sendResponse({ ok: false, checkpoint: true });
+              return;
+            }
+            // Switch Loan State dropdown to "Current" (supports both native <select> and Amazon AUI dropdown)
+            const stateSel = document.querySelector('select[aria-label*="Loan State" i], #loanStateDropdown, select[name*="loanState" i], select[id*="loanState" i]');
+            if (stateSel && stateSel.options) {
+              const curOpt = Array.from(stateSel.options).find((o) => /current|active/i.test(o.textContent || o.value || ''));
+              if (curOpt && stateSel.value !== curOpt.value) {
+                stateSel.value = curOpt.value;
+                stateSel.dispatchEvent(new Event('change', { bubbles: true }));
+                await new Promise((r) => setTimeout(r, 1800));
+              }
+            }
+            // Also try Amazon's AUI dropdown trigger if no visible Return buttons yet
+            if (!document.querySelector('div[id^="returnActionContainer-"]')) {
+              const auiTrigger = Array.from(document.querySelectorAll('span.a-dropdown-prompt, span[data-action="a-dropdown-button"]'))
+                .find((el) => /^(all|returned)$/i.test((el.innerText || '').trim()));
+              if (auiTrigger) {
+                auiTrigger.click();
+                await new Promise((r) => setTimeout(r, 450));
+                const curLink = Array.from(document.querySelectorAll('a.a-dropdown-link, li.a-dropdown-item a'))
+                  .find((a) => /^current$/i.test((a.innerText || '').trim()) && a.offsetParent !== null);
+                if (curLink) {
+                  curLink.click();
+                  await new Promise((r) => setTimeout(r, 2000));
+                }
+              }
+            }
+
+            const returnedAsins = [];
+            const failedAsins = [];
+            // Repeatedly find visible Return buttons on the page (up to 40 safety cap)
+            for (let pass = 0; pass < 40; pass++) {
+              if (isAmazonCheckpointOrSignIn()) {
+                showKuOverlayBanner('⏸ MyLibrary KU Return paused — please clear Amazon verification; it will resume automatically.', 'rgba(180,83,9,0.96)');
+                sendResponse({ ok: false, checkpoint: true, returnedAsins, failedAsins });
+                return;
+              }
+              const containers = Array.from(document.querySelectorAll('div[id^="returnActionContainer-"]')).filter((c) => {
+                if (c.classList.contains('aok-hidden')) return false;
+                const st = window.getComputedStyle(c);
+                return st && st.display !== 'none' && st.visibility !== 'hidden' && c.offsetParent !== null;
+              });
+              if (!containers.length) break;
+
+              let clickedAny = false;
+              for (const box of containers) {
+                const asin = (box.id || '').replace(/^returnActionContainer-/i, '').trim().toUpperCase();
+                const btn = box.querySelector(`#returnButton-${asin} input.a-button-input, #returnButton-${asin}, input[type="submit"]`);
+                if (!btn || btn.offsetParent === null) continue;
+                showKuOverlayBanner(`↩ Returning Kindle+ title ${asin} (${returnedAsins.length + 1} returned)...`);
+                btn.click();
+                clickedAny = true;
+
+                // Wait up to 8s for #successMessage-ASIN to appear or container to hide
+                const succEl = document.getElementById(`successMessage-${asin}`);
+                let confirmed = false;
+                for (let w = 0; w < 24; w++) {
+                  await new Promise((r) => setTimeout(r, 330));
+                  if (succEl && !succEl.classList.contains('aok-hidden')) {
+                    confirmed = true;
+                    break;
+                  }
+                  if (box.classList.contains('aok-hidden') || box.offsetParent === null) {
+                    confirmed = true;
+                    break;
+                  }
+                }
+                if (confirmed) {
+                  returnedAsins.push(asin);
+                } else {
+                  failedAsins.push(asin);
+                }
+                await new Promise((r) => setTimeout(r, 650));
+              }
+              if (!clickedAny) break;
+              await new Promise((r) => setTimeout(r, 700));
+            }
+
+            showKuOverlayBanner(`✅ Returned ${returnedAsins.length} active Kindle+ title(s).`, 'rgba(21,128,61,0.95)');
+            sendResponse({ ok: true, returnedAsins, failedAsins, returnedCount: returnedAsins.length });
+          } catch (err) {
+            sendResponse({ ok: false, error: err ? err.message : 'Return failed' });
+          }
+        })();
+        return true;
+      }
+
+      if (msg.type === 'EXEC_BORROW_KU_PRODUCT_ON_PAGE') {
+        (async () => {
+          try {
+            const labelPrefix = msg.progressLabel ? `[${msg.progressLabel}] ` : '';
+            if (isAmazonCheckpointOrSignIn()) {
+              showKuOverlayBanner(`⏸ ${labelPrefix}Amazon verification required — please check "I am human" & Continue; MyLibrary will resume automatically.`, 'rgba(180,83,9,0.96)');
+              sendResponse({ ok: true, status: 'checkpoint' });
+              return;
+            }
+            const hrefLow = (location.href || '').toLowerCase();
+            const bodyTxt = document.body ? (document.body.innerText || '') : '';
+
+            if (hrefLow.includes('thankyoupage') && hrefLow.includes('kindle_unlimited')) {
+              showKuOverlayBanner(`✅ ${labelPrefix}Confirmed borrowed via Kindle+!`, 'rgba(21,128,61,0.95)');
+              sendResponse({ ok: true, status: 'confirmed' });
+              return;
+            }
+            if (/return title to continue|maximum number of titles you can borrow/i.test(bodyTxt)) {
+              showKuOverlayBanner(`⚠️ ${labelPrefix}Kindle+ 20-title borrow limit reached! Stopped safely.`, 'rgba(180,83,9,0.96)');
+              sendResponse({ ok: true, status: 'limit_reached' });
+              return;
+            }
+
+            // Strictly find ONLY a free $0.00 Kindle Unlimited / Kindle+ borrow button (NEVER any Buy/paid button!)
+            const forbiddenRe = /\b(buy|purchase|1-click|order|cart|credit|pay|subscribe|trial|join)\b|\$[1-9]\d*/i;
+            const allowedLabelRe = /^(add to library|read and listen for free|read for free|borrow for free)(\s*\(\$0\.00\))?$/i;
+
+            const getBtnLabel = (el) => {
+              // On Amazon AUI buttons (<span class="a-button-inner"><input class="a-button-input"><span class="a-button-text">Add to library</span></span>),
+              // always prefer the visible .a-button-text sibling or aria-labelledby target before input.value (which defaults to "Submit").
+              const ann = el.parentElement && el.parentElement.querySelector('.a-button-text');
+              if (ann && ann.innerText && ann.innerText.trim()) {
+                return ann.innerText.replace(/\s+/g, ' ').trim();
+              }
+              const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+              if (labelledBy) {
+                const txt = labelledBy.split(/\s+/).map((id) => {
+                  const n = document.getElementById(id);
+                  return n ? (n.innerText || n.textContent || '').trim() : '';
+                }).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+                if (txt) return txt;
+              }
+              const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+              if (aria) return aria;
+              const inner = (el.innerText || '').replace(/\s+/g, ' ').trim();
+              if (inner) return inner;
+              const val = (el.value || '').replace(/\s+/g, ' ').trim();
+              return (val && val.toLowerCase() !== 'submit') ? val : '';
+            };
+
+            const isVisible = (el) => {
+              if (!el) return false;
+              const st = window.getComputedStyle(el);
+              if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+              const rect = el.getBoundingClientRect();
+              return (rect.width > 0 && rect.height > 0) || el.offsetParent !== null;
+            };
+
+            const hasKuContext = (el) => {
+              let node = el;
+              for (let depth = 0; depth < 7 && node; depth++) {
+                const txt = (node.innerText || '').toLowerCase();
+                if (
+                  txt.includes('kindle unlimited') ||
+                  txt.includes('kindle+') ||
+                  txt.includes('included with your membership') ||
+                  txt.includes('read and listen for free') ||
+                  txt.includes('$0.00') ||
+                  node.querySelector('img[src*="21I32Rj92SL"], img[src*="11zl3rerDjL"], img[alt*="Kindle+"]')
+                ) {
+                  return true;
+                }
+                node = node.parentElement;
+              }
+              return false;
+            };
+
+            let targetBtn = null;
+            let targetLabel = '';
+
+            // 1. Check explicit Amazon borrow button IDs/names first
+            const prioritySelectors = [
+              '#borrow-button',
+              '#borrow-button input[type="submit"]',
+              'input[name="submit.borrow"]',
+              '#ku-borrow-button',
+              '#kindle-unlimited-borrow-button'
+            ];
+            for (const sel of prioritySelectors) {
+              const cand = document.querySelector(sel);
+              if (!cand || !isVisible(cand)) continue;
+              const lbl = getBtnLabel(cand);
+              if (forbiddenRe.test(lbl)) continue;
+              if (allowedLabelRe.test(lbl) || hasKuContext(cand)) {
+                targetBtn = cand;
+                targetLabel = lbl || 'Add to library';
+                break;
+              }
+            }
+
+            // 2. Fallback scan of visible buttons matching exact free KU borrow text + KU container context
+            if (!targetBtn) {
+              const allCands = Array.from(document.querySelectorAll('input[type="submit"], button, a.a-button-text, span.a-button-inner input'));
+              for (const cand of allCands) {
+                if (!isVisible(cand)) continue;
+                const lbl = getBtnLabel(cand);
+                if (!lbl || forbiddenRe.test(lbl)) continue;
+                if (allowedLabelRe.test(lbl) && hasKuContext(cand)) {
+                  targetBtn = cand;
+                  targetLabel = lbl;
+                  break;
+                }
+              }
+            }
+
+            if (!targetBtn) {
+              if (/read now|already in your kindle library|you have borrowed this title/i.test(bodyTxt)) {
+                showKuOverlayBanner(`ℹ️ ${labelPrefix}Already in your Kindle library — skipping.`, 'rgba(30,64,175,0.95)');
+                sendResponse({ ok: true, status: 'already_borrowed' });
+                return;
+              }
+              showKuOverlayBanner(`⏭ ${labelPrefix}Not available for free Kindle+ borrow — skipping safely.`, 'rgba(71,85,105,0.95)');
+              sendResponse({ ok: true, status: 'not_in_ku' });
+              return;
+            }
+
+            showKuOverlayBanner(`📥 ${labelPrefix}Borrowing for free (${targetLabel})...`, 'rgba(15,23,42,0.95)');
+            targetBtn.click();
+
+            // Briefly check if an inline borrow-limit modal pops up without page navigation
+            await new Promise((r) => setTimeout(r, 1400));
+            const afterTxt = document.body ? (document.body.innerText || '') : '';
+            if (/return title to continue|maximum number of titles you can borrow/i.test(afterTxt)) {
+              showKuOverlayBanner(`⚠️ ${labelPrefix}Kindle+ 20-title borrow limit reached! Stopped safely.`, 'rgba(180,83,9,0.96)');
+              sendResponse({ ok: true, status: 'limit_reached' });
+              return;
+            }
+            sendResponse({ ok: true, status: 'clicked', buttonText: targetLabel });
+          } catch (err) {
+            sendResponse({ ok: false, status: 'error', error: err ? err.message : 'Borrow step error' });
+          }
+        })();
+        return true;
+      }
+
+      return false;
+    });
   }
 
   if (document.readyState === 'loading') {

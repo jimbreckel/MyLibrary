@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MyLibrary — Book Sites, Wishlist & Anna's Archive Checker",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Checks Amazon Wishlists & Book Pages, Barnes & Noble, Springer, Packt, Simon & Schuster, Pearson, McGraw-Hill, Cengage, Wiley, Manning, plus Packt & Springer Owned Title Sync against MyLibrary & Anna's Archive.",
   "icons": {
     "16": "icons/icon16.png",

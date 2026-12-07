@@ -6690,15 +6690,45 @@ const initCatalogSearch = () => {
         return true;
     }
 
+    const AUTO_LOOP_NAV_LEASE_KEY = 'mylibrary_autoloop_nav_lease';
+
     function fetchNextAutoLoopPageOrNavigate(targetUrl, retryAttempt = 1) {
         if (!isAutoLoopEnrichEnabled()) return;
+        const pageBtns = document.querySelectorAll('.btn-enrich-page');
+
+        // Cross-tab stagger lease: avoid multiple Auto-Loop tabs slamming heavy
+        // needs_enriching queries into Postgres at the exact same instant.
+        try {
+            const nowMs = Date.now();
+            const leaseRaw = localStorage.getItem(AUTO_LOOP_NAV_LEASE_KEY);
+            if (leaseRaw) {
+                const lease = JSON.parse(leaseRaw);
+                if (lease && lease.exp && lease.exp > nowMs && lease.tab && lease.tab !== window.name) {
+                    const waitMs = Math.min(8000, Math.max(1500, lease.exp - nowMs));
+                    pageBtns.forEach(b => {
+                        b.style.display = 'inline-flex';
+                        b.disabled = true;
+                        b.innerHTML = `<i class="fa-solid fa-clock"></i> Auto-Loop: Waiting for other tab (${Math.ceil(waitMs / 1000)}s)...`;
+                    });
+                    autoLoopReloadTimer = window.mylibrarySetBgTimeout(() => {
+                        autoLoopReloadTimer = null;
+                        fetchNextAutoLoopPageOrNavigate(targetUrl, retryAttempt);
+                    }, waitMs);
+                    return;
+                }
+            }
+            if (!window.name) window.name = 'mltab_' + Math.random().toString(36).slice(2, 10);
+            localStorage.setItem(AUTO_LOOP_NAV_LEASE_KEY, JSON.stringify({ tab: window.name, exp: nowMs + 15000 }));
+        } catch (_) { }
+
         autoLoopNavInProgress = true;
         lastAutoLoopProgressAt = Date.now();
-        const pageBtns = document.querySelectorAll('.btn-enrich-page');
         const navAbort = new AbortController();
+        // 95s > Gunicorn 90s timeout so the browser does not prematurely abort (HTTP 499)
+        // and leave orphan Postgres queries piling up on retry.
         const navTimeoutId = window.mylibrarySetBgTimeout(() => {
             try { navAbort.abort(); } catch (_) { }
-        }, 30000);
+        }, 95000);
 
         let fetchUrl = targetUrl;
         try {
@@ -6706,6 +6736,18 @@ const initCatalogSearch = () => {
             u.searchParams.set('v', String(Date.now()));
             fetchUrl = u.toString();
         } catch (_) { }
+
+        const releaseNavLease = () => {
+            try {
+                const leaseRaw = localStorage.getItem(AUTO_LOOP_NAV_LEASE_KEY);
+                if (leaseRaw) {
+                    const lease = JSON.parse(leaseRaw);
+                    if (lease && lease.tab === window.name) {
+                        localStorage.removeItem(AUTO_LOOP_NAV_LEASE_KEY);
+                    }
+                }
+            } catch (_) { }
+        };
 
         fetch(fetchUrl, {
             method: 'GET',
@@ -6715,6 +6757,7 @@ const initCatalogSearch = () => {
         })
             .then(async resp => {
                 window.mylibraryClearBgTimeout(navTimeoutId);
+                releaseNavLease();
                 if (!resp.ok) {
                     throw new Error(`HTTP ${resp.status}`);
                 }
@@ -6728,13 +6771,19 @@ const initCatalogSearch = () => {
             })
             .catch(err => {
                 window.mylibraryClearBgTimeout(navTimeoutId);
+                releaseNavLease();
                 autoLoopNavInProgress = false;
                 if (!isAutoLoopEnrichEnabled()) return;
-                const delayMs = Math.min(12000, retryAttempt * 3000);
+                if (retryAttempt >= 8) {
+                    stopAutoLoopWithZeroMessage(`Auto-Loop paused after ${retryAttempt} errors (${err.message || 'busy'})`);
+                    return;
+                }
+                const baseDelay = Math.min(90000, retryAttempt * 15000);
+                const delayMs = document.hidden ? Math.max(baseDelay, 30000) : baseDelay;
                 pageBtns.forEach(b => {
                     b.style.display = 'inline-flex';
                     b.disabled = true;
-                    b.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Server busy (${err.message || '502'}) — retrying in ${Math.round(delayMs / 1000)}s...`;
+                    b.innerHTML = `<i class="fa-solid fa-arrows-rotate fa-spin"></i> Server busy (${err.message || '502'}) — retrying in ${Math.round(delayMs / 1000)}s (${retryAttempt}/8)...`;
                 });
                 autoLoopReloadTimer = window.mylibrarySetBgTimeout(() => {
                     autoLoopReloadTimer = null;

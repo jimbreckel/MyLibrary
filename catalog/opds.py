@@ -474,24 +474,68 @@ def _get_virtual_folders_epoch_mtime() -> float:
     return 0.0
 
 
+_VIRTUAL_FOLDERS_LOCK_FILE = Path('/tmp/mylibrary_virtual_folders_rebuild.lock')
+_VIRTUAL_FOLDERS_MIN_REBUILD_SEC = 180.0
+
+
+def _get_virtual_folders_disk_mtime() -> float:
+    for p in _get_virtual_folders_disk_paths():
+        try:
+            if p.exists() and p.stat().st_size > 10:
+                return p.stat().st_mtime
+        except Exception:
+            continue
+    return 0.0
+
+
 def invalidate_virtual_folders_cache() -> None:
-    """Mark virtual folder and periodical series caches for background refresh across all Gunicorn workers."""
-    _VIRTUAL_FOLDERS_CACHE['expires_at'] = 0.0
+    """Mark virtual folder and periodical series caches dirty without storming Postgres on every enriched book."""
     _VIRTUAL_FOLDERS_CACHE['series_by_folder'] = {}
+    now_wall = time.time()
+    # Rate-limit epoch file touches so batch/auto-loop enrichment doesn't trigger
+    # back-to-back 7-second full-table scans across Gunicorn workers.
     try:
-        _VIRTUAL_FOLDERS_EPOCH_FILE.write_text(str(time.time()), encoding='utf-8')
-        _VIRTUAL_FOLDERS_CACHE['epoch_mtime'] = _get_virtual_folders_epoch_mtime()
+        ep_mtime = _get_virtual_folders_epoch_mtime()
+        if (now_wall - ep_mtime) >= 60.0:
+            _VIRTUAL_FOLDERS_EPOCH_FILE.write_text(str(now_wall), encoding='utf-8')
+            _VIRTUAL_FOLDERS_CACHE['epoch_mtime'] = _get_virtual_folders_epoch_mtime()
     except Exception:
         pass
-    if _VIRTUAL_FOLDERS_CACHE.get('folders_public') and not _VIRTUAL_FOLDERS_CACHE.get('_refreshing'):
+    # Only kick off a background rebuild if our disk cache is at least 3 minutes old.
+    disk_age = now_wall - _get_virtual_folders_disk_mtime()
+    if (
+        _VIRTUAL_FOLDERS_CACHE.get('folders_public')
+        and not _VIRTUAL_FOLDERS_CACHE.get('_refreshing')
+        and disk_age >= _VIRTUAL_FOLDERS_MIN_REBUILD_SEC
+    ):
         _VIRTUAL_FOLDERS_CACHE['_refreshing'] = True
         _VIRTUAL_FOLDERS_CACHE['expires_at'] = time.monotonic() + 600.0
         import threading
         threading.Thread(target=_rebuild_virtual_folders_cache, daemon=True).start()
 
 
-def _rebuild_virtual_folders_cache() -> None:
+def _rebuild_virtual_folders_cache(force: bool = False) -> None:
+    lock_fp = None
     try:
+        # Cross-worker non-blocking lock so only ONE Gunicorn worker runs the
+        # 1M-row folder aggregation at a time.
+        try:
+            import fcntl as _fcntl
+            lock_fp = open(_VIRTUAL_FOLDERS_LOCK_FILE, 'w')
+            _fcntl.flock(lock_fp.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except BlockingIOError:
+            _load_virtual_folders_from_disk()
+            return
+        except Exception:
+            pass
+
+        # If another worker already refreshed the disk cache within the cooldown window, reuse it (<1ms).
+        if not force:
+            disk_age = time.time() - _get_virtual_folders_disk_mtime()
+            if disk_age < _VIRTUAL_FOLDERS_MIN_REBUILD_SEC and _load_virtual_folders_from_disk():
+                _VIRTUAL_FOLDERS_CACHE['epoch_mtime'] = _get_virtual_folders_epoch_mtime()
+                return
+
         from django.db import connection
         counts_map: Dict[str, int] = {}
         try:
@@ -542,37 +586,48 @@ def _rebuild_virtual_folders_cache() -> None:
         _save_virtual_folders_to_disk(folders_all, folders_public)
     finally:
         _VIRTUAL_FOLDERS_CACHE['_refreshing'] = False
+        if lock_fp is not None:
+            try:
+                import fcntl as _fcntl
+                _fcntl.flock(lock_fp.fileno(), _fcntl.LOCK_UN)
+                lock_fp.close()
+            except Exception:
+                pass
 
 
 def get_virtual_folders_summary(vx_unlocked: bool = False) -> List[Tuple[str, int]]:
     """
     Return `[(folder_name, item_count), ...]` computed purely virtually via the PostgreSQL
     `catalog_top_folder(file_path)` functional index (`idx_filelocation_top_folder`),
-    with disk caching and stale-while-revalidate background refresh so page loads never block.
+    with disk caching and cross-worker cooldown so page loads never block or stampede.
     Strictly omits `'Archive-X'` unless `vx_unlocked=True`.
     """
     now = time.monotonic()
-    if not _VIRTUAL_FOLDERS_CACHE.get('folders_public'):
+    disk_mtime = _get_virtual_folders_disk_mtime()
+    if (not _VIRTUAL_FOLDERS_CACHE.get('folders_public')) or (disk_mtime > (_VIRTUAL_FOLDERS_CACHE.get('disk_mtime') or 0.0)):
         _load_virtual_folders_from_disk()
 
     ep_mtime = _get_virtual_folders_epoch_mtime()
     if ep_mtime != _VIRTUAL_FOLDERS_CACHE.get('epoch_mtime', 0.0):
-        _VIRTUAL_FOLDERS_CACHE['expires_at'] = 0.0
         _VIRTUAL_FOLDERS_CACHE['series_by_folder'] = {}
         _VIRTUAL_FOLDERS_CACHE['epoch_mtime'] = ep_mtime
+        if (time.time() - disk_mtime) >= _VIRTUAL_FOLDERS_MIN_REBUILD_SEC:
+            _VIRTUAL_FOLDERS_CACHE['expires_at'] = 0.0
 
     if _VIRTUAL_FOLDERS_CACHE['folders_public'] and now < _VIRTUAL_FOLDERS_CACHE['expires_at']:
         return list(_VIRTUAL_FOLDERS_CACHE['folders_all'] if vx_unlocked else _VIRTUAL_FOLDERS_CACHE['folders_public'])
 
     if _VIRTUAL_FOLDERS_CACHE['folders_public']:
-        if not _VIRTUAL_FOLDERS_CACHE.get('_refreshing'):
+        if not _VIRTUAL_FOLDERS_CACHE.get('_refreshing') and (time.time() - disk_mtime) >= _VIRTUAL_FOLDERS_MIN_REBUILD_SEC:
             _VIRTUAL_FOLDERS_CACHE['_refreshing'] = True
             _VIRTUAL_FOLDERS_CACHE['expires_at'] = now + 600.0
             import threading
             threading.Thread(target=_rebuild_virtual_folders_cache, daemon=True).start()
+        else:
+            _VIRTUAL_FOLDERS_CACHE['expires_at'] = now + 60.0
         return list(_VIRTUAL_FOLDERS_CACHE['folders_all'] if vx_unlocked else _VIRTUAL_FOLDERS_CACHE['folders_public'])
 
-    _rebuild_virtual_folders_cache()
+    _rebuild_virtual_folders_cache(force=True)
     return list(_VIRTUAL_FOLDERS_CACHE['folders_all'] if vx_unlocked else _VIRTUAL_FOLDERS_CACHE['folders_public'])
 
 
@@ -3759,7 +3814,8 @@ def merge_duplicate_catalog_items_for_item(
             return merged_ids
 
         item_files = list(item.files.all())
-        existing_paths = {f.file_path for f in item_files if f.file_path}
+        existing_by_path = {f.file_path: f for f in item_files if f.file_path}
+        existing_paths = set(existing_by_path.keys())
 
         for other in dups:
             other_disp, _, other_base, other_ed = _canonical_work_title_info(other.title or '')
@@ -3815,12 +3871,20 @@ def merge_duplicate_catalog_items_for_item(
                 item_updated = True
             for f_loc in other_files:
                 if f_loc.file_path and f_loc.file_path in existing_paths:
+                    surv_loc = existing_by_path.get(f_loc.file_path)
+                    dup_eff = f_loc.last_added_at or f_loc.file_modified_at
+                    if surv_loc is not None and dup_eff is not None:
+                        surv_eff = surv_loc.last_added_at or surv_loc.file_modified_at
+                        if surv_eff is None or dup_eff > surv_eff:
+                            surv_loc.last_added_at = dup_eff
+                            surv_loc.save(update_fields=['last_added_at'])
                     f_loc.delete()
                 else:
                     f_loc.catalog_item = item
                     f_loc.save(update_fields=['catalog_item'])
                     if f_loc.file_path:
                         existing_paths.add(f_loc.file_path)
+                        existing_by_path[f_loc.file_path] = f_loc
             if not skip_disk_cover and (
                 not getattr(item, 'cover_thumbnail', None)
                 or classify_cover_image(item.cover_thumbnail) in ('missing', 'text_only', 'generic')
@@ -5900,13 +5964,56 @@ def sync_tobooks_drop_folder(run_async: bool = False) -> Dict[str, Any]:
                     dest_path: Path = org_res['target_path']
                     new_db_path: str = org_res['db_path']
                     meta: Dict[str, Any] = org_res.get('meta') or {}
-                    try:
-                        os.utime(dest_path, None)
-                    except Exception:
-                        pass
+                    now_dt = datetime.datetime.now(datetime.timezone.utc)
+                    existing_loc = (
+                        FileLocation.objects.select_related('catalog_item')
+                        .filter(file_path=new_db_path)
+                        .exclude(id=loc.id)
+                        .first()
+                    )
+                    is_dup_add = bool(org_res.get('deduped_existing')) or (existing_loc is not None)
+
+                    if is_dup_add and existing_loc is not None:
+                        # Duplicate add: preserve existing file_modified_at on disk and in DB,
+                        # and record this duplicate add only in last_added_at so Recently Added reflects it.
+                        existing_loc.last_added_at = now_dt
+                        existing_loc.save(update_fields=['last_added_at'])
+                        try:
+                            temp_item = loc.catalog_item
+                            loc.delete()
+                            if (
+                                temp_item
+                                and temp_item.id != existing_loc.catalog_item_id
+                                and not temp_item.files.exists()
+                            ):
+                                temp_item.delete()
+                        except Exception:
+                            pass
+                        db_p = _get_scanner_db_path()
+                        if is_postgres_scanner_enabled() or db_p.exists():
+                            try:
+                                conn = connect_scanner_db(db_p, timeout=10.0)
+                                conn.execute("DELETE FROM processed_files WHERE file_path = ?", (old_tobooks_db_path,))
+                                conn.execute("DELETE FROM file_states WHERE filepath = ?", (old_tobooks_db_path,))
+                                conn.commit()
+                                conn.close()
+                            except Exception:
+                                pass
+                        processed_count += 1
+                        continue
+
+                    if not is_dup_add:
+                        try:
+                            os.utime(dest_path, None)
+                        except Exception:
+                            pass
                     stat = dest_path.stat()
                     fsize = stat.st_size
-                    mtime_dt = datetime.datetime.now(datetime.timezone.utc)
+                    mtime_dt = (
+                        datetime.datetime.fromtimestamp(stat.st_mtime, tz=datetime.timezone.utc)
+                        if is_dup_add
+                        else now_dt
+                    )
                     ext_fmt = dest_path.suffix.lstrip('.').upper()[:16] or 'EPUB'
                     fhash = hashlib.sha256(f"{new_db_path}:{fsize}:{stat.st_mtime}".encode('utf-8')).hexdigest()
 
@@ -5916,6 +6023,8 @@ def sync_tobooks_drop_folder(run_async: bool = False) -> Dict[str, Any]:
                     loc.file_format = ext_fmt
                     loc.file_created_at = mtime_dt
                     loc.file_modified_at = mtime_dt
+                    if is_dup_add:
+                        loc.last_added_at = now_dt
                     loc.library_name = 'NAS Books'
                     loc.library_path = '/books'
                     loc.save()
@@ -5972,7 +6081,7 @@ def sync_tobooks_drop_folder(run_async: bool = False) -> Dict[str, Any]:
                                 conn.execute(
                                     """
                                     INSERT INTO processed_files (
-                                        file_path, file_name, file_ext, file_size, file_mtime, file_sha256,
+                                        file_path, file_name, file_ext, file_size, mtime, file_sha256,
                                         status, isbn, title, author, match_confidence, updated_metadata_json, updated_at
                                     ) VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, ?, 1.0, ?, ?)
                                     ON CONFLICT(file_path) DO UPDATE SET
@@ -6359,11 +6468,32 @@ def move_file_location_to_tobooks(
         except Exception:
             pass
 
-    file_loc.file_path = new_db_path
-    file_loc.file_name = dest_file.name
-    file_loc.library_name = 'NAS Books'
-    file_loc.library_path = '/books'
-    file_loc.save(update_fields=['file_path', 'file_name', 'library_name', 'library_path'])
+    existing_target_loc = (
+        FileLocation.objects.select_related('catalog_item')
+        .filter(file_path=new_db_path)
+        .exclude(id=file_loc.id)
+        .first()
+    )
+    if existing_target_loc is not None:
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        existing_target_loc.last_added_at = now_dt
+        existing_target_loc.save(update_fields=['last_added_at'])
+        try:
+            old_item = file_loc.catalog_item
+            file_loc.delete()
+            if old_item and old_item.id != existing_target_loc.catalog_item_id and not old_item.files.exists():
+                old_item.delete()
+        except Exception:
+            pass
+        file_loc = existing_target_loc
+        item = existing_target_loc.catalog_item
+        _RECENTLY_ADDED_BOOKS_CACHE['expires_at'] = 0.0
+    else:
+        file_loc.file_path = new_db_path
+        file_loc.file_name = dest_file.name
+        file_loc.library_name = 'NAS Books'
+        file_loc.library_path = '/books'
+        file_loc.save(update_fields=['file_path', 'file_name', 'library_name', 'library_path'])
     invalidate_virtual_folders_cache()
 
     if item:
@@ -6639,7 +6769,7 @@ def enrich_periodical_file_location_on_demand(
             conn.execute(
                 """
                 INSERT INTO processed_files (
-                    file_path, file_name, file_ext, file_size, file_mtime, file_sha256,
+                    file_path, file_name, file_ext, file_size, mtime, file_sha256,
                     status, isbn, title, author, match_confidence, updated_metadata_json, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS', '', ?, ?, 1.0, ?, ?)
                 ON CONFLICT(file_path) DO UPDATE SET
@@ -7230,10 +7360,11 @@ def enrich_file_location_on_demand(
     ]
     aggregator = MetadataAggregator(providers=providers)
     _gm_alias_map = {
-        'gemini-3.5-flash-lite': 'gemini-2.5-flash-lite',
-        'gemini-3.8-flash': 'gemini-2.5-flash',
+        'gemini-2.5-flash-lite': 'gemini-3.5-flash-lite',
+        'gemini-2.5-flash': 'gemini-3.5-flash',
+        'gemini-3.8-flash': 'gemini-3.5-flash',
     }
-    _raw_gm_model = (epubmeta_cfg.get('gemini_model') or os.environ.get('GEMINI_MODEL') or 'gemini-2.5-flash-lite').strip()
+    _raw_gm_model = (epubmeta_cfg.get('gemini_model') or os.environ.get('GEMINI_MODEL') or 'gemini-3.5-flash-lite').strip()
     gemini_model = _gm_alias_map.get(_raw_gm_model.lower(), _raw_gm_model)
     ai = GeminiBookExtractor(
         api_key=gemini_key,
@@ -11851,8 +11982,19 @@ def generate_ai_description_from_content(
         db_path = _get_scanner_db_path()
         if db_path:
             tracker = StateTracker(db_path)
-        max_daily_cost = None if bypass_daily_budget else epubmeta_cfg.get('max_daily_cost_usd')
-        if not bypass_daily_budget and max_daily_cost is not None and tracker and hasattr(tracker, 'get_daily_ai_usage'):
+        _budget_paused = False
+        _bypass_until_raw = str(epubmeta_cfg.get('daily_cost_bypass_until') or os.environ.get('GEMINI_BYPASS_UNTIL') or '').strip()
+        if _bypass_until_raw:
+            try:
+                _b_dt = datetime.datetime.fromisoformat(_bypass_until_raw.replace('Z', '+00:00'))
+                if _b_dt.tzinfo is None:
+                    _b_dt = _b_dt.replace(tzinfo=datetime.timezone.utc)
+                _budget_paused = datetime.datetime.now(datetime.timezone.utc) < _b_dt.astimezone(datetime.timezone.utc)
+            except Exception:
+                _budget_paused = False
+        eff_bypass_budget = bool(bypass_daily_budget) or _budget_paused
+        max_daily_cost = None if eff_bypass_budget else epubmeta_cfg.get('max_daily_cost_usd')
+        if not eff_bypass_budget and max_daily_cost is not None and tracker and hasattr(tracker, 'get_daily_ai_usage'):
             try:
                 _u_today = tracker.get_daily_ai_usage() or {}
                 _spent_today = float(_u_today.get('estimated_cost_usd') or 0.0)
@@ -11866,17 +12008,17 @@ def generate_ai_description_from_content(
                 extractor = GeminiBookExtractor(
                     api_key=gemini_key,
                     model=gemini_model,
-                    raise_on_quota=(not bypass_daily_budget),
+                    raise_on_quota=(not eff_bypass_budget),
                     state_tracker=tracker,
                     max_daily_cost_usd=max_daily_cost,
                     batch_mode=False,
-                    bypass_daily_budget=bypass_daily_budget,
+                    bypass_daily_budget=eff_bypass_budget,
                 )
             except TypeError:
                 extractor = GeminiBookExtractor(
                     api_key=gemini_key,
                     model=gemini_model,
-                    raise_on_quota=(not bypass_daily_budget),
+                    raise_on_quota=(not eff_bypass_budget),
                     state_tracker=tracker,
                     max_daily_cost_usd=max_daily_cost,
                     batch_mode=False,
@@ -11970,7 +12112,7 @@ def generate_ai_description_from_content(
                 })
             seen_models = []
             _rest_backoffs = (2.0, 5.0, 10.0)
-            for cand_m in (gemini_model, 'gemini-2.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-2.5-flash'):
+            for cand_m in (gemini_model, 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.5-flash'):
                 if not cand_m or cand_m in seen_models:
                     continue
                 seen_models.append(cand_m)
@@ -19416,16 +19558,28 @@ def ingest_tobooks_now(sync_db: bool = True) -> Dict[str, Any]:
 
                 existing_loc = FileLocation.objects.select_related('catalog_item').filter(file_path=db_path).first()
                 now_dt = datetime.datetime.now(datetime.timezone.utc)
-                try:
-                    os.utime(dest_p, None)
-                except Exception:
-                    pass
+                is_dup_add = bool(r.get('deduped_existing')) or (existing_loc is not None)
+                if not is_dup_add:
+                    try:
+                        os.utime(dest_p, None)
+                    except Exception:
+                        pass
                 if existing_loc:
+                    # Duplicate add: keep real file_modified_at intact and record duplicate add in last_added_at.
                     ci = existing_loc.catalog_item
-                    existing_loc.file_modified_at = now_dt
-                    if not existing_loc.file_created_at:
-                        existing_loc.file_created_at = now_dt
-                    existing_loc.save(update_fields=['file_modified_at', 'file_created_at'])
+                    existing_loc.last_added_at = now_dt
+                    existing_loc.save(update_fields=['last_added_at'])
+                    try:
+                        orphan_tb = FileLocation.objects.select_related('catalog_item').filter(
+                            file_path=f"/toBooks/{dest_p.name}"
+                        ).first()
+                        if orphan_tb:
+                            orphan_ci = orphan_tb.catalog_item
+                            orphan_tb.delete()
+                            if orphan_ci and orphan_ci.id != ci.id and not orphan_ci.files.exists():
+                                orphan_ci.delete()
+                    except Exception:
+                        pass
                 else:
                     ci = None
                     if asin:
@@ -19457,6 +19611,11 @@ def ingest_tobooks_now(sync_db: bool = True) -> Dict[str, Any]:
                         if desc and not ci.description:
                             ci.description = desc
                         ci.save()
+                    file_mtime_dt = (
+                        datetime.datetime.fromtimestamp(dest_p.stat().st_mtime, tz=datetime.timezone.utc)
+                        if is_dup_add
+                        else now_dt
+                    )
                     FileLocation.objects.create(
                         catalog_item=ci,
                         file_path=db_path,
@@ -19464,8 +19623,9 @@ def ingest_tobooks_now(sync_db: bool = True) -> Dict[str, Any]:
                         file_size=f_size,
                         file_format=f_fmt,
                         file_hash=f_hash,
-                        file_created_at=now_dt,
-                        file_modified_at=now_dt,
+                        file_created_at=file_mtime_dt,
+                        file_modified_at=file_mtime_dt,
+                        last_added_at=now_dt if is_dup_add else None,
                         library_name='NAS Books',
                         library_path='/books',
                     )
@@ -20008,6 +20168,52 @@ _PUBLISHER_OWNED_SHELF_CACHE: Dict[str, Any] = {
 }
 
 
+_PUBLISHER_OWNED_DISK_CACHE_FILE = Path('/tmp/mylibrary_publisher_owned_cache.json')
+_PUBLISHER_OWNED_LOCK = threading.Lock()
+
+
+def _batch_find_file_locations_by_isbns_in_filename(isbns) -> Dict[str, FileLocation]:
+    """
+    Fast batched lookup of FileLocations whose `file_name` contains any of the given ISBNs.
+    Strictly omits `ORDER BY` and `LIMIT 1` so PostgreSQL uses the `idx_filelocation_filename_trgm`
+    GIN trigram index (~15ms) instead of falling back to a 1.76M-row Seq Scan (~5-8s per ISBN).
+    """
+    clean_isbns = [c for c in dict.fromkeys(str(x or '').strip().upper() for x in isbns) if len(c) >= 10]
+    if not clean_isbns:
+        return {}
+    matched_id_by_isbn: Dict[str, Any] = {}
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            for i in range(0, len(clean_isbns), 30):
+                chunk = clean_isbns[i : i + 30]
+                pats = [f'%{c}%' for c in chunk]
+                cur.execute(
+                    """
+                    SELECT id, file_name
+                    FROM catalog_filelocation
+                    WHERE file_name ILIKE ANY(%s)
+                    """,
+                    [pats],
+                )
+                for fl_id, fn in cur.fetchall():
+                    fn_up = str(fn or '').upper()
+                    for c in chunk:
+                        if c not in matched_id_by_isbn and c in fn_up:
+                            matched_id_by_isbn[c] = fl_id
+    except Exception:
+        return {}
+    if not matched_id_by_isbn:
+        return {}
+    fl_by_id = {
+        fl.id: fl
+        for fl in FileLocation.objects.filter(id__in=list(set(matched_id_by_isbn.values())))
+        .select_related('catalog_item')
+        .order_by()
+    }
+    return {c: fl_by_id[fl_id] for c, fl_id in matched_id_by_isbn.items() if fl_id in fl_by_id}
+
+
 def _get_publisher_owned_state_file_path() -> Path:
     """
     Return path to the persisted Packt & Springer Owned Titles state file inside
@@ -20126,9 +20332,12 @@ def save_and_link_publisher_owned_items(
         chunk_i = isbn_list[i : i + 1000]
         for ci_obj in CatalogItem.objects.filter(Q(isbn__in=chunk_i) | Q(asin__in=chunk_i)).annotate(_has_files=has_files_subq).only(*only_fields).order_by():
             _index_ci(ci_obj)
-    for ci_v in isbn_list:
-        if ci_v not in ci_by_isbn or not getattr(ci_by_isbn[ci_v], '_has_files', False):
-            fl_m = FileLocation.objects.filter(file_name__icontains=ci_v).select_related('catalog_item').first()
+    _missing_isbns_for_fn = [
+        ci_v for ci_v in isbn_list
+        if ci_v not in ci_by_isbn or not getattr(ci_by_isbn[ci_v], '_has_files', False)
+    ]
+    if _missing_isbns_for_fn:
+        for ci_v, fl_m in _batch_find_file_locations_by_isbns_in_filename(_missing_isbns_for_fn).items():
             if fl_m and fl_m.catalog_item:
                 fl_m.catalog_item._has_files = True
                 ci_by_isbn[ci_v] = fl_m.catalog_item
@@ -20322,6 +20531,34 @@ def get_dynamic_publisher_owned_shelf() -> Dict[str, Any]:
     ):
         return _PUBLISHER_OWNED_SHELF_CACHE
 
+    with _PUBLISHER_OWNED_LOCK:
+        now = time.monotonic()
+        if (
+            now < _PUBLISHER_OWNED_SHELF_CACHE['expires_at']
+            and file_mtime == _PUBLISHER_OWNED_SHELF_CACHE['file_mtime']
+        ):
+            return _PUBLISHER_OWNED_SHELF_CACHE
+
+        # Fast cross-worker disk cache load (<2ms on Gunicorn worker restart)
+        if _PUBLISHER_OWNED_DISK_CACHE_FILE.exists():
+            try:
+                if time.time() - _PUBLISHER_OWNED_DISK_CACHE_FILE.stat().st_mtime < 1800.0:
+                    disk_pub = json.loads(_PUBLISHER_OWNED_DISK_CACHE_FILE.read_text(encoding='utf-8'))
+                    if (
+                        isinstance(disk_pub, dict)
+                        and float(disk_pub.get('file_mtime') or -1.0) == file_mtime
+                        and isinstance(disk_pub.get('counts'), dict)
+                    ):
+                        disk_pub['expires_at'] = now + 1800.0
+                        _PUBLISHER_OWNED_SHELF_CACHE.update(disk_pub)
+                        return _PUBLISHER_OWNED_SHELF_CACHE
+            except Exception:
+                pass
+        return _compute_dynamic_publisher_owned_shelf_locked(state_file, file_mtime, now)
+
+
+def _compute_dynamic_publisher_owned_shelf_locked(state_file: Path, file_mtime: float, now: float) -> Dict[str, Any]:
+
     by_item_id: Dict[str, Dict[str, Any]] = {}
     by_isbn: Dict[str, Dict[str, Any]] = {}
     by_norm_title: Dict[str, Dict[str, Any]] = {}
@@ -20378,9 +20615,12 @@ def get_dynamic_publisher_owned_shelf() -> Dict[str, Any]:
                     c_i = re.sub(r'[^0-9Xx]', '', str(ci_obj.isbn or ci_obj.asin or '')).upper()
                     if c_i and (c_i not in by_isbn_db or getattr(ci_obj, '_has_files', False)):
                         by_isbn_db[c_i] = ci_obj
-                for ci_v in list(cand_isbns):
-                    if ci_v not in by_isbn_db or not getattr(by_isbn_db[ci_v], '_has_files', False):
-                        fl_match = FileLocation.objects.filter(file_name__icontains=ci_v).select_related('catalog_item').first()
+                _missing_cand_isbns = [
+                    ci_v for ci_v in list(cand_isbns)
+                    if ci_v not in by_isbn_db or not getattr(by_isbn_db[ci_v], '_has_files', False)
+                ]
+                if _missing_cand_isbns:
+                    for ci_v, fl_match in _batch_find_file_locations_by_isbns_in_filename(_missing_cand_isbns).items():
                         if fl_match and fl_match.catalog_item:
                             fl_match.catalog_item._has_files = True
                             by_isbn_db[ci_v] = fl_match.catalog_item
@@ -20507,12 +20747,20 @@ def get_dynamic_publisher_owned_shelf() -> Dict[str, Any]:
                         if m_vi:
                             video_files_by_isbn[m_vi.group(1)] = vf
 
+            _unmatched_isbns = set()
+            for r in unmatched_records:
+                for fn in ('isbn', 'ebook_isbn', 'print_isbn'):
+                    ci_v = re.sub(r'[^0-9Xx]', '', str(r.get(fn) or '')).upper()
+                    if ci_v:
+                        _unmatched_isbns.add(ci_v)
+            _fl_by_isbn_batch = _batch_find_file_locations_by_isbns_in_filename(_unmatched_isbns)
+
             for r in unmatched_records:
                 for fn in ('isbn', 'ebook_isbn', 'print_isbn'):
                     ci_v = re.sub(r'[^0-9Xx]', '', str(r.get(fn) or '')).upper()
                     if not ci_v:
                         continue
-                    fl_m = FileLocation.objects.filter(file_name__icontains=ci_v).select_related('catalog_item').first()
+                    fl_m = _fl_by_isbn_batch.get(ci_v)
                     if not fl_m and ci_v in video_files_by_isbn:
                         vf_path = video_files_by_isbn[ci_v]
                         target_ci = CatalogItem.objects.filter(id=r.get('catalog_item_id')).first()
@@ -20632,6 +20880,13 @@ def get_dynamic_publisher_owned_shelf() -> Dict[str, Any]:
             'missing_owned': len(publisher_missing_owned_ids),
         },
     })
+    try:
+        disk_payload = {k: v for k, v in _PUBLISHER_OWNED_SHELF_CACHE.items() if k != 'expires_at'}
+        tmp_p = _PUBLISHER_OWNED_DISK_CACHE_FILE.with_suffix(f'.tmp.{os.getpid()}')
+        tmp_p.write_text(json.dumps(disk_payload, ensure_ascii=False), encoding='utf-8')
+        tmp_p.replace(_PUBLISHER_OWNED_DISK_CACHE_FILE)
+    except Exception:
+        pass
     return _PUBLISHER_OWNED_SHELF_CACHE
 
 
@@ -21845,7 +22100,8 @@ _RECENTLY_ADDED_BOOKS_CACHE: Dict[str, Any] = {
 def get_recently_added_books_shelf_ids(limit: int = 2400) -> List[Any]:
     """
     Return the most recently added `CatalogItem` UUIDs for files under `/books/` (and below),
-    ordered by physical file modification date (`FileLocation.file_modified_at DESC`, excluding
+    ordered by `COALESCE(FileLocation.last_added_at, FileLocation.file_modified_at) DESC`
+    (so duplicate re-adds float to the top without altering `file_modified_at`, while excluding
     corrupt future timestamps > now), cached for 60s.
     """
     try:
@@ -21858,16 +22114,20 @@ def get_recently_added_books_shelf_ids(limit: int = 2400) -> List[Any]:
     if cached is not None and now_m < _RECENTLY_ADDED_BOOKS_CACHE.get('expires_at', 0.0):
         return cached[:limit]
 
+    from django.db.models.functions import Coalesce
     from django.utils import timezone
     now_dt = timezone.now()
 
     raw_ids = list(
         FileLocation.objects.filter(
             file_path__startswith='/books/',
-            file_modified_at__isnull=False,
-            file_modified_at__lte=now_dt,
         )
-        .order_by('-file_modified_at')
+        .annotate(effective_added_at=Coalesce('last_added_at', 'file_modified_at'))
+        .filter(
+            effective_added_at__isnull=False,
+            effective_added_at__lte=now_dt,
+        )
+        .order_by('-effective_added_at')
         .values_list('catalog_item_id', flat=True)[: limit * 2]
     )
     seen = set()
@@ -25655,10 +25915,193 @@ def _ensure_audiobook_bookmarks_table() -> None:
         pass
 
 
-def get_audiobook_bookmark(item_id: Any) -> Dict[str, Any]:
+def _get_audiobook_webdav_dir() -> Optional[Path]:
+    """
+    Return the WebDAV Audiobooks bookmark directory (`/webdav/Apps/Audiobooks` in Docker,
+    mapped to `U:\\webdav\\Apps\\Audiobooks` on Windows / `/volume1/common/webdav/Apps/Audiobooks` on NAS).
+    """
+    candidates = [
+        Path('/webdav/Apps/Audiobooks'),
+        Path('/volume1/common/webdav/Apps/Audiobooks'),
+        Path(r'U:\webdav\Apps\Audiobooks'),
+    ]
+    for d in candidates:
+        try:
+            if d.exists() and d.is_dir():
+                return d
+            if d.parent.exists() and d.parent.is_dir():
+                d.mkdir(parents=True, exist_ok=True)
+                return d
+        except Exception:
+            continue
+    return None
+
+
+def compute_audiobook_webdav_key(title: str = '', file_path: str = '', item_id: Any = '') -> str:
+    """
+    Compute a deterministic, cross-platform filename stem (`<slug>`) shared between
+    MyLibrary Web Player, MyLibrary Android streaming, and local Android Downloads files.
+    """
+    raw = ''
+    if file_path:
+        fp_norm = str(file_path).replace('\\', '/').rstrip('/')
+        base = fp_norm.split('/')[-1] if fp_norm else ''
+        # Strip audio extension if single-file audiobook
+        base = re.sub(r'\.(m4b|m4a|mp3|opus|ogg|flac|aac|wav)$', '', base, flags=re.IGNORECASE)
+        # Strip trailing Audible ASIN suffix like "-B0GSXC3HB4"
+        base = re.sub(r'[-_\s]+B0[A-Z0-9]{8}$', '', base, flags=re.IGNORECASE)
+        if base and base.lower() not in ('audiobooks', 'downloads'):
+            raw = base
+    if not raw and title:
+        raw = str(title)
+    slug = re.sub(r'[^a-z0-9]+', '_', raw.lower()).strip('_')
+    if len(slug) > 96:
+        slug = slug[:96].rstrip('_')
+    if slug:
+        return slug
+    cid = re.sub(r'[^a-zA-Z0-9_-]+', '', str(item_id or ''))
+    return cid or 'audiobook'
+
+
+def _find_webdav_audiobook_bookmark_file(
+    item_id: Any = '',
+    title: str = '',
+    file_path: str = '',
+) -> Optional[Path]:
+    dav_dir = _get_audiobook_webdav_dir()
+    if not dav_dir:
+        return None
+    slug = compute_audiobook_webdav_key(title=title, file_path=file_path, item_id=item_id)
+    cand_slug = dav_dir / f"{slug}.json"
+    if cand_slug.exists():
+        return cand_slug
+    if title:
+        slug_t = compute_audiobook_webdav_key(title=title, file_path='', item_id='')
+        cand_t = dav_dir / f"{slug_t}.json"
+        if cand_t.exists():
+            return cand_t
+    if item_id:
+        cand_id = dav_dir / f"{re.sub(r'[^a-zA-Z0-9_-]+', '', str(item_id))}.json"
+        if cand_id.exists():
+            return cand_id
+    return cand_slug
+
+
+def _read_webdav_audiobook_bookmark(
+    item_id: Any = '',
+    title: str = '',
+    file_path: str = '',
+) -> Dict[str, Any]:
+    p = _find_webdav_audiobook_bookmark_file(item_id=item_id, title=title, file_path=file_path)
+    if not p or not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_webdav_audiobook_bookmark(
+    bm_state: Dict[str, Any],
+    item_id: Any = '',
+    title: str = '',
+    authors: str = '',
+    file_path: str = '',
+    deleted_ids: Optional[List[str]] = None,
+) -> None:
+    dav_dir = _get_audiobook_webdav_dir()
+    if not dav_dir or not bm_state:
+        return
+    try:
+        slug = compute_audiobook_webdav_key(title=title, file_path=file_path, item_id=item_id)
+        target = dav_dir / f"{slug}.json"
+        payload = {
+            'version': 1,
+            'book_key': slug,
+            'catalog_item_id': str(item_id or bm_state.get('catalog_item_id') or ''),
+            'title': str(title or bm_state.get('title') or ''),
+            'authors': str(authors or bm_state.get('authors') or ''),
+            'file_path': str(file_path or bm_state.get('file_path') or ''),
+            'chapter_index': int(bm_state.get('chapter_index') or 0),
+            'chapter_title': str(bm_state.get('chapter_title') or ''),
+            'position_sec': round(float(bm_state.get('position_sec') or 0.0), 2),
+            'total_elapsed_sec': round(float(bm_state.get('total_elapsed_sec') or 0.0), 2),
+            'total_duration_sec': round(float(bm_state.get('total_duration_sec') or 0.0), 2),
+            'progress_pct': round(float(bm_state.get('progress_pct') or 0.0), 2),
+            'playback_rate': float(bm_state.get('playback_rate') or 1.0),
+            'sleep_timer_minutes': int(bm_state.get('sleep_timer_minutes') or 30),
+            'bookmarks': list(bm_state.get('bookmarks') or []),
+            'deleted_bookmark_ids': list(dict.fromkeys(deleted_ids or bm_state.get('deleted_bookmark_ids') or []))[-100:],
+            'updated_epoch': float(bm_state.get('updated_epoch') or time.time()),
+        }
+        tmp_p = target.with_suffix(f'.tmp.{os.getpid()}')
+        tmp_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+        tmp_p.replace(target)
+    except Exception:
+        pass
+
+
+def _merge_audiobook_bookmark_states(db_bm: Dict[str, Any], dav_bm: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge DB and WebDAV audiobook bookmark states (newest timestamp wins position; union-merge pins)."""
+    if not dav_bm:
+        return db_bm
+    if not db_bm:
+        return {
+            'chapter_index': int(dav_bm.get('chapter_index') or 0),
+            'chapter_title': str(dav_bm.get('chapter_title') or ''),
+            'position_sec': round(float(dav_bm.get('position_sec') or 0.0), 2),
+            'total_elapsed_sec': round(float(dav_bm.get('total_elapsed_sec') or 0.0), 2),
+            'total_duration_sec': round(float(dav_bm.get('total_duration_sec') or 0.0), 2),
+            'progress_pct': round(float(dav_bm.get('progress_pct') or 0.0), 2),
+            'playback_rate': float(dav_bm.get('playback_rate') or 1.0),
+            'sleep_timer_minutes': int(dav_bm.get('sleep_timer_minutes') or 30),
+            'bookmarks': list(dav_bm.get('bookmarks') or []),
+            'deleted_bookmark_ids': list(dav_bm.get('deleted_bookmark_ids') or []),
+            'updated_epoch': float(dav_bm.get('updated_epoch') or time.time()),
+            'webdav_key': str(dav_bm.get('book_key') or ''),
+        }
+    db_ep = float(db_bm.get('updated_epoch') or 0.0)
+    dav_ep = float(dav_bm.get('updated_epoch') or 0.0)
+    primary = dav_bm if dav_ep > db_ep + 1.0 else db_bm
+    del_set = set(str(x) for x in (db_bm.get('deleted_bookmark_ids') or [])) | set(
+        str(x) for x in (dav_bm.get('deleted_bookmark_ids') or [])
+    )
+    merged_pins: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for src in (primary.get('bookmarks') or [], (db_bm if primary is dav_bm else dav_bm).get('bookmarks') or []):
+        for pin in src:
+            if not isinstance(pin, dict):
+                continue
+            pid = str(pin.get('id') or '')
+            if pid and (pid in seen_ids or pid in del_set):
+                continue
+            if pid:
+                seen_ids.add(pid)
+            merged_pins.append(pin)
+    merged_pins.sort(key=lambda x: str(x.get('created_at') or ''), reverse=True)
+    return {
+        'chapter_index': int(primary.get('chapter_index') or 0),
+        'chapter_title': str(primary.get('chapter_title') or ''),
+        'position_sec': round(float(primary.get('position_sec') or 0.0), 2),
+        'total_elapsed_sec': round(float(primary.get('total_elapsed_sec') or 0.0), 2),
+        'total_duration_sec': round(float(primary.get('total_duration_sec') or db_bm.get('total_duration_sec') or 0.0), 2),
+        'progress_pct': round(float(primary.get('progress_pct') or 0.0), 2),
+        'playback_rate': float(primary.get('playback_rate') or 1.0),
+        'sleep_timer_minutes': int(primary.get('sleep_timer_minutes') or 30),
+        'bookmarks': merged_pins[:50],
+        'deleted_bookmark_ids': list(del_set)[-100:],
+        'updated_epoch': max(db_ep, dav_ep),
+        'webdav_key': str(dav_bm.get('book_key') or ''),
+    }
+
+
+def get_audiobook_bookmark(item_id: Any, title: str = '', file_path: str = '') -> Dict[str, Any]:
     if not item_id:
         return {}
     _ensure_audiobook_bookmarks_table()
+    db_bm: Dict[str, Any] = {}
+    db_file_path = file_path
     try:
         from django.db import connection
         with connection.cursor() as cur:
@@ -25666,33 +26109,39 @@ def get_audiobook_bookmark(item_id: Any) -> Dict[str, Any]:
                 """
                 SELECT chapter_index, chapter_title, position_sec, total_elapsed_sec,
                        total_duration_sec, progress_pct, playback_rate, sleep_timer_minutes,
-                       bookmarks_json, EXTRACT(EPOCH FROM updated_at)
+                       bookmarks_json, EXTRACT(EPOCH FROM updated_at), file_path
                 FROM catalog_audiobook_bookmarks
                 WHERE catalog_item_id = %s
                 """,
                 [str(item_id)],
             )
             r = cur.fetchone()
-        if not r:
-            return {}
-        try:
-            bms = json.loads(r[8] or '[]')
-        except Exception:
-            bms = []
-        return {
-            'chapter_index': int(r[0] or 0),
-            'chapter_title': r[1] or '',
-            'position_sec': round(float(r[2] or 0.0), 2),
-            'total_elapsed_sec': round(float(r[3] or 0.0), 2),
-            'total_duration_sec': round(float(r[4] or 0.0), 2),
-            'progress_pct': round(float(r[5] or 0.0), 2),
-            'playback_rate': float(r[6] or 1.0),
-            'sleep_timer_minutes': int(r[7] or 30),
-            'bookmarks': bms if isinstance(bms, list) else [],
-            'updated_epoch': float(r[9] or time.time()),
-        }
+        if r:
+            try:
+                bms = json.loads(r[8] or '[]')
+            except Exception:
+                bms = []
+            db_file_path = db_file_path or (r[10] or '')
+            db_bm = {
+                'chapter_index': int(r[0] or 0),
+                'chapter_title': r[1] or '',
+                'position_sec': round(float(r[2] or 0.0), 2),
+                'total_elapsed_sec': round(float(r[3] or 0.0), 2),
+                'total_duration_sec': round(float(r[4] or 0.0), 2),
+                'progress_pct': round(float(r[5] or 0.0), 2),
+                'playback_rate': float(r[6] or 1.0),
+                'sleep_timer_minutes': int(r[7] or 30),
+                'bookmarks': bms if isinstance(bms, list) else [],
+                'updated_epoch': float(r[9] or time.time()),
+            }
     except Exception:
-        return {}
+        pass
+
+    dav_bm = _read_webdav_audiobook_bookmark(item_id=item_id, title=title, file_path=db_file_path)
+    merged = _merge_audiobook_bookmark_states(db_bm, dav_bm)
+    if merged and not merged.get('webdav_key'):
+        merged['webdav_key'] = compute_audiobook_webdav_key(title=title, file_path=db_file_path, item_id=item_id)
+    return merged
 
 
 def get_all_audiobook_bookmarks_map() -> Dict[str, Dict[str, Any]]:
@@ -25729,6 +26178,27 @@ def get_all_audiobook_bookmarks_map() -> Dict[str, Dict[str, Any]]:
             }
     except Exception:
         pass
+    # Overlay any WebDAV bookmarks from /webdav/Apps/Audiobooks/*.json
+    dav_dir = _get_audiobook_webdav_dir()
+    if dav_dir:
+        try:
+            for entry in os.scandir(dav_dir):
+                if not entry.is_file() or not entry.name.endswith('.json'):
+                    continue
+                try:
+                    dav_bm = json.loads(Path(entry.path).read_text(encoding='utf-8'))
+                    if not isinstance(dav_bm, dict):
+                        continue
+                    cid_k = str(dav_bm.get('catalog_item_id') or '').strip()
+                    slug_k = str(dav_bm.get('book_key') or entry.name[:-5]).strip()
+                    if cid_k:
+                        out[cid_k] = _merge_audiobook_bookmark_states(out.get(cid_k) or {}, dav_bm)
+                    if slug_k:
+                        out[f"key:{slug_k}"] = _merge_audiobook_bookmark_states(out.get(f"key:{slug_k}") or {}, dav_bm)
+                except Exception:
+                    continue
+        except Exception:
+            pass
     return out
 
 
@@ -25807,7 +26277,25 @@ def save_audiobook_position(
         _BOOKMARKED_SHELF_CACHE['expires_at'] = 0.0
     except Exception as e:
         return {'ok': False, 'error': str(e)}
-    return {'ok': True, 'bookmark_state': get_audiobook_bookmark(cid_str)}
+    final_bm = get_audiobook_bookmark(cid_str, file_path=file_path)
+    # Mirror to WebDAV (/webdav/Apps/Audiobooks/<slug>.json) for Android app & cross-device sync
+    _item_title, _item_authors = '', ''
+    try:
+        ci_row = CatalogItem.objects.filter(id=cid_str).only('title', 'authors').first()
+        if ci_row:
+            _item_title = ci_row.title or ''
+            _item_authors = ci_row.authors or ''
+    except Exception:
+        pass
+    _write_webdav_audiobook_bookmark(
+        final_bm,
+        item_id=cid_str,
+        title=_item_title,
+        authors=_item_authors,
+        file_path=file_path,
+        deleted_ids=existing.get('deleted_bookmark_ids') or [],
+    )
+    return {'ok': True, 'bookmark_state': final_bm}
 
 
 def delete_audiobook_bookmark_pin(item_id: Any, bookmark_id: str) -> Dict[str, Any]:
@@ -25817,6 +26305,9 @@ def delete_audiobook_bookmark_pin(item_id: Any, bookmark_id: str) -> Dict[str, A
     if not existing:
         return {'ok': True, 'bookmark_state': {}}
     bms = [b for b in (existing.get('bookmarks') or []) if str(b.get('id')) != str(bookmark_id)]
+    del_ids = list(existing.get('deleted_bookmark_ids') or [])
+    if bookmark_id:
+        del_ids.append(str(bookmark_id))
     try:
         from django.db import connection
         with connection.cursor() as cur:
@@ -25830,7 +26321,28 @@ def delete_audiobook_bookmark_pin(item_id: Any, bookmark_id: str) -> Dict[str, A
             )
     except Exception as e:
         return {'ok': False, 'error': str(e)}
-    return {'ok': True, 'bookmark_state': get_audiobook_bookmark(cid_str)}
+    final_bm = get_audiobook_bookmark(cid_str)
+    final_bm['bookmarks'] = bms
+    _item_title, _item_authors, _fp = '', '', ''
+    try:
+        ci_row = CatalogItem.objects.filter(id=cid_str).only('title', 'authors').first()
+        if ci_row:
+            _item_title = ci_row.title or ''
+            _item_authors = ci_row.authors or ''
+        fl_row = FileLocation.objects.filter(catalog_item_id=cid_str).only('file_path').first()
+        if fl_row:
+            _fp = fl_row.file_path or ''
+    except Exception:
+        pass
+    _write_webdav_audiobook_bookmark(
+        final_bm,
+        item_id=cid_str,
+        title=_item_title,
+        authors=_item_authors,
+        file_path=_fp,
+        deleted_ids=del_ids,
+    )
+    return {'ok': True, 'bookmark_state': final_bm}
 
 
 def _audiobook_cover_bytes_to_data_uri(image_bytes: bytes, max_size: Tuple[int, int] = (420, 420)) -> Optional[str]:
@@ -26043,6 +26555,723 @@ def sync_nas_audiobooks_to_bookdb(audiobooks_root: str = '/audiobooks', force_re
         'pruned': pruned_cnt,
         'chapters_indexed': chapters_indexed,
     }
+
+
+# ==============================================================================
+# Kindle+ (Kindle Unlimited) Borrowed History & Included Audiobook Tracker
+# ==============================================================================
+
+_KU_HISTORY_CACHE: Dict[str, Any] = {
+    'expires_at': 0.0,
+    'by_item_id': {},
+    'by_asin': {},
+    'ku_matched_ids': [],
+    'ku_audio_matched_ids': [],
+    'items': [],
+    'known_keys': [],
+    'known_asins': [],
+    'counts': {
+        'total': 0,
+        'with_audiobook': 0,
+        'in_mylibrary_book': 0,
+        'in_mylibrary_audiobook': 0,
+        'matched_items': 0,
+        'matched_audio_items': 0,
+    },
+}
+
+
+def _ensure_ku_borrowed_table() -> None:
+    """Create `catalog_ku_borrowed_items` in BookDB if it does not already exist."""
+    from django.db import connection
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS catalog_ku_borrowed_items (
+                asin VARCHAR(32) PRIMARY KEY,
+                title TEXT NOT NULL,
+                author TEXT NOT NULL DEFAULT '',
+                has_audiobook BOOLEAN NOT NULL DEFAULT FALSE,
+                borrowed_on VARCHAR(64) NOT NULL DEFAULT '',
+                borrowed_date_iso VARCHAR(16) NOT NULL DEFAULT '',
+                status VARCHAR(32) NOT NULL DEFAULT '',
+                norm_title TEXT NOT NULL DEFAULT '',
+                norm_author TEXT NOT NULL DEFAULT '',
+                matched_book_id VARCHAR(64) NOT NULL DEFAULT '',
+                matched_audiobook_id VARCHAR(64) NOT NULL DEFAULT '',
+                in_mylibrary_book BOOLEAN NOT NULL DEFAULT FALSE,
+                in_mylibrary_audiobook BOOLEAN NOT NULL DEFAULT FALSE,
+                first_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ku_borrowed_date_desc "
+            "ON catalog_ku_borrowed_items (borrowed_date_iso DESC, updated_at DESC)"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ku_borrowed_book_id "
+            "ON catalog_ku_borrowed_items (matched_book_id) WHERE matched_book_id <> ''"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ku_borrowed_audiobook_id "
+            "ON catalog_ku_borrowed_items (matched_audiobook_id) WHERE matched_audiobook_id <> ''"
+        )
+
+
+def _parse_ku_borrowed_date_iso(raw_date: str) -> str:
+    """Convert Amazon borrow dates like 'Dec 4, 2026' or '2026-12-04' into sortable 'YYYY-MM-DD'."""
+    s = str(raw_date or '').strip()
+    if not s:
+        return ''
+    s = re.sub(r'^Borrowed\s+on:\s*', '', s, flags=re.IGNORECASE).strip()
+    for fmt in ('%Y-%m-%d', '%b %d, %Y', '%B %d, %Y', '%d %b %Y', '%d %B %Y', '%m/%d/%Y'):
+        try:
+            return datetime.datetime.strptime(s, fmt).strftime('%Y-%m-%d')
+        except ValueError:
+            continue
+    return ''
+
+
+def _ku_base_norm_title(raw_title: str) -> str:
+    """Extract normalized core book title before subtitle / series parenthetical."""
+    s = str(raw_title or '').strip()
+    if not s:
+        return ''
+    s = re.sub(r'\s*\([^)]*\)\s*$', '', s).strip()
+    s = re.split(r'\s*(?::|—|–|\s-\s|\|)\s*', s, maxsplit=1)[0].strip()
+    s = re.sub(r'\s*\([^)]*\)\s*', ' ', s).strip()
+    s = re.sub(r'\s*(?:,|\s)+(?:book|vol\.?|volume|part|#)\s*\d+\s*$', '', s, flags=re.IGNORECASE).strip()
+    return _norm_lookup_str(s)
+
+
+def _ku_alt_norm_titles(raw_title: str) -> List[str]:
+    """Return additional normalized title variants (e.g. without ': Volume 1' or trailing ' 1')."""
+    out: List[str] = []
+    s = str(raw_title or '').strip()
+    if not s:
+        return out
+    # Strip trailing ': Volume N' / ': Book N' while preserving main + first subtitle
+    s_no_vol = re.sub(r'\s*[:,-]\s*(?:book|vol\.?|volume|part)\s*\d+\s*$', '', s, flags=re.IGNORECASE).strip()
+    n_no_vol = _norm_lookup_str(s_no_vol)
+    if n_no_vol and len(n_no_vol) >= 3:
+        out.append(n_no_vol)
+    # Strip trailing standalone ' 1' from base title (e.g. 'Beyond Belief 1' -> 'beyond belief')
+    base = _ku_base_norm_title(s)
+    if base:
+        out.append(base)
+        base_no_1 = re.sub(r'\s+1$', '', base).strip()
+        if base_no_1 and base_no_1 != base and len(base_no_1) >= 4:
+            out.append(base_no_1)
+    return list(dict.fromkeys(out))
+
+
+def _ku_author_surnames(raw_author: str) -> set:
+    """Return normalized surname tokens (>=3 chars) for fast author verification."""
+    out = set()
+    cleaned = re.sub(r'^by\s+', '', str(raw_author or '').strip(), flags=re.IGNORECASE)
+    if not cleaned or cleaned.lower() in ('unknown', 'unknown author', 'various'):
+        return out
+    _skip = {'the', 'and', 'mrs', 'phd', 'esq', 'jr', 'sr', 'md', 'dr', 'dds', 'rn', 'do', 'iii', 'ii', 'translator', 'editor'}
+    for part in re.split(r'\s*(?:,|;|&|\band\b|-)\s*', cleaned, flags=re.IGNORECASE):
+        toks = [t for t in re.findall(r'[a-z0-9]+', part.lower()) if len(t) >= 3 and t not in _skip]
+        if toks:
+            out.add(toks[-1])
+            if len(toks) >= 2:
+                out.add(toks[0])
+    return out
+
+
+def reconcile_ku_borrowed_with_mylibrary() -> Dict[str, Any]:
+    """
+    Fast indexed cross-reference of every row in `catalog_ku_borrowed_items` against MyLibrary
+    Books (`item_type='BOOK'`) and Audiobooks (`item_type IN ('AUDIOBOOK', 'AUDIBLE')` or
+    `/audiobooks/` files), updating `in_mylibrary_book`, `in_mylibrary_audiobook`,
+    `matched_book_id`, and `matched_audiobook_id` in <1 second.
+    """
+    from django.db import connection
+
+    # Unconditionally sync any brand-new folders in /audiobooks (skips already-indexed folders in O(1))
+    try:
+        sync_nas_audiobooks_to_bookdb('/audiobooks', force_refresh=False)
+    except Exception:
+        pass
+
+    _ensure_ku_borrowed_table()
+    with connection.cursor() as cur:
+        cur.execute(
+            "SELECT asin, title, author, has_audiobook, borrowed_on, borrowed_date_iso, status "
+            "FROM catalog_ku_borrowed_items"
+        )
+        ku_rows = cur.fetchall()
+
+    if not ku_rows:
+        _KU_HISTORY_CACHE['expires_at'] = 0.0
+        return {'ok': True, 'total': 0, 'in_mylibrary_book': 0, 'in_mylibrary_audiobook': 0}
+
+    # Precompute KU lookup keys
+    ku_asins: set = set()
+    ku_upper_titles: set = set()
+    ku_upper_bases: set = set()
+    ku_parsed = []
+    for asin, title, author, has_audio, borrowed_on, borrowed_iso, status_str in ku_rows:
+        asin_up = str(asin or '').strip().upper()
+        t_raw = str(title or '').strip()
+        t_norm = _norm_lookup_str(t_raw)
+        t_base = _ku_base_norm_title(t_raw)
+        surnames = _ku_author_surnames(author or '')
+        if asin_up and len(asin_up) == 10 and asin_up.startswith('B'):
+            ku_asins.add(asin_up)
+        if t_raw:
+            ku_upper_titles.add(t_raw.upper())
+            base_split = t_raw.split(':', 1)[0].split(' (', 1)[0].strip().upper()
+            if len(base_split) >= 4:
+                ku_upper_bases.add(base_split)
+        ku_parsed.append((asin, asin_up, t_raw, author or '', t_norm, t_base, surnames))
+
+    # 1. Index ALL Audiobooks (~1-2k rows — finishes in ~30ms!)
+    audio_by_asin: Dict[str, str] = {}
+    audio_by_norm: Dict[str, List[Tuple[str, set, str]]] = {}
+    audio_by_base: Dict[str, List[Tuple[str, set, str]]] = {}
+
+    audio_file_item_ids: set = set()
+    try:
+        for pk in (
+            FileLocation.objects.filter(file_path__startswith='/audiobooks/')
+            .values_list('catalog_item_id', flat=True)
+            .distinct()
+        ):
+            audio_file_item_ids.add(str(pk))
+    except Exception:
+        pass
+
+    audio_qs = CatalogItem.objects.filter(
+        Q(item_type__in=['AUDIOBOOK', 'AUDIBLE']) | Q(id__in=list(audio_file_item_ids))
+    ).values_list('id', 'title', 'authors', 'asin', 'isbn')
+    for pk, title, authors, asin, isbn in audio_qs:
+        cid = str(pk)
+        t_norm = _norm_lookup_str(title or '')
+        t_base = _ku_base_norm_title(title or '')
+        a_surnames = _ku_author_surnames(authors or '')
+        entry = (cid, a_surnames, title or '')
+        for code in (asin, isbn):
+            c_up = str(code or '').strip().upper()
+            if c_up and len(c_up) == 10 and c_up.startswith('B') and c_up not in audio_by_asin:
+                audio_by_asin[c_up] = cid
+        if t_norm and len(t_norm) >= 3:
+            audio_by_norm.setdefault(t_norm, []).append(entry)
+        for alt_t in _ku_alt_norm_titles(title or ''):
+            if len(alt_t) >= 3:
+                audio_by_base.setdefault(alt_t, []).append(entry)
+
+    # 2. Index ONLY matching Books via fast indexed PostgreSQL queries (never scan 1M+ rows in Python!)
+    book_by_asin: Dict[str, str] = {}
+    book_by_norm: Dict[str, List[Tuple[str, set, str]]] = {}
+    book_by_base: Dict[str, List[Tuple[str, set, str]]] = {}
+    book_rows_seen: Dict[str, Tuple[str, str, str, str, str]] = {}
+
+    def _collect_book_rows(rows_iter) -> None:
+        for pk, title, authors, asin, isbn in rows_iter:
+            cid = str(pk)
+            if cid in audio_file_item_ids or cid in book_rows_seen:
+                continue
+            book_rows_seen[cid] = (cid, title or '', authors or '', asin or '', isbn or '')
+
+    with connection.cursor() as cur:
+        asin_list = list(ku_asins)
+        for i in range(0, len(asin_list), 500):
+            chunk = asin_list[i : i + 500]
+            cur.execute(
+                "SELECT id, title, authors, asin, isbn FROM catalog_catalogitem "
+                "WHERE item_type = 'BOOK' AND (asin = ANY(%s) OR isbn = ANY(%s))",
+                [chunk, chunk],
+            )
+            _collect_book_rows(cur.fetchall())
+
+        title_list = list(ku_upper_titles)
+        for i in range(0, len(title_list), 500):
+            chunk = title_list[i : i + 500]
+            cur.execute(
+                "SELECT id, title, authors, asin, isbn FROM catalog_catalogitem "
+                "WHERE item_type = 'BOOK' AND UPPER(title) = ANY(%s)",
+                [chunk],
+            )
+            _collect_book_rows(cur.fetchall())
+
+        base_list = list(ku_upper_bases)
+        for i in range(0, len(base_list), 500):
+            chunk = base_list[i : i + 500]
+            cur.execute(
+                "SELECT id, title, authors, asin, isbn FROM catalog_catalogitem "
+                "WHERE item_type = 'BOOK' AND UPPER(TRIM(SPLIT_PART(SPLIT_PART(title, ':', 1), ' (', 1))) = ANY(%s)",
+                [chunk],
+            )
+            _collect_book_rows(cur.fetchall())
+
+    for cid, title, authors, asin, isbn in book_rows_seen.values():
+        t_norm = _norm_lookup_str(title)
+        t_base = _ku_base_norm_title(title)
+        a_surnames = _ku_author_surnames(authors)
+        entry = (cid, a_surnames, title)
+        for code in (asin, isbn):
+            c_up = str(code or '').strip().upper()
+            if c_up and len(c_up) == 10 and c_up.startswith('B') and c_up not in book_by_asin:
+                book_by_asin[c_up] = cid
+        if t_norm and len(t_norm) >= 3:
+            book_by_norm.setdefault(t_norm, []).append(entry)
+        for alt_t in _ku_alt_norm_titles(title):
+            if len(alt_t) >= 3:
+                book_by_base.setdefault(alt_t, []).append(entry)
+
+    def _match_in_index(
+        asin_up: str,
+        t_raw: str,
+        t_norm: str,
+        t_base: str,
+        ku_surnames: set,
+        by_asin: Dict[str, str],
+        by_norm: Dict[str, List[Tuple[str, set, str]]],
+        by_base: Dict[str, List[Tuple[str, set, str]]],
+    ) -> str:
+        if asin_up and asin_up in by_asin:
+            return by_asin[asin_up]
+        if t_norm and t_norm in by_norm:
+            cands = by_norm[t_norm]
+            for cid, cand_surnames, _ in cands:
+                if not ku_surnames or not cand_surnames or (ku_surnames & cand_surnames):
+                    return cid
+            if len(t_norm) >= 18:
+                return cands[0][0]
+        for cand_key in _ku_alt_norm_titles(t_raw):
+            if len(cand_key) < 3:
+                continue
+            for bucket in (by_norm.get(cand_key) or [], by_base.get(cand_key) or []):
+                for cid, cand_surnames, _ in bucket:
+                    if ku_surnames and cand_surnames and (ku_surnames & cand_surnames):
+                        return cid
+        return ''
+
+    updates = []
+    book_hits = 0
+    audio_hits = 0
+    for asin, asin_up, t_raw, author, t_norm, t_base, ku_surnames in ku_parsed:
+        m_book = _match_in_index(asin_up, t_raw, t_norm, t_base, ku_surnames, book_by_asin, book_by_norm, book_by_base)
+        m_audio = _match_in_index(asin_up, t_raw, t_norm, t_base, ku_surnames, audio_by_asin, audio_by_norm, audio_by_base)
+        in_book = bool(m_book)
+        in_audio = bool(m_audio)
+        if in_book:
+            book_hits += 1
+        if in_audio:
+            audio_hits += 1
+        updates.append((m_book, m_audio, in_book, in_audio, t_norm, _norm_lookup_str(author), asin))
+
+    with connection.cursor() as cur:
+        cur.executemany(
+            """
+            UPDATE catalog_ku_borrowed_items
+               SET matched_book_id = %s,
+                   matched_audiobook_id = %s,
+                   in_mylibrary_book = %s,
+                   in_mylibrary_audiobook = %s,
+                   norm_title = %s,
+                   norm_author = %s,
+                   updated_at = CURRENT_TIMESTAMP
+             WHERE asin = %s
+            """,
+            updates,
+        )
+
+    _KU_HISTORY_CACHE['expires_at'] = 0.0
+    return {
+        'ok': True,
+        'total': len(ku_rows),
+        'in_mylibrary_book': book_hits,
+        'in_mylibrary_audiobook': audio_hits,
+    }
+
+
+def save_and_reconcile_ku_borrowed_items(
+    items: List[Dict[str, Any]],
+    incremental: bool = True,
+    reconcile: bool = True,
+) -> Dict[str, Any]:
+    """
+    Upsert Kindle+ (KU) borrowed history entries into `catalog_ku_borrowed_items` and
+    optionally reconcile them against MyLibrary Books & Audiobooks.
+    """
+    import hashlib
+    from django.db import connection
+
+    _ensure_ku_borrowed_table()
+    if not items:
+        rec_res = reconcile_ku_borrowed_with_mylibrary() if reconcile else {}
+        shelf = get_dynamic_ku_history_shelf(force_refresh=True)
+        return {
+            'ok': True,
+            'received': 0,
+            'new_count': 0,
+            'updated_count': 0,
+            'counts': shelf.get('counts', {}),
+            'reconcile': rec_res,
+        }
+
+    with connection.cursor() as cur:
+        cur.execute("SELECT asin FROM catalog_ku_borrowed_items")
+        existing_asins = {str(r[0]).upper() for r in cur.fetchall() if r[0]}
+
+    dedup: Dict[str, Dict[str, Any]] = {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get('title') or '').strip()
+        if not title:
+            continue
+        author = str(raw.get('author') or raw.get('authors') or '').strip()
+        author = re.sub(r'^by\s+', '', author, flags=re.IGNORECASE).strip() or 'Unknown Author'
+        asin = str(raw.get('asin') or '').strip().upper()
+        if not asin:
+            asin = 'KU_' + hashlib.sha1(f"{_norm_lookup_str(title)}|{_norm_lookup_str(author)}".encode('utf-8')).hexdigest()[:12].upper()
+        raw_audio = raw.get('has_audiobook')
+        if isinstance(raw_audio, str):
+            has_audio = raw_audio.strip().lower() in ('true', '1', 'yes', 'y')
+        else:
+            has_audio = bool(raw_audio)
+        borrowed_on = str(raw.get('borrowed_on') or '').strip()
+        borrowed_iso = str(raw.get('borrowed_date_iso') or '').strip() or _parse_ku_borrowed_date_iso(borrowed_on)
+        status_str = str(raw.get('status') or '').strip() or 'Returned'
+
+        prev = dedup.get(asin)
+        if prev:
+            prev['has_audiobook'] = bool(prev['has_audiobook'] or has_audio)
+            if borrowed_iso > (prev.get('borrowed_date_iso') or ''):
+                prev['borrowed_on'] = borrowed_on
+                prev['borrowed_date_iso'] = borrowed_iso
+                prev['status'] = status_str
+            if len(title) > len(prev['title']) and not title.endswith('...'):
+                prev['title'] = title
+        else:
+            dedup[asin] = {
+                'asin': asin[:32],
+                'title': title[:512],
+                'author': author[:512],
+                'has_audiobook': has_audio,
+                'borrowed_on': borrowed_on[:64],
+                'borrowed_date_iso': borrowed_iso[:16],
+                'status': status_str[:32],
+                'norm_title': _norm_lookup_str(title),
+                'norm_author': _norm_lookup_str(author),
+            }
+
+    new_count = sum(1 for k in dedup if k not in existing_asins)
+    updated_count = len(dedup) - new_count
+
+    params = [
+        (
+            r['asin'],
+            r['title'],
+            r['author'],
+            r['has_audiobook'],
+            r['borrowed_on'],
+            r['borrowed_date_iso'],
+            r['status'],
+            r['norm_title'],
+            r['norm_author'],
+        )
+        for r in dedup.values()
+    ]
+
+    with connection.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO catalog_ku_borrowed_items (
+                asin, title, author, has_audiobook, borrowed_on, borrowed_date_iso,
+                status, norm_title, norm_author, first_seen_at, updated_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT (asin) DO UPDATE SET
+                title = CASE
+                    WHEN LENGTH(EXCLUDED.title) > LENGTH(catalog_ku_borrowed_items.title)
+                         AND EXCLUDED.title NOT LIKE '%%...' THEN EXCLUDED.title
+                    ELSE catalog_ku_borrowed_items.title
+                END,
+                author = CASE
+                    WHEN EXCLUDED.author <> '' AND EXCLUDED.author <> 'Unknown Author' THEN EXCLUDED.author
+                    ELSE catalog_ku_borrowed_items.author
+                END,
+                has_audiobook = catalog_ku_borrowed_items.has_audiobook OR EXCLUDED.has_audiobook,
+                borrowed_on = CASE
+                    WHEN EXCLUDED.borrowed_date_iso >= catalog_ku_borrowed_items.borrowed_date_iso
+                         AND EXCLUDED.borrowed_on <> '' THEN EXCLUDED.borrowed_on
+                    ELSE catalog_ku_borrowed_items.borrowed_on
+                END,
+                borrowed_date_iso = CASE
+                    WHEN EXCLUDED.borrowed_date_iso >= catalog_ku_borrowed_items.borrowed_date_iso
+                    THEN EXCLUDED.borrowed_date_iso
+                    ELSE catalog_ku_borrowed_items.borrowed_date_iso
+                END,
+                status = CASE
+                    WHEN EXCLUDED.borrowed_date_iso >= catalog_ku_borrowed_items.borrowed_date_iso
+                         AND EXCLUDED.status <> '' THEN EXCLUDED.status
+                    ELSE catalog_ku_borrowed_items.status
+                END,
+                norm_title = EXCLUDED.norm_title,
+                norm_author = EXCLUDED.norm_author,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            params,
+        )
+
+    rec_res = reconcile_ku_borrowed_with_mylibrary() if reconcile else {}
+    shelf = get_dynamic_ku_history_shelf(force_refresh=True)
+    return {
+        'ok': True,
+        'received': len(items),
+        'deduped': len(dedup),
+        'new_count': new_count,
+        'updated_count': updated_count,
+        'counts': shelf.get('counts', {}),
+        'reconcile': rec_res,
+    }
+
+
+def get_dynamic_ku_history_shelf(force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    Return cached Kindle+ (KU) Borrowed History + Audiobook lookup indexes for MyLibrary
+    card badges (`kindleplus.svg` / `kindleplusaudio.svg`), shelves (`ku_history`, `ku_audio`),
+    and incremental sync checkpoints (`known_keys`, `known_asins`).
+    Uses a fast DB signature `(COUNT(*), MAX(updated_at))` so updates from any Gunicorn
+    worker are immediately visible across all workers.
+    """
+    from django.db import connection
+
+    now_m = time.monotonic()
+    db_sig = None
+    try:
+        _ensure_ku_borrowed_table()
+        with connection.cursor() as cur:
+            cur.execute("SELECT COUNT(*), MAX(updated_at) FROM catalog_ku_borrowed_items")
+            r_sig = cur.fetchone()
+            db_sig = (int(r_sig[0] or 0), str(r_sig[1] or '')) if r_sig else (0, '')
+    except Exception:
+        db_sig = None
+
+    if (
+        not force_refresh
+        and now_m < float(_KU_HISTORY_CACHE.get('expires_at') or 0.0)
+        and db_sig is not None
+        and _KU_HISTORY_CACHE.get('db_sig') == db_sig
+    ):
+        return _KU_HISTORY_CACHE
+
+    try:
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT asin, title, author, has_audiobook, borrowed_on, borrowed_date_iso,
+                       status, matched_book_id, matched_audiobook_id,
+                       in_mylibrary_book, in_mylibrary_audiobook
+                  FROM catalog_ku_borrowed_items
+                 ORDER BY borrowed_date_iso DESC, updated_at DESC, title ASC
+                """
+            )
+            rows = cur.fetchall()
+    except Exception:
+        rows = []
+
+    by_item_id: Dict[str, Dict[str, Any]] = {}
+    by_asin: Dict[str, Dict[str, Any]] = {}
+    ku_matched_ids: List[str] = []
+    ku_audio_matched_ids: List[str] = []
+    seen_matched = set()
+    seen_audio_matched = set()
+    items_out: List[Dict[str, Any]] = []
+    known_keys: List[str] = []
+    known_asins: List[str] = []
+    with_audio_cnt = 0
+    in_book_cnt = 0
+    in_audio_cnt = 0
+    missing_audio_cnt = 0
+
+    for (
+        asin, title, author, has_audio, borrowed_on, borrowed_iso,
+        status_str, m_book_id, m_audio_id, in_book, in_audio
+    ) in rows:
+        asin_s = str(asin or '').strip().upper()
+        has_audio_b = bool(has_audio)
+        in_book_b = bool(in_book)
+        in_audio_b = bool(in_audio)
+        if has_audio_b:
+            with_audio_cnt += 1
+            if not in_audio_b:
+                missing_audio_cnt += 1
+        if in_book_b:
+            in_book_cnt += 1
+        if in_audio_b:
+            in_audio_cnt += 1
+
+        rec = {
+            'asin': asin_s,
+            'title': title or '',
+            'author': author or '',
+            'has_audiobook': has_audio_b,
+            'borrowed_on': borrowed_on or '',
+            'borrowed_date_iso': borrowed_iso or '',
+            'status': status_str or '',
+            'matched_book_id': m_book_id or '',
+            'matched_audiobook_id': m_audio_id or '',
+            'in_mylibrary_book': in_book_b,
+            'in_mylibrary_audiobook': in_audio_b,
+        }
+        items_out.append(rec)
+        if asin_s:
+            by_asin[asin_s] = rec
+            known_asins.append(asin_s)
+            if borrowed_on:
+                known_keys.append(f"{asin_s}|{borrowed_on}")
+        for cid in (m_book_id, m_audio_id):
+            if cid:
+                prev = by_item_id.get(cid)
+                if prev is None or (has_audio_b and not prev.get('has_audiobook')):
+                    by_item_id[cid] = rec
+                if cid not in seen_matched:
+                    seen_matched.add(cid)
+                    ku_matched_ids.append(cid)
+                if has_audio_b and cid not in seen_audio_matched:
+                    seen_audio_matched.add(cid)
+                    ku_audio_matched_ids.append(cid)
+
+    _KU_HISTORY_CACHE.update({
+        'expires_at': now_m + 300.0,
+        'db_sig': db_sig,
+        'by_item_id': by_item_id,
+        'by_asin': by_asin,
+        'ku_matched_ids': ku_matched_ids,
+        'ku_audio_matched_ids': ku_audio_matched_ids,
+        'items': items_out,
+        'known_keys': known_keys,
+        'known_asins': known_asins,
+        'counts': {
+            'total': len(items_out),
+            'with_audiobook': with_audio_cnt,
+            'in_mylibrary_book': in_book_cnt,
+            'in_mylibrary_audiobook': in_audio_cnt,
+            'missing_audiobook': missing_audio_cnt,
+            'matched_items': len(ku_matched_ids),
+            'matched_audio_items': len(ku_audio_matched_ids),
+        },
+    })
+    return _KU_HISTORY_CACHE
+
+
+def get_next_missing_ku_audiobooks(limit: int = 30, order: str = 'oldest') -> Dict[str, Any]:
+    """
+    Return the next `limit` tracked Kindle+ items that include an audiobook (`has_audiobook=True`)
+    and are NOT yet in MyLibrary as an Audiobook (`in_mylibrary_audiobook=False`), ordered
+    oldest-first by default (`borrowed_date_iso ASC`) so each checkout batch walks chronologically.
+    """
+    ku = get_dynamic_ku_history_shelf(force_refresh=True)
+    missing = [
+        it for it in (ku.get('items') or [])
+        if it.get('has_audiobook') and not it.get('in_mylibrary_audiobook')
+    ]
+    if str(order or 'oldest').strip().lower() == 'newest':
+        missing.sort(key=lambda r: (r.get('borrowed_date_iso') or '', r.get('asin') or ''), reverse=True)
+    else:
+        missing.sort(key=lambda r: (r.get('borrowed_date_iso') or '9999-99-99', r.get('asin') or ''))
+    lim = max(1, min(int(limit or 30), 200))
+    return {
+        'ok': True,
+        'total_missing_audio': len(missing),
+        'count': min(len(missing), lim),
+        'order': order,
+        'items': missing[:lim],
+    }
+
+
+def update_ku_borrowed_statuses(
+    returned_asins: Optional[List[str]] = None,
+    borrowed_asins: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Quickly update `status` and `borrowed_on` in `catalog_ku_borrowed_items` after return/checkout."""
+    from django.db import connection
+
+    _ensure_ku_borrowed_table()
+    ret_clean = sorted({str(a or '').strip().upper() for a in (returned_asins or []) if str(a or '').strip()})
+    bor_clean = sorted({str(a or '').strip().upper() for a in (borrowed_asins or []) if str(a or '').strip()})
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    today_iso = now_dt.strftime('%Y-%m-%d')
+    today_human = now_dt.strftime('%b %d, %Y').replace(' 0', ' ')
+
+    with connection.cursor() as cur:
+        if ret_clean:
+            cur.executemany(
+                "UPDATE catalog_ku_borrowed_items SET status = 'Returned', updated_at = CURRENT_TIMESTAMP WHERE asin = %s",
+                [(a,) for a in ret_clean],
+            )
+        if bor_clean:
+            cur.executemany(
+                """
+                UPDATE catalog_ku_borrowed_items
+                   SET status = 'Current',
+                       borrowed_on = %s,
+                       borrowed_date_iso = %s,
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE asin = %s
+                """,
+                [(today_human, today_iso, a) for a in bor_clean],
+            )
+
+    _KU_HISTORY_CACHE['expires_at'] = 0.0
+    shelf = get_dynamic_ku_history_shelf(force_refresh=True)
+    return {
+        'ok': True,
+        'returned_updated': len(ret_clean),
+        'borrowed_updated': len(bor_clean),
+        'counts': shelf.get('counts', {}),
+    }
+
+
+def lookup_ku_info_for_item(item: Any) -> Optional[Dict[str, Any]]:
+    """Fast O(1) lookup returning Kindle+ / KU+Audio badge info for a `CatalogItem`, or None."""
+    if not item:
+        return None
+    ku = get_dynamic_ku_history_shelf()
+    cid = str(getattr(item, 'id', '') or '')
+    if cid:
+        hit = (ku.get('by_item_id') or {}).get(cid)
+        if hit:
+            return hit
+    asin = str(getattr(item, 'asin', '') or '').strip().upper()
+    if asin:
+        hit = (ku.get('by_asin') or {}).get(asin)
+        if hit:
+            return hit
+    return None
+
+
+def format_ku_history_semicolon_csv(items: List[Dict[str, Any]]) -> str:
+    """Render KU borrowed items as a clean semicolon-delimited UTF-8 CSV."""
+    def _clean_cell(val: Any) -> str:
+        s = str(val if val is not None else '').replace('\r', ' ').replace('\n', ' ').replace(';', ',')
+        return re.sub(r'\s+', ' ', s).strip()
+
+    lines = [
+        'Title;Author;Includes Audiobook;ASIN;Borrowed On;Status;In MyLibrary Book;In MyLibrary Audiobook'
+    ]
+    for it in items:
+        lines.append(';'.join([
+            _clean_cell(it.get('title')),
+            _clean_cell(it.get('author')),
+            'Yes' if it.get('has_audiobook') else 'No',
+            _clean_cell(it.get('asin')),
+            _clean_cell(it.get('borrowed_on')),
+            _clean_cell(it.get('status')),
+            'Yes' if it.get('in_mylibrary_book') else 'No',
+            'Yes' if it.get('in_mylibrary_audiobook') else 'No',
+        ]))
+    return '\n'.join(lines) + '\n'
+
 
 
 

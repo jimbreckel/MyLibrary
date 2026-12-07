@@ -1,0 +1,74 @@
+flowchart TB
+    subgraph UI["Jetpack Compose UI (Material 3 Dark Theme)"]
+        MA["MainActivity\n(NavHost + Permissions + SAF Picker)"]
+        LS["LibraryScreen\n(Search, Sort, Continue Listening,\nStream & Download)"]
+        DS["DownloadsScreen\n(Offline Books + Local Downloads\nSAF Folders)"]
+        NPS["NowPlayingScreen\n(Full Player, Speed, Sleep Timer,\nBookmarks, Chapters, PDFs)"]
+        SS["SettingsScreen\n(LAN/External URLs, WebDAV Test,\nSync All, Storage)"]
+        MP["MiniPlayerBar\n(Persistent Bottom Controls)"]
+        MA --> LS
+        MA --> DS
+        MA --> SS
+        MA --> MP
+        MP --> NPS
+    end
+
+    VM["MainViewModel\n(StateFlow Coordinator)"]
+    LS --> VM
+    DS --> VM
+    SS --> VM
+    NPS --> VM
+
+    subgraph Player["Unified Media3 Playback Engine"]
+        PC["AudiobookPlayerController\n(Unified Transport, 5s Auto-Save,\nSleep Timer + 10s Fade-Out)"]
+        PS["PlaybackService\n(Foreground MediaSessionService,\nExoPlayer, Audio Focus,\nLockscreen & Bluetooth)"]
+        PC <-->|"MediaController / SessionToken"| PS
+    end
+
+    VM --> PC
+
+    subgraph Data["Data, Downloads & Offline-First Sync"]
+        API["MyLibraryApiClient\n(OkHttp LAN -> External Failover)"]
+        WD["WebDavBookmarkClient\n(PROPFIND / MKCOL / GET / PUT\nBasic Auth + Failover)"]
+        BR["BookmarkRepository\n(Local JSON Cache + Conflict Merge\n+ Offline Sync Queue)"]
+        DL["AudiobookDownloader\n(Atomic .part Chapters + Cover\n+ Companion PDFs + manifest.json)"]
+        SC["LocalDownloadsScanner\n(SAF DocumentFile + Public Downloads\n+ MediaMetadataRetriever)"]
+        CFG["SettingsStore\n(SharedPreferences + SAF Tree URIs)"]
+        BR --> WD
+        BR --> API
+        DL --> API
+        API --> CFG
+        WD --> CFG
+        SC --> CFG
+    end
+
+    VM --> API
+    VM --> DL
+    VM --> SC
+    VM --> BR
+    PC --> BR
+
+    subgraph Storage["Android Device Storage"]
+        LBM["App Internal Storage\n(filesDir/bookmarks/*.json)"]
+        ADL["App Downloads\n(MyLibraryAudiobooks/[id]/)"]
+        SAF["Phone Downloads / SAF Folders\n(.m4b, .mp3, .m4a, .opus, .flac)"]
+        BR <--> LBM
+        DL <--> ADL
+        SC <--> SAF
+        PS --> ADL
+        PS --> SAF
+    end
+
+    subgraph NAS["Synology NAS (192.168.1.43 / 217.180.204.68)"]
+        WEB["mylibrary-web (Django + Gunicorn)\n:8080/mylibrary/api/audiobook/"]
+        PG[("PostgreSQL BookDB\ncatalog_audiobook_bookmarks")]
+        DAV["Synology WebDAV Server\nLAN :5005 / Ext :2005\n/common/webdav/Apps/Audiobooks/"]
+        FS[("NAS Shared Volume\n/volume1/common/Media/Audiobooks\n/volume1/common/webdav/Apps/Audiobooks")]
+        WEB <--> PG
+        WEB <--> FS
+        DAV <--> FS
+    end
+
+    API <-->|"REST + HTTP 206 Range Streams"| WEB
+    PS <-->|"HTTP 206 Byte-Range Audio"| WEB
+    WD <-->|"WebDAV JSON Sync"| DAV

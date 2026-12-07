@@ -999,6 +999,18 @@ class DashboardView(ListView):
                     output_field=IntegerField(),
                 )
                 qs = qs.annotate(_amz_order=order_expr).order_by('_amz_order')
+        elif shelf in ('ku_history', 'ku_audio'):
+            from .opds import get_dynamic_ku_history_shelf
+            ku_data = get_dynamic_ku_history_shelf()
+            ku_ids = ku_data.get('ku_audio_matched_ids', []) if shelf == 'ku_audio' else ku_data.get('ku_matched_ids', [])
+            qs = qs.filter(id__in=ku_ids)
+            if ku_ids and not query and not sort_by:
+                order_expr = Case(
+                    *[When(id=pk, then=pos) for pos, pk in enumerate(ku_ids)],
+                    default=len(ku_ids),
+                    output_field=IntegerField(),
+                )
+                qs = qs.annotate(_ku_order=order_expr).order_by('_ku_order')
         elif shelf in ('packt_owned', 'springer_owned', 'publisher_owned', 'packt_only', 'springer_only', 'publisher_only', 'missing_owned', 'packt_missing_owned', 'springer_missing_owned', 'amazon_missing_owned'):
             from .opds import get_dynamic_publisher_owned_shelf
             pub_data = get_dynamic_publisher_owned_shelf()
@@ -1453,6 +1465,12 @@ class DashboardView(ListView):
             elif shelf in ('recent_added', 'recently_added') and not item_types and not enrich_status:
                 from .opds import get_recently_added_books_shelf_ids
                 precomputed_count = len(get_recently_added_books_shelf_ids(limit=1200))
+            elif shelf in ('ku_history', 'ku_audio') and not item_types and not enrich_status:
+                from .opds import get_dynamic_ku_history_shelf
+                ku_d = get_dynamic_ku_history_shelf()
+                precomputed_count = len(
+                    ku_d.get('ku_audio_matched_ids', []) if shelf == 'ku_audio' else ku_d.get('ku_matched_ids', [])
+                )
             elif shelf in ('packt_owned', 'springer_owned', 'publisher_owned', 'packt_only', 'springer_only', 'publisher_only', 'missing_owned', 'packt_missing_owned', 'springer_missing_owned', 'amazon_missing_owned') and not item_types and not enrich_status:
                 from .opds import get_dynamic_amazon_shelf, get_dynamic_publisher_owned_shelf
                 pub_d = get_dynamic_publisher_owned_shelf()
@@ -1672,6 +1690,9 @@ class DashboardView(ListView):
 
         amz_data = get_dynamic_amazon_shelf()
         context['amazon_counts'] = amz_data.get('counts', {})
+        from .opds import get_dynamic_ku_history_shelf, lookup_ku_info_for_item
+        ku_data = get_dynamic_ku_history_shelf()
+        context['ku_counts'] = ku_data.get('counts', {})
         pub_owned_data = get_dynamic_publisher_owned_shelf()
         context['publisher_owned_counts'] = pub_owned_data.get('counts', {})
         context['missing_owned_total_count'] = len(
@@ -1726,6 +1747,8 @@ class DashboardView(ListView):
             it.moon_bookmark_info = m_info if m_info else None
             amz_info = lookup_amazon_info_for_item(it)
             it.amazon_ownership_info = amz_info if amz_info else None
+            ku_info = lookup_ku_info_for_item(it)
+            it.ku_audio_info = ku_info if ku_info else None
             pub_info = lookup_publisher_owned_info_for_item(it)
             it.publisher_ownership_info = pub_info if pub_info else None
             f_list = list(it.files.all())
@@ -3807,6 +3830,10 @@ def _compute_unenriched_books_waterfall_from_db() -> dict:
     books_1h = books_6h = books_24h = 0
     files_1h = files_6h = files_24h = 0
     with _dj_conn.cursor() as cur:
+        try:
+            cur.execute("SET LOCAL statement_timeout = '90000';")
+        except Exception:
+            pass
         cur.execute("SELECT COUNT(*) FROM public.catalog_catalogitem WHERE item_type = 'BOOK';")
         total_books_db = int((cur.fetchone() or [0])[0] or 0)
         cur.execute(sql)
@@ -4193,11 +4220,15 @@ def get_unenriched_books_waterfall_status(force_refresh: bool = False) -> dict:
     import threading as _threading
     import time as _time
 
+    _TTL_FRESH = 300.0   # 5 minutes fresh (never dogpile 1M-row aggregation every 30s!)
+    _TTL_STALE = 3600.0  # Serve stale up to 1h while at most 1 worker refreshes in background
+    _LOCK_PATH = Path('/tmp/mylibrary_unenriched_waterfall.lock')
+
     now_ts = _time.time()
     cached = _UNENRICHED_WATERFALL_CACHE.get('data')
 
     if not force_refresh:
-        if cached and (now_ts - float(cached.get('generated_epoch') or 0.0)) < 30.0:
+        if cached and (now_ts - float(cached.get('generated_epoch') or 0.0)) < _TTL_FRESH:
             out = dict(cached)
             out['from_cache'] = True
             return out
@@ -4208,12 +4239,12 @@ def get_unenriched_books_waterfall_status(force_refresh: bool = False) -> dict:
                     _UNENRICHED_WATERFALL_CACHE['data'] = disk_data
                     cached = disk_data
                     age_s = now_ts - float(disk_data.get('generated_epoch') or 0.0)
-                    if age_s < 30.0:
+                    if age_s < _TTL_FRESH:
                         out = dict(disk_data)
                         out['from_cache'] = True
                         return out
-                    if age_s < 600.0:
-                        # Serve immediately (<5ms) and refresh asynchronously in background
+                    if age_s < _TTL_STALE:
+                        # Serve immediately (<5ms) and refresh asynchronously in background (cross-worker locked)
                         if not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
                             def _bg_refresh():
                                 try:
@@ -4227,32 +4258,63 @@ def get_unenriched_books_waterfall_status(force_refresh: bool = False) -> dict:
         except Exception:
             pass
 
-    with _UNENRICHED_WATERFALL_LOCK:
-        if not force_refresh and _UNENRICHED_WATERFALL_CACHE.get('data'):
-            cur_d = _UNENRICHED_WATERFALL_CACHE['data']
-            if (_time.time() - float(cur_d.get('generated_epoch') or 0.0)) < 30.0:
-                out = dict(cur_d)
+    # Cross-worker non-blocking flock so multiple Gunicorn workers NEVER run overlapping Waterfall scans!
+    lock_fh = None
+    try:
+        import fcntl as _fcntl
+        lock_fh = open(_LOCK_PATH, 'w')
+        try:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fh.close()
+            lock_fh = None
+            if cached:
+                out = dict(cached)
                 out['from_cache'] = True
                 return out
-        _UNENRICHED_WATERFALL_CACHE['refreshing'] = True
-        try:
-            from django.db import close_old_connections
-            close_old_connections()
-            fresh = _compute_unenriched_books_waterfall_from_db()
-            _UNENRICHED_WATERFALL_CACHE['data'] = fresh
-            _UNENRICHED_WATERFALL_CACHE['updated_ts'] = _time.time()
+            if _UNENRICHED_WATERFALL_FILE.exists():
+                disk_data = _json.loads(_UNENRICHED_WATERFALL_FILE.read_text(encoding='utf-8'))
+                if isinstance(disk_data, dict) and disk_data.get('totals'):
+                    disk_data['from_cache'] = True
+                    return disk_data
+    except Exception:
+        lock_fh = None
+
+    try:
+        with _UNENRICHED_WATERFALL_LOCK:
+            if not force_refresh and _UNENRICHED_WATERFALL_CACHE.get('data'):
+                cur_d = _UNENRICHED_WATERFALL_CACHE['data']
+                if (_time.time() - float(cur_d.get('generated_epoch') or 0.0)) < _TTL_FRESH:
+                    out = dict(cur_d)
+                    out['from_cache'] = True
+                    return out
+            _UNENRICHED_WATERFALL_CACHE['refreshing'] = True
             try:
-                tmp_p = _UNENRICHED_WATERFALL_FILE.with_suffix('.json.tmp')
-                tmp_p.write_text(_json.dumps(fresh, ensure_ascii=False), encoding='utf-8')
-                _os.replace(str(tmp_p), str(_UNENRICHED_WATERFALL_FILE))
-                _UNENRICHED_WATERFALL_CACHE['disk_mtime'] = _UNENRICHED_WATERFALL_FILE.stat().st_mtime
+                from django.db import close_old_connections
+                close_old_connections()
+                fresh = _compute_unenriched_books_waterfall_from_db()
+                _UNENRICHED_WATERFALL_CACHE['data'] = fresh
+                _UNENRICHED_WATERFALL_CACHE['updated_ts'] = _time.time()
+                try:
+                    tmp_p = _UNENRICHED_WATERFALL_FILE.with_suffix('.json.tmp')
+                    tmp_p.write_text(_json.dumps(fresh, ensure_ascii=False), encoding='utf-8')
+                    _os.replace(str(tmp_p), str(_UNENRICHED_WATERFALL_FILE))
+                    _UNENRICHED_WATERFALL_CACHE['disk_mtime'] = _UNENRICHED_WATERFALL_FILE.stat().st_mtime
+                except Exception:
+                    pass
+                out = dict(fresh)
+                out['from_cache'] = False
+                return out
+            finally:
+                _UNENRICHED_WATERFALL_CACHE['refreshing'] = False
+    finally:
+        if lock_fh is not None:
+            try:
+                import fcntl as _fcntl
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                lock_fh.close()
             except Exception:
                 pass
-            out = dict(fresh)
-            out['from_cache'] = False
-            return out
-        finally:
-            _UNENRICHED_WATERFALL_CACHE['refreshing'] = False
 
 
 def _get_cached_unenriched_summary(allow_sync: bool = False) -> dict | None:
@@ -4290,7 +4352,7 @@ def _get_cached_unenriched_summary(allow_sync: bool = False) -> dict | None:
 
     if isinstance(cached, dict) and cached.get('totals') and cached.get('reconciliation'):
         age_s = now_ts - float(cached.get('generated_epoch') or 0.0)
-        if age_s > 60.0 and not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
+        if age_s > 300.0 and not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
             def _bg():
                 try:
                     get_unenriched_books_waterfall_status(force_refresh=True)
@@ -7795,13 +7857,110 @@ class AudiobookPlayerAPIView(APIView):
 
     def get(self, request):
         from .opds import (
+            _get_audiobook_webdav_dir,
+            compute_audiobook_webdav_key,
+            get_all_audiobook_bookmarks_map,
             get_audiobook_bookmark,
             inspect_audiobook_directory,
             resolve_catalog_item_by_id_or_fallback,
         )
+        # Lightweight OTA update check & APK download for MyLibrary Audio Android app
+        if request.GET.get('app_update') in ('1', 'true', 'yes'):
+            import json as _json
+            dav_dir = _get_audiobook_webdav_dir()
+            ver_file = (dav_dir / 'version.json') if dav_dir else None
+            if not ver_file or not ver_file.exists():
+                return Response({'ok': False, 'error': 'No app version.json published yet'}, status=404)
+            try:
+                vdata = _json.loads(ver_file.read_text(encoding='utf-8-sig'))
+            except Exception as exc:
+                return Response({'ok': False, 'error': f'Invalid version.json: {exc}'}, status=500)
+            vdata['ok'] = True
+            vdata['apk_url'] = '/mylibrary/api/audiobook/?app_apk=1'
+            return Response(vdata)
+
+        if request.GET.get('app_apk') in ('1', 'true', 'yes'):
+            from django.http import FileResponse
+            dav_dir = _get_audiobook_webdav_dir()
+            apk_file = (dav_dir / 'MyLibraryAudio.apk') if dav_dir else None
+            if not apk_file or not apk_file.exists():
+                return Response({'ok': False, 'error': 'MyLibraryAudio.apk not found'}, status=404)
+            resp = FileResponse(
+                open(str(apk_file), 'rb'),
+                content_type='application/vnd.android.package-archive',
+            )
+            resp['Content-Disposition'] = 'attachment; filename="MyLibraryAudio.apk"'
+            resp['Content-Length'] = str(apk_file.stat().st_size)
+            return resp
+
         item_id = (request.GET.get('item_id') or '').strip()
-        if not item_id:
-            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+        if not item_id or request.GET.get('list') in ('1', 'true', 'yes'):
+            # Fast searchable paginated list of NAS audiobooks for Android / mobile clients
+            q = (request.GET.get('q') or '').strip()
+            sort_mode = (request.GET.get('sort') or 'recent').strip().lower()
+            try:
+                page = max(1, int(request.GET.get('page') or 1))
+            except ValueError:
+                page = 1
+            try:
+                per_page = max(1, min(200, int(request.GET.get('per_page') or 60)))
+            except ValueError:
+                per_page = 60
+
+            qs = CatalogItem.objects.filter(item_type='AUDIOBOOK').prefetch_related('files')
+            if q:
+                qs = qs.filter(Q(title__icontains=q) | Q(authors__icontains=q) | Q(asin__icontains=q))
+            items_all = list(qs.order_by('title')[:2000])
+            bm_map = get_all_audiobook_bookmarks_map()
+
+            rows_out = []
+            for it in items_all:
+                f_list = list(it.files.all())
+                fp = ''
+                for fl in f_list:
+                    if str(fl.file_path or '').startswith('/audiobooks/'):
+                        fp = str(fl.file_path)
+                        break
+                if not fp and f_list:
+                    fp = str(f_list[0].file_path or '')
+                wkey = compute_audiobook_webdav_key(title=it.title or '', file_path=fp, item_id=it.id)
+                bm = bm_map.get(str(it.id)) or bm_map.get(f"key:{wkey}") or {}
+                rows_out.append({
+                    'item_id': str(it.id),
+                    'title': it.title or '',
+                    'authors': it.authors or '',
+                    'publisher': it.publisher or '',
+                    'asin': it.asin or '',
+                    'cover_url': f"/mylibrary/opds/cover/{it.id}.jpg",
+                    'dir_path': fp,
+                    'webdav_key': wkey,
+                    'bookmark_state': bm,
+                    'progress_pct': float(bm.get('progress_pct') or 0.0),
+                    'updated_epoch': float(bm.get('updated_epoch') or 0.0),
+                    'created_epoch': it.created_at.timestamp() if it.created_at else 0.0,
+                })
+
+            if sort_mode == 'recent':
+                rows_out.sort(key=lambda x: (-x['updated_epoch'], -x['created_epoch'], x['title'].lower()))
+            elif sort_mode == 'added':
+                rows_out.sort(key=lambda x: (-x['created_epoch'], x['title'].lower()))
+            elif sort_mode == 'author':
+                rows_out.sort(key=lambda x: (x['authors'].lower(), x['title'].lower()))
+            else:
+                rows_out.sort(key=lambda x: x['title'].lower())
+
+            total = len(rows_out)
+            start_i = (page - 1) * per_page
+            page_items = rows_out[start_i : start_i + per_page]
+            return Response({
+                'ok': True,
+                'total': total,
+                'page': page,
+                'per_page': per_page,
+                'has_more': (start_i + per_page) < total,
+                'items': page_items,
+            })
+
         item = resolve_catalog_item_by_id_or_fallback(item_id)
         if not item:
             return Response({'ok': False, 'error': f'Audiobook item not found: {item_id}'}, status=404)
@@ -7827,16 +7986,19 @@ class AudiobookPlayerAPIView(APIView):
         for idx_p, pdf_info in enumerate(companion_pdfs):
             pdf_info['pdf_url'] = f"/mylibrary/api/audiobook/stream/?item_id={item.id}&pdf={idx_p}"
 
-        bm_state = get_audiobook_bookmark(item.id)
+        dir_path_val = info.get('dir_path') or target_path
+        bm_state = get_audiobook_bookmark(item.id, title=item.title or '', file_path=dir_path_val)
+        wkey = compute_audiobook_webdav_key(title=item.title or '', file_path=dir_path_val, item_id=item.id)
         return Response({
             'ok': True,
             'item_id': str(item.id),
+            'webdav_key': wkey,
             'title': item.title or info.get('title') or '',
             'authors': item.authors or info.get('authors') or '',
             'publisher': item.publisher or info.get('publisher') or '',
             'asin': item.asin or info.get('asin') or '',
             'cover_url': f"/mylibrary/opds/cover/{item.id}.jpg",
-            'dir_path': info.get('dir_path') or target_path,
+            'dir_path': dir_path_val,
             'total_size': info.get('total_size') or 0,
             'total_duration_sec': info.get('total_duration_sec') or 0.0,
             'formatted_duration': info.get('formatted_duration') or '0:00',

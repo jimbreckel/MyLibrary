@@ -1,0 +1,46 @@
+sequenceDiagram
+    autonumber
+    actor User as Listener (Android)
+    participant PC as AudiobookPlayerController
+    participant BR as BookmarkRepository
+    participant Local as Local JSON Cache
+    participant WD as WebDavBookmarkClient
+    participant LAN as NAS WebDAV LAN<br/>(192.168.1.43:5005)
+    participant EXT as NAS WebDAV External<br/>(217.180.204.68:2005)
+    participant ML as mylibrary-web<br/>(/webdav/Apps/Audiobooks)
+
+    Note over User,ML: 1. Opening an Audiobook (Stream, Downloaded, or Local Downloads)
+    User->>PC: Tap Audiobook to Play
+    PC->>BR: resolveMergedState(bookKey, serverState)
+    BR->>Local: loadLocal(bookKey.json)
+    Local-->>BR: localState (updated_epoch, pins, deleted_ids)
+    BR->>WD: fetchBookmark(bookKey)
+    WD->>LAN: GET /common/webdav/Apps/Audiobooks/<bookKey>.json (3.5s timeout)
+    alt On Home Wi-Fi (LAN reachable)
+        LAN-->>WD: 200 OK (remote JSON)
+    else Away on Cellular (LAN unreachable)
+        LAN--xWD: Connect Timeout
+        WD->>EXT: GET /common/webdav/Apps/Audiobooks/<bookKey>.json
+        EXT-->>WD: 200 OK (remote JSON)
+    end
+    WD-->>BR: remoteState
+    BR->>BR: mergeBookmarkStates(local, server, remote)<br/>Newest updated_epoch wins position<br/>Union-merge pins minus deleted_ids
+    BR->>Local: saveLocal(mergedState)
+    BR-->>PC: Resume exact chapter, position & speed
+
+    Note over User,ML: 2. Saving Position (Every 5s / Pause / Seek / Manual or Sleep Bookmark)
+    PC->>BR: savePosition(chapter, posSec, rate, label?)
+    BR->>Local: Atomic write (.tmp -> .json) with dirtyForSync=true
+    BR->>WD: pushBookmark(state)
+    alt Online (LAN or External WebDAV reachable)
+        WD->>LAN: PUT /Apps/Audiobooks/<bookKey>.json (MKCOL if 404/409)
+        LAN-->>WD: 201 Created / 204 No Content
+        BR->>Local: Mark dirtyForSync=false ("WebDAV ✓")
+    else Offline (Airplane Mode / No Signal)
+        WD--xBR: IOException
+        BR->>Local: Keep dirtyForSync=true ("Saved offline - queued")
+    end
+    opt MyLibrary Book (catalogItemId present)
+        BR->>ML: POST /mylibrary/api/audiobook/ (save_position / add_bookmark)
+        ML->>ML: Update PostgreSQL + Mirror to /webdav/Apps/Audiobooks/<bookKey>.json
+    end

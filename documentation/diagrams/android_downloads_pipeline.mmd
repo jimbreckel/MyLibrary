@@ -1,0 +1,33 @@
+flowchart LR
+    subgraph Sources["Audiobook Sources"]
+        S1["MyLibrary NAS Library\n(/api/audiobook/?list=1\n& ?item_id=...)"]
+        S2["App Offline Downloads\n(ExternalFilesDir/Downloads/\nMyLibraryAudiobooks/[id]/)"]
+        S3["Phone Local Downloads\n(SAF OpenDocumentTree &\nPublic Downloads Folder)"]
+    end
+
+    subgraph DownloadPipe["MyLibrary Offline Downloader"]
+        D1["Fetch Full Detail\n(Chapters + Cover + PDFs)"]
+        D2["Stream Each Chapter\nch_0000.m4b.part -> ch_0000.m4b"]
+        D3["Download cover.jpg\n& companion_N.pdf"]
+        D4["Atomic Write\nmanifest.json.tmp -> manifest.json"]
+        S1 -->|"Download Button"| D1 --> D2 --> D3 --> D4 --> S2
+    end
+
+    subgraph LocalPipe["LocalDownloadsScanner"]
+        L1["Filter Audio Extensions\n(.m4b .m4a .mp3 .opus .ogg .flac .aac .wav)"]
+        L2["Natural Chapter Sort\n(Zero-padded numeric order)"]
+        L3["Extract Metadata & Duration\n(MediaMetadataRetriever +\nM4bChapterParser: QuickTime chap\n& Nero chpl + Cover/PDFs)"]
+        S3 --> L1 --> L2 --> L3
+    end
+
+    subgraph KeyGen["Unified Model & Cross-Device Bookmark Key"]
+        K1["computeWebDavBookKey()\nNormalize folder/title -> [slug]\nStrip audio ext & Audible ASIN"]
+        UM["Unified Audiobook Object\n(id, webdavKey, chapters[],\ncoverUrl, companionPdfs[], source)"]
+        K1 --> UM
+    end
+
+    S1 -->|"Stream (HTTP 206)"| K1
+    S2 -->|"Auto-preferred Offline Copy"| K1
+    L3 --> K1
+
+    UM --> PLAY["AudiobookPlayerController\n+ Media3 ExoPlayer\n(Identical Controls & WebDAV Sync)"]

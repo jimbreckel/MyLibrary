@@ -1,0 +1,36 @@
+flowchart LR
+    subgraph Env["Local Windows Toolchain (LOCALAPPDATA/Android)"]
+        JDK["Portable Microsoft OpenJDK 17\njdk17/jdk-17.0.21.1+2"]
+        SDK["Android SDK 35\nplatform-tools, android-35,\nbuild-tools 35.0.0 & 34.0.0"]
+        GR["Gradle 8.11.1\ngradle.bat (--no-daemon)"]
+        LP["local.properties\nsdk.dir -> Android/Sdk"]
+    end
+
+    subgraph Build["One-Command Build (android_audiobook_app/build_apk.ps1)"]
+        SRC["Kotlin 2.0 + Compose BOM\n+ Media3 1.5.1 + OkHttp + Coil"]
+        CAT["gradle/libs.versions.toml\n+ app/build.gradle.kts"]
+        TASK["gradle assembleDebug --no-daemon"]
+        APK["app/build/outputs/apk/debug/\napp-debug.apk (19.68 MB)"]
+        SRC --> TASK
+        CAT --> TASK
+        JDK --> TASK
+        SDK --> TASK
+        GR --> TASK
+        LP --> TASK
+        TASK --> APK
+    end
+
+    subgraph Deploy["Install onto Android Device"]
+        USB["Option A: USB Cable\nadb.exe install -r app-debug.apk"]
+        WIFI["Option B: Wi-Fi / WebDAV\nU:/webdav/Apps/Audiobooks/\nMyLibraryAudio.apk"]
+        PHONE["Android Phone (API 26-35)\nMyLibrary Audio Installed"]
+        APK --> USB --> PHONE
+        APK --> WIFI --> PHONE
+    end
+
+    subgraph Profile["Antigravity Global Profile"]
+        PLG["~/.gemini/config/plugins/android-dev/\nAGENTS.md + 2 Skills + android-architect"]
+    end
+
+    PLG -.->|"Automates builds & adb"| TASK
+    PLG -.->|"Crash triage via adb logcat"| PHONE

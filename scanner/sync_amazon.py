@@ -515,6 +515,243 @@ def fetch_amazon_via_browser(
     return items_list
 
 
+KU_AUDIOLIST_DIR = Path(__file__).resolve().parent.parent / "documentation" / "audiolist"
+KU_AUDIOLIST_CSV = KU_AUDIOLIST_DIR / "ku_audiolist.csv"
+
+
+def _parse_ku_loans_html_py(html: str) -> List[Dict[str, Any]]:
+    """Parse Amazon `/kindle-dbs/hz/ajax/getLoans` HTML into structured KU item dicts."""
+    import html as _html
+
+    out: List[Dict[str, Any]] = []
+    if not html:
+        return out
+    blocks = re.split(r'(?=<div\s+id="item-[A-Z0-9]{10}")', html, flags=re.IGNORECASE)
+    for blk in blocks:
+        m_id = re.search(r'<div\s+id="item-([A-Z0-9]{10})"', blk, flags=re.IGNORECASE)
+        if not m_id:
+            continue
+        asin = m_id.group(1).upper()
+        title = ""
+        m_hid = re.search(rf'id="itemTitle-{re.escape(asin)}"[^>]*>([\s\S]*?)</span>', blk, flags=re.IGNORECASE)
+        if m_hid:
+            title = _html.unescape(re.sub(r"<[^>]+>", "", m_hid.group(1))).strip()
+        if not title:
+            m_alt = re.search(r'class="[^"]*kuCoverImageLink[^"]*"[\s\S]*?<img[^>]+alt="([^"]+)"', blk, flags=re.IGNORECASE)
+            if m_alt:
+                title = re.sub(r",\s*\d+\s+of\s+\d+\s*$", "", _html.unescape(m_alt.group(1))).strip()
+        if not title:
+            m_sp = re.search(r'class="[^"]*a-size-base-plus[^"]*a-text-bold[^"]*"[^>]*>([\s\S]*?)</span>', blk, flags=re.IGNORECASE)
+            if m_sp:
+                title = _html.unescape(re.sub(r"<[^>]+>", "", m_sp.group(1))).strip()
+        if not title:
+            continue
+
+        author = "Unknown Author"
+        m_auth = re.search(r'<span[^>]*class="[^"]*a-size-base[^"]*"[^>]*>\s*by\s+([^<]+)</span>', blk, flags=re.IGNORECASE)
+        if m_auth:
+            author = _html.unescape(m_auth.group(1)).strip() or "Unknown Author"
+
+        has_audiobook = bool(re.search(r"21I32Rj92SL", blk, flags=re.IGNORECASE))
+        m_date = re.search(r"Borrowed\s+on:\s*([^<\n]+)", blk, flags=re.IGNORECASE)
+        borrowed_on = _html.unescape(m_date.group(1)).strip() if m_date else ""
+        is_returned = bool(re.search(r">\s*Returned\s*<", blk, flags=re.IGNORECASE))
+        status_str = "Returned" if is_returned else ("Current" if re.search(r"returnActionContainer-|readNowButton", blk, flags=re.IGNORECASE) else "Returned")
+
+        out.append({
+            "asin": asin,
+            "title": re.sub(r"\s+", " ", title),
+            "author": re.sub(r"\s+", " ", author),
+            "has_audiobook": has_audiobook,
+            "borrowed_on": borrowed_on,
+            "status": status_str,
+        })
+    return out
+
+
+def fetch_and_sync_ku_history(
+    server_url: str,
+    api_token: str,
+    incremental: bool = True,
+    stop_after_known: int = 5,
+    headless: bool = False,
+    browser_channel: str = "chrome",
+    csv_output: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Fetch Kindle+ Central (`https://www.amazon.com/gp/kindle/ku/ku_central`) borrowed history
+    in newest-first order via Amazon's paginated `getLoans` endpoint.
+    When `incremental=True`, automatically stops once `stop_after_known` consecutive already-processed
+    items are encountered, pushes new items to `/api/sync/ku-history/`, and writes the semicolon-delimited
+    audiolist CSV to `documentation/audiolist/ku_audiolist.csv`.
+    """
+    from playwright.sync_api import sync_playwright
+
+    ku_url = f"{server_url.rstrip('/')}/api/sync/ku-history/"
+    headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
+
+    known_keys: set = set()
+    known_asins: set = set()
+    if incremental:
+        try:
+            r_cp = requests.get(f"{ku_url}?include_items=0", headers=headers, timeout=30)
+            if r_cp.ok:
+                d_cp = r_cp.json()
+                known_keys = {str(k).upper() for k in (d_cp.get("known_keys") or [])}
+                known_asins = {str(a).upper() for a in (d_cp.get("known_asins") or [])}
+                print(f"Loaded {len(known_asins):,} already-processed KU items from MyLibrary (incremental mode).")
+        except Exception as e:
+            print(f"[WARN] Could not load existing KU checkpoints from MyLibrary: {e}")
+
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    channels = [browser_channel] + [c for c in ("chrome", "msedge") if c != browser_channel]
+    collected: List[Dict[str, Any]] = []
+    seen_local: set = set()
+    consecutive_known = 0
+    stopped_early = False
+
+    with sync_playwright() as p:
+        context = None
+        for ch in channels:
+            try:
+                context = p.chromium.launch_persistent_context(
+                    user_data_dir=str(PROFILE_DIR),
+                    channel=ch,
+                    headless=headless,
+                    viewport={"width": 1280, "height": 900},
+                )
+                break
+            except Exception:
+                continue
+        if context is None:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                headless=headless,
+                viewport={"width": 1280, "height": 900},
+            )
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto("https://www.amazon.com/gp/kindle/ku/ku_central?ref_=nav_AccountFlyout_ku", wait_until="domcontentloaded", timeout=60000)
+        _wait_for_stable_page(page, settle_sec=2.0)
+
+        if "signin" in page.url.lower() or "ap/signin" in page.url.lower():
+            print("Please sign in to Amazon in the opened browser window to sync Kindle+ Central...")
+            for _ in range(300):
+                time.sleep(2)
+                if "ku_central" in page.url.lower() and "signin" not in page.url.lower():
+                    break
+            _wait_for_stable_page(page, settle_sec=2.0)
+
+        page_html = page.content()
+        csrf_token = ""
+        for pat in (
+            r'name=["\']anti-csrftoken-a2z["\'][^>]+value=["\']([^"\']+)["\']',
+            r'value=["\']([^"\']+)["\'][^>]+name=["\']anti-csrftoken-a2z["\']',
+            r'["\']x-csrftoken["\']\s*[:=]\s*["\']([^"\']+)["\']',
+            r'csrfToken\s*[:=]\s*["\']([^"\']+)["\']',
+        ):
+            m_c = re.search(pat, page_html, flags=re.IGNORECASE)
+            if m_c:
+                csrf_token = m_c.group(1)
+                break
+
+        max_pages = 100 if incremental else 500
+        for page_idx in range(max_pages):
+            start_idx = page_idx * 20
+            res = _safe_evaluate(
+                page,
+                """async ({ startIndex, csrfToken }) => {
+                    const headers = {
+                        'Content-Type': 'application/json',
+                        'Accept': 'text/html, */*; q=0.01',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    };
+                    if (csrfToken) headers['x-csrftoken'] = csrfToken;
+                    const r = await fetch('https://www.amazon.com/kindle-dbs/hz/ajax/getLoans', {
+                        method: 'POST',
+                        headers,
+                        credentials: 'include',
+                        body: JSON.stringify({
+                            programChannelPairs: [{ programName: 'KINDLE_UNLIMITED', channelName: 'ALL_YOU_CAN_READ' }],
+                            includeActive: true,
+                            includeExpired: true,
+                            startIndex,
+                            sortField: 'DATE',
+                            sortDirection: 'DESCENDING',
+                            queryToken: null
+                        })
+                    });
+                    return { ok: r.ok, status: r.status, html: await r.text() };
+                }""",
+                {"startIndex": start_idx, "csrfToken": csrf_token},
+            )
+            if not res or not res.get("ok"):
+                if page_idx == 0:
+                    batch = _parse_ku_loans_html_py(page_html)
+                else:
+                    break
+            else:
+                batch = _parse_ku_loans_html_py(res.get("html") or "")
+
+            if not batch:
+                break
+
+            for it in batch:
+                k_up = f"{it['asin']}|{it['borrowed_on']}".upper()
+                if k_up in seen_local:
+                    continue
+                seen_local.add(k_up)
+                collected.append(it)
+                if incremental and (k_up in known_keys or (not it["borrowed_on"] and it["asin"] in known_asins)):
+                    consecutive_known += 1
+                    if consecutive_known >= stop_after_known:
+                        stopped_early = True
+                        break
+                else:
+                    consecutive_known = 0
+
+            if page_idx == 0 or (page_idx + 1) % 5 == 0 or stopped_early:
+                print(f"  -> Page {page_idx + 1}: {len(collected):,} KU items fetched so far...")
+            if stopped_early or len(batch) < 20:
+                break
+            time.sleep(0.2)
+
+        context.close()
+
+    if stopped_early:
+        print(f"Stopped early after encountering {stop_after_known} consecutive already-processed items.")
+
+    last_res: Dict[str, Any] = {}
+    chunk_size = 500
+    for i in range(0, len(collected), chunk_size):
+        chunk = collected[i : i + chunk_size]
+        is_final = (i + chunk_size) >= len(collected)
+        r_post = requests.post(
+            ku_url,
+            json={"items": chunk, "incremental": incremental, "reconcile": is_final},
+            headers=headers,
+            timeout=120,
+        )
+        if r_post.ok:
+            last_res = r_post.json()
+
+    # Download authoritative semicolon-delimited CSV (including In MyLibrary Book / Audiobook flags)
+    target_csv = csv_output or KU_AUDIOLIST_CSV
+    target_csv.parent.mkdir(parents=True, exist_ok=True)
+    r_csv = requests.get(f"{ku_url}?export=csv", headers=headers, timeout=60)
+    if r_csv.ok:
+        target_csv.write_text(r_csv.text, encoding="utf-8")
+        print(f"Wrote semicolon-delimited KU audiolist CSV to: {target_csv}")
+
+    cnts = last_res.get("counts") or {}
+    print(
+        f"KU Sync Complete: fetched={len(collected):,} | total_tracked={cnts.get('total', 0):,} | "
+        f"with_audiobook={cnts.get('with_audiobook', 0):,} | "
+        f"in_mylibrary_book={cnts.get('in_mylibrary_book', 0):,} | "
+        f"in_mylibrary_audiobook={cnts.get('in_mylibrary_audiobook', 0):,}"
+    )
+    return last_res
+
+
 def push_items_to_mylibrary(server_url: str, api_token: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Push the batch of Amazon Kindle / Kindle+ / Audible items & bookmarks to MyLibrary in safe chunks."""
     url = f"{server_url.rstrip('/')}/api/sync/amazon/"
@@ -632,15 +869,26 @@ def main() -> int:
         "command",
         nargs="?",
         default="sync",
-        choices=["sync", "kindle", "kindle-cloud", "audible", "import-file"],
-        help="Sync mode: 'sync' (both Kindle + Audible, default), 'kindle', 'audible', or 'import-file'",
+        choices=["sync", "kindle", "kindle-cloud", "audible", "ku", "ku-history", "import-file"],
+        help="Sync mode: 'sync' (Kindle + Audible), 'kindle', 'audible', 'ku' (Kindle+ Central incremental history), or 'import-file'",
     )
     parser.add_argument("file", nargs="?", default="", help="JSON/CSV file path when using 'import-file'")
     parser.add_argument("--server", default=DEFAULT_SERVER_URL, help=f"MyLibrary base URL (default: {DEFAULT_SERVER_URL})")
     parser.add_argument("--token", default=DEFAULT_API_TOKEN, help="Scanner API token")
     parser.add_argument("--browser", default="chrome", choices=["chrome", "msedge"], help="Browser to use (default: chrome)")
     parser.add_argument("--headless", action="store_true", help="Run browser in headless mode (after initial login)")
+    parser.add_argument("--full", action="store_true", help="For 'ku' mode: sweep entire Kindle+ borrow history instead of stopping at already-processed items")
     args = parser.parse_args()
+
+    if args.command in ("ku", "ku-history"):
+        fetch_and_sync_ku_history(
+            server_url=args.server,
+            api_token=args.token,
+            incremental=(not args.full),
+            headless=args.headless,
+            browser_channel=args.browser,
+        )
+        return 0
 
     if args.command == "import-file":
         target_file = args.file or str(EXPORT_JSON_PATH)

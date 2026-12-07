@@ -476,6 +476,18 @@
                         <span><i class="fa-solid fa-bolt" style="color:#2dd4bf;"></i> Kindle+ (KU / Prime)</span>
                         <small style="color:#2dd4bf; font-weight:700;">{{ amazon_counts.kindle_plus|default:0|intcomma }}</small>
                     </a>
+                    <a href="{% url 'catalog:dashboard' %}?shelf=ku_history"
+                        style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.4rem 0.6rem; border-radius:8px; font-size:0.84rem; color:{% if selected_shelf == 'ku_history' %}#fb923c{% else %}#cbd5e1{% endif %}; background:{% if selected_shelf == 'ku_history' %}rgba(227,119,18,0.18){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf == 'ku_history' %}rgba(227,119,18,0.48){% else %}transparent{% endif %};"
+                        title="MyLibrary books &amp; audiobooks matched to your Amazon Kindle+ Central borrow history ({{ ku_counts.total|default:0|intcomma }} total KU titles tracked)">
+                        <span style="display:inline-flex; align-items:center; gap:0.4rem;"><img src="{% static 'img/kindleplus.svg' %}" alt="Kindle+" style="height:12px; width:auto;"> History</span>
+                        <small style="color:#fb923c; font-weight:700;">{{ ku_counts.matched_items|default:0|intcomma }}</small>
+                    </a>
+                    <a href="{% url 'catalog:dashboard' %}?shelf=ku_audio"
+                        style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.4rem 0.6rem; border-radius:8px; font-size:0.84rem; color:{% if selected_shelf == 'ku_audio' %}#fdba74{% else %}#cbd5e1{% endif %}; background:{% if selected_shelf == 'ku_audio' %}rgba(227,119,18,0.2){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf == 'ku_audio' %}rgba(227,119,18,0.52){% else %}transparent{% endif %};"
+                        title="MyLibrary items matched to Kindle+ titles that include the Audible Audiobook ({{ ku_counts.with_audiobook|default:0|intcomma }} KU titles with audiobook)">
+                        <span style="display:inline-flex; align-items:center; gap:0.4rem;"><img src="{% static 'img/kindleplusaudio.svg' %}" alt="Kindle+ Audio" style="height:13px; width:auto;"> Audio</span>
+                        <small style="color:#fdba74; font-weight:700;">{{ ku_counts.matched_audio_items|default:0|intcomma }}</small>
+                    </a>
                     <a href="{% url 'catalog:dashboard' %}?shelf=amazon_bookmarked"
                         style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.4rem 0.6rem; border-radius:8px; font-size:0.84rem; color:{% if selected_shelf == 'amazon_bookmarked' %}#f59e0b{% else %}#cbd5e1{% endif %}; background:{% if selected_shelf == 'amazon_bookmarked' %}rgba(245,158,11,0.16){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf == 'amazon_bookmarked' %}rgba(245,158,11,0.38){% else %}transparent{% endif %};"
                         title="Amazon Kindle books with reading progress, bookmarks, or highlights/notes">
@@ -731,6 +743,10 @@
                 {% elif selected_shelf == 'kindle_plus' %}
                 &mdash; <span style="color:#2dd4bf; font-weight:600;"><i class="fa-solid fa-bolt"></i> Kindle+ (Kindle
                     Unlimited / Prime Reading)</span>
+                {% elif selected_shelf == 'ku_history' %}
+                &mdash; <span style="color:#fb923c; font-weight:600; display:inline-flex; align-items:center; gap:0.4rem;"><img src="{% static 'img/kindleplus.svg' %}" alt="Kindle+" style="height:13px; width:auto;"> Borrowed History in MyLibrary ({{ ku_counts.total|default:0|intcomma }} tracked)</span>
+                {% elif selected_shelf == 'ku_audio' %}
+                &mdash; <span style="color:#fdba74; font-weight:600; display:inline-flex; align-items:center; gap:0.4rem;"><img src="{% static 'img/kindleplusaudio.svg' %}" alt="Kindle+ Audio" style="height:14px; width:auto;"> Kindle+ Titles with Included Audiobook in MyLibrary ({{ ku_counts.with_audiobook|default:0|intcomma }} KU audio tracked)</span>
                 {% elif selected_shelf == 'amazon_bookmarked' %}
                 &mdash; <span style="color:#f59e0b; font-weight:600;"><i class="fa-solid fa-book-bookmark"></i> Amazon
                     Kindle Bookmarked &amp; Reading</span>
@@ -1095,6 +1111,77 @@
                 </div>
             </div>
         </div>
+
+        {% if selected_shelf and selected_shelf in 'ku_history,ku_audio,kindle_plus' %}
+        <!-- Kindle+ Central Incremental History & Audiobook Sync Toolbar -->
+        <div id="ku-history-sync-toolbar"
+            style="background:linear-gradient(135deg, rgba(15,23,42,0.95), rgba(30,41,59,0.92)); border:1px solid rgba(227,119,18,0.55); border-radius:14px; padding:0.85rem 1.1rem; margin-bottom:1.1rem; display:flex; flex-direction:column; gap:0.65rem; box-shadow:0 10px 28px rgba(0,0,0,0.35);">
+            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.75rem;">
+                <div style="display:flex; align-items:center; gap:0.65rem; flex-wrap:wrap;">
+                    <span style="display:inline-flex; align-items:center; gap:0.45rem; font-size:0.88rem; font-weight:800; color:#fb923c;">
+                        <img src="{% static 'img/kindleplusaudio.svg' %}" alt="Kindle+ Audio" style="height:15px; width:auto;">
+                        Kindle+ Borrowed &amp; Audiobook Sync
+                    </span>
+                    <div style="display:inline-flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                        <span style="font-size:0.74rem; font-weight:700; padding:0.22rem 0.55rem; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(227,119,18,0.5); color:#fdba74;">
+                            KU Tracked: {{ ku_counts.total|default:0|intcomma }}
+                        </span>
+                        <span style="font-size:0.74rem; font-weight:700; padding:0.22rem 0.55rem; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(192,132,252,0.5); color:#d8b4fe;">
+                            KU w/ Audio: {{ ku_counts.with_audiobook|default:0|intcomma }}
+                        </span>
+                        <span style="font-size:0.74rem; font-weight:700; padding:0.22rem 0.55rem; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(74,222,128,0.5); color:#4ade80;">
+                            In MyLibrary Book: {{ ku_counts.in_mylibrary_book|default:0|intcomma }}
+                        </span>
+                        <span style="font-size:0.74rem; font-weight:700; padding:0.22rem 0.55rem; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(56,189,248,0.5); color:#38bdf8;">
+                            In MyLibrary Audiobook: {{ ku_counts.in_mylibrary_audiobook|default:0|intcomma }}
+                        </span>
+                        <span style="font-size:0.74rem; font-weight:700; padding:0.22rem 0.55rem; border-radius:999px; background:rgba(15,23,42,0.78); border:1px solid rgba(244,63,94,0.55); color:#fda4af;"
+                            title="Tracked Kindle+ titles with audiobook that are NOT yet in MyLibrary Audiobooks">
+                            Missing KU Audio: {{ ku_counts.missing_audiobook|default:0|intcomma }}
+                        </span>
+                    </div>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.5rem;">
+                    <button type="button" id="btn-ku-return-and-checkout-20"
+                        onclick="if(window.returnAllAndCheckoutNext20KuAudio) window.returnAllAndCheckoutNext20KuAudio(this);"
+                        title="Syncs newly added NAS audiobooks, returns ALL currently borrowed Kindle+ titles, then checks out the next 19 oldest Kindle+ audiobooks NOT already in MyLibrary Audiobooks ($0.00 KU borrows only)"
+                        style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.44rem 0.88rem; border-radius:9px; font-size:0.78rem; font-weight:800; cursor:pointer; background:linear-gradient(135deg, rgba(227,119,18,0.38), rgba(168,85,247,0.34)); border:1px solid rgba(251,146,60,0.85); color:#fff7ed;">
+                        <i class="fa-solid fa-headphones"></i> <span>Return All &amp; Checkout Next 19 Missing Audiobooks</span>
+                    </button>
+                    <button type="button" id="btn-ku-return-all"
+                        onclick="if(window.returnAllKindlePlus) window.returnAllKindlePlus(this);"
+                        title="Return all currently active Kindle+ borrows on Amazon Kindle+ Central"
+                        style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.44rem 0.8rem; border-radius:9px; font-size:0.78rem; font-weight:700; cursor:pointer; background:rgba(244,63,94,0.18); border:1px solid rgba(244,63,94,0.55); color:#fda4af;">
+                        <i class="fa-solid fa-rotate-left"></i> <span>Return All Active KU</span>
+                    </button>
+                    <button type="button" id="btn-sync-ku-incremental"
+                        onclick="if(window.syncKindlePlusHistory) window.syncKindlePlusHistory(true, this);"
+                        title="Fetch newly borrowed Kindle+ titles from Amazon KU Central and automatically stop once already-processed items are reached"
+                        style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.44rem 0.85rem; border-radius:9px; font-size:0.78rem; font-weight:700; cursor:pointer; background:rgba(227,119,18,0.24); border:1px solid rgba(227,119,18,0.72); color:#fed7aa;">
+                        <i class="fa-solid fa-arrows-rotate"></i> <span>Sync New KU Updates</span>
+                    </button>
+                    <button type="button" id="btn-sync-ku-full"
+                        onclick="if(window.syncKindlePlusHistory) window.syncKindlePlusHistory(false, this);"
+                        title="Sweep your entire Amazon Kindle+ Central borrow history (back to 2019) and update all badges &amp; audiolist"
+                        style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.44rem 0.8rem; border-radius:9px; font-size:0.78rem; font-weight:700; cursor:pointer; background:rgba(56,189,248,0.16); border:1px solid rgba(56,189,248,0.5); color:#bae6fd;">
+                        <i class="fa-solid fa-clock-rotate-left"></i> <span>Full KU History Sweep</span>
+                    </button>
+                    <button type="button" id="btn-reconcile-ku"
+                        onclick="if(window.reconcileKindlePlusHistory) window.reconcileKindlePlusHistory(this);"
+                        title="Re-match stored KU titles against newly added MyLibrary Books and Audiobooks"
+                        style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.44rem 0.8rem; border-radius:9px; font-size:0.78rem; font-weight:700; cursor:pointer; background:rgba(74,222,128,0.15); border:1px solid rgba(74,222,128,0.48); color:#86efac;">
+                        <i class="fa-solid fa-link"></i> <span>Re-Match Library</span>
+                    </button>
+                    <a href="{% url 'catalog:api_sync_ku_history' %}?export=csv"
+                        title="Download semicolon-delimited KU audiolist CSV (Title;Author;Includes Audiobook;ASIN;Borrowed On;Status;In MyLibrary Book;In MyLibrary Audiobook)"
+                        style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.44rem 0.8rem; border-radius:9px; font-size:0.78rem; font-weight:700; text-decoration:none; background:rgba(148,163,184,0.16); border:1px solid rgba(148,163,184,0.45); color:#e2e8f0;">
+                        <i class="fa-solid fa-file-csv"></i> <span>Export ; CSV</span>
+                    </a>
+                </div>
+            </div>
+            <div id="ku-sync-status-line" style="display:none; font-size:0.78rem; padding:0.45rem 0.7rem; border-radius:8px; background:rgba(2,6,23,0.72); border:1px solid rgba(227,119,18,0.4); color:#e2e8f0;"></div>
+        </div>
+        {% endif %}
 
         {% if selected_shelf and selected_shelf in 'amazon,kindle_plus,amazon_bookmarked,audible,amazon_only,amazon_matched,amazon_newer_edition,amazon_all' %}
         <!-- Kindle Delivery & Local Kindle Cleanup Bar (All Amazon Shelves) -->
@@ -1507,11 +1594,15 @@
                     </span>
                     {% elif item.amazon_ownership_info.is_kindle_plus %}
                     <span
-                        style="position:absolute; top:8px; left:8px; background:rgba(15,23,42,0.92); border:1px solid rgba(45,212,191,0.65); color:#2dd4bf; font-size:0.68rem; font-weight:700; padding:0.18rem 0.5rem; border-radius:999px; backdrop-filter:blur(4px);"
-                        title="{{ item.amazon_ownership_info.badge_label }} — Read in Amazon Kindle App">
-                        <i class="fa-solid fa-bolt"></i> {{ item.amazon_ownership_info.short_badge }}
+                        style="position:absolute; top:8px; left:8px; display:inline-flex; align-items:center; gap:4px; background:rgba(15,23,42,0.94); border:1px solid rgba(227,119,18,0.72); color:#fdba74; font-size:0.68rem; font-weight:700; padding:0.2rem 0.48rem; border-radius:999px; backdrop-filter:blur(4px);"
+                        title="{{ item.amazon_ownership_info.badge_label }}{% if item.ku_audio_info and item.ku_audio_info.has_audiobook %} (Includes Audible Audiobook){% endif %} — Read in Amazon Kindle App">
+                        {% if item.ku_audio_info and item.ku_audio_info.has_audiobook %}
+                        <img src="{% static 'img/kindleplusaudio.svg' %}" alt="Kindle+ with Audiobook" style="height:14px; width:auto; display:block;">
+                        {% else %}
+                        <img src="{% static 'img/kindleplus.svg' %}" alt="Kindle+" style="height:13px; width:auto; display:block;">
+                        {% endif %}
                         {% if item.amazon_ownership_info.percentage_read %}<span
-                            style="color:#f8fafc; margin-left:3px;">&middot; {{ item.amazon_ownership_info.percentage_read }}%</span>{% endif %}
+                            style="color:#f8fafc; margin-left:2px;">&middot; {{ item.amazon_ownership_info.percentage_read }}%</span>{% endif %}
                     </span>
                     {% else %}
                     <span
@@ -1530,6 +1621,19 @@
                             class="fa-solid {% if item.publisher_ownership_info.is_missing_owned %}fa-ghost{% elif item.publisher_ownership_info.source == 'SPRINGER' %}fa-graduation-cap{% else %}fa-building-columns{% endif %}"></i>
                         {{ item.publisher_ownership_info.short_badge }}
                     </span>
+                    {% endif %}
+                    {% if item.ku_audio_info %}
+                    {% if not item.amazon_ownership_info or not item.amazon_ownership_info.is_kindle_plus %}
+                    <span class="card-ku-badge"
+                        style="position:absolute; top:{% if item.amazon_ownership_info or item.publisher_ownership_info %}34px{% else %}8px{% endif %}; left:8px; display:inline-flex; align-items:center; gap:4px; background:rgba(15,23,42,0.94); border:1px solid rgba(227,119,18,0.78); padding:0.2rem 0.48rem; border-radius:999px; backdrop-filter:blur(4px); box-shadow:0 2px 8px rgba(0,0,0,0.45);"
+                        title="{% if item.ku_audio_info.has_audiobook %}Kindle+ with Included Audiobook{% else %}Kindle+ Borrowed{% endif %}{% if item.ku_audio_info.borrowed_on %} (Borrowed {{ item.ku_audio_info.borrowed_on }}){% endif %} | Book in MyLibrary: {% if item.ku_audio_info.in_mylibrary_book %}Yes{% else %}No{% endif %}, Audiobook in MyLibrary: {% if item.ku_audio_info.in_mylibrary_audiobook %}Yes{% else %}No{% endif %}">
+                        {% if item.ku_audio_info.has_audiobook %}
+                        <img src="{% static 'img/kindleplusaudio.svg' %}" alt="Kindle+ with Audiobook" style="height:14px; width:auto; display:block;">
+                        {% else %}
+                        <img src="{% static 'img/kindleplus.svg' %}" alt="Kindle+" style="height:13px; width:auto; display:block;">
+                        {% endif %}
+                    </span>
+                    {% endif %}
                     {% endif %}
                     {% if item.amazon_ownership_info %}
                     {% if item.amazon_ownership_info.has_local_file or item.files.all %}
@@ -3115,7 +3219,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
 {% block extra_js %}
 <script>window.VX_UNLOCKED = {% if vx_unlocked %}true{% else %}false{% endif %};</script>
-<script src="{% static 'js/search.js' %}?v=20261202b"></script>
+<script src="{% static 'js/search.js' %}?v=20261206a"></script>
 <script>
     (function () {
         const BASE_PREFIX = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';
@@ -3608,6 +3712,222 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             showKindleStatus(`<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Loaded <strong>${resp.devices.length}</strong> registered Kindle device(s) from your Amazon account.`, 'rgba(74,222,128,0.5)');
         };
 
+        window.syncKindlePlusHistory = async function (incremental, btnEl) {
+            const statusEl = document.getElementById('ku-sync-status-line');
+            const setKuStatus = (html, borderColor) => {
+                if (!statusEl) return;
+                statusEl.style.display = 'block';
+                statusEl.style.borderColor = borderColor || 'rgba(227,119,18,0.5)';
+                statusEl.innerHTML = html;
+            };
+            if (btnEl) btnEl.disabled = true;
+            try {
+                if (!(await ensureKuExtensionReady(setKuStatus))) return;
+                const modeLabel = incremental ? 'Incremental Update (stops at already-processed items)' : 'Full Borrow History Sweep';
+                setKuStatus(`<i class="fa-solid fa-spinner fa-spin" style="color:#fb923c;"></i> Loading existing KU checkpoints from MyLibrary (${modeLabel})...`, 'rgba(227,119,18,0.55)');
+                const cpResp = await fetch(`${BASE_PREFIX}/api/sync/ku-history/?include_items=0`);
+                const cpData = await cpResp.json();
+                const knownKeys = (cpData && Array.isArray(cpData.known_keys)) ? cpData.known_keys : [];
+                const knownAsins = (cpData && Array.isArray(cpData.known_asins)) ? cpData.known_asins : [];
+
+                setKuStatus(`<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Querying Amazon Kindle+ Central via Chrome Extension (${knownAsins.length} already tracked)...`, 'rgba(56,189,248,0.55)');
+                const extResp = await sendExtensionBridgeRequest('SYNC_KU_HISTORY', {
+                    incremental: Boolean(incremental),
+                    stopAfterKnown: 5,
+                    knownKeys,
+                    knownAsins,
+                    mylibraryBaseUrl: window.location.origin + BASE_PREFIX
+                }, incremental ? 120000 : 600000);
+
+                if (!extResp || !extResp.ok) {
+                    const errMsg = (extResp && extResp.error) || 'Could not reach MyLibrary Chrome Extension. Reload the extension in chrome://extensions and make sure you are signed in to Amazon.';
+                    setKuStatus(`<i class="fa-solid fa-triangle-exclamation" style="color:#fbbf24;"></i> ${errMsg}`, 'rgba(251,191,36,0.6)');
+                    return;
+                }
+                const stopNote = extResp.stoppedEarly
+                    ? ` &mdash; stopped early after hitting already-processed items (${extResp.pagesFetched || 0} page(s) checked)`
+                    : ` (${extResp.pagesFetched || 0} page(s) swept)`;
+                const srv = extResp.serverResult || {};
+                const cnts = srv.counts || {};
+                setKuStatus(
+                    `<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Synced <strong>${extResp.fetchedCount || 0}</strong> KU items (+${srv.new_count || 0} new)${stopNote}. ` +
+                    `Total tracked: <strong>${cnts.total || 0}</strong> (${cnts.with_audiobook || 0} w/ audio, ${cnts.in_mylibrary_book || 0} in Books, ${cnts.in_mylibrary_audiobook || 0} in Audiobooks). Reloading...`,
+                    'rgba(74,222,128,0.6)'
+                );
+                setTimeout(() => window.location.reload(), 1200);
+            } catch (err) {
+                setKuStatus(`<i class="fa-solid fa-triangle-exclamation" style="color:#f87171;"></i> Sync failed: ${err && err.message ? err.message : err}`, 'rgba(248,113,113,0.6)');
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        };
+
+        window.reconcileKindlePlusHistory = async function (btnEl) {
+            const statusEl = document.getElementById('ku-sync-status-line');
+            if (btnEl) btnEl.disabled = true;
+            if (statusEl) {
+                statusEl.style.display = 'block';
+                statusEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="color:#4ade80;"></i> Re-matching all tracked Kindle+ titles against MyLibrary Books &amp; Audiobooks...';
+            }
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/sync/ku-history/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'reconcile' })
+                });
+                const d = await r.json();
+                const c = (d && d.counts) || {};
+                if (statusEl) {
+                    statusEl.style.borderColor = 'rgba(74,222,128,0.6)';
+                    statusEl.innerHTML = `<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Re-matched <strong>${c.total || 0}</strong> KU items: <strong>${c.in_mylibrary_book || 0}</strong> Books, <strong>${c.in_mylibrary_audiobook || 0}</strong> Audiobooks. Reloading...`;
+                }
+                setTimeout(() => window.location.reload(), 900);
+            } catch (err) {
+                if (statusEl) {
+                    statusEl.style.borderColor = 'rgba(248,113,113,0.6)';
+                    statusEl.innerHTML = `<i class="fa-solid fa-triangle-exclamation" style="color:#f87171;"></i> Re-match failed: ${err}`;
+                }
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        };
+
+        window.addEventListener('message', (ev) => {
+            if (!ev || !ev.data || ev.data.source !== 'MYLIBRARY_EXTENSION_PROGRESS') return;
+            const statusEl = document.getElementById('ku-sync-status-line');
+            if (!statusEl) return;
+            statusEl.style.display = 'block';
+            const isWarn = ev.data.level === 'warn';
+            statusEl.style.borderColor = isWarn ? 'rgba(251,191,36,0.65)' : 'rgba(56,189,248,0.55)';
+            const icon = isWarn
+                ? '<i class="fa-solid fa-hand" style="color:#fbbf24;"></i>'
+                : '<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i>';
+            statusEl.innerHTML = `${icon} ${ev.data.text || ''}`;
+        });
+
+        async function ensureKuExtensionReady(setSt) {
+            const ping = await sendExtensionBridgeRequest('PING_EXTENSION', {}, 2500);
+            if (!ping || !ping.ok) {
+                setSt(
+                    '<i class="fa-solid fa-triangle-exclamation" style="color:#fbbf24;"></i> ' +
+                    'MyLibrary Chrome Extension did not respond on this tab. ' +
+                    'Click <strong>Reload (↻)</strong> on <em>MyLibrary — Book Sites...</em> in <code>chrome://extensions</code>, ' +
+                    'then <strong>refresh this MyLibrary tab (F5)</strong> and click the button again.',
+                    'rgba(251,191,36,0.65)'
+                );
+                return false;
+            }
+            if (!ping.supportsKuAutomation) {
+                setSt(
+                    `<i class="fa-solid fa-triangle-exclamation" style="color:#fbbf24;"></i> ` +
+                    `This tab is still running extension v${ping.version || '1.4.0'} (needs v1.5.0). ` +
+                    `Click <strong>Reload (↻)</strong> on <em>MyLibrary — Book Sites...</em> in <code>chrome://extensions</code>, ` +
+                    `then <strong>press F5 on this MyLibrary tab</strong> and try again!`,
+                    'rgba(251,191,36,0.65)'
+                );
+                return false;
+            }
+            return true;
+        }
+
+        window.returnAllKindlePlus = async function (btnEl) {
+            if (!confirm('Return ALL currently active Kindle+ (Kindle Unlimited) borrows on Amazon Kindle+ Central?')) {
+                return;
+            }
+            const statusEl = document.getElementById('ku-sync-status-line');
+            const setSt = (html, borderColor) => {
+                if (!statusEl) return;
+                statusEl.style.display = 'block';
+                statusEl.style.borderColor = borderColor || 'rgba(244,63,94,0.55)';
+                statusEl.innerHTML = html;
+            };
+            if (btnEl) btnEl.disabled = true;
+            try {
+                if (!(await ensureKuExtensionReady(setSt))) return;
+                setSt('<i class="fa-solid fa-spinner fa-spin" style="color:#fda4af;"></i> Opening Amazon Kindle+ Central via Chrome Extension and returning all active borrows... (If Amazon shows an "I am human" check, clear it in the opened tab to auto-resume.)', 'rgba(244,63,94,0.55)');
+                const resp = await sendExtensionBridgeRequest('RETURN_ALL_KU', {
+                    mylibraryBaseUrl: window.location.origin + BASE_PREFIX
+                }, 300000);
+                if (!resp || !resp.ok) {
+                    setSt(`<i class="fa-solid fa-triangle-exclamation" style="color:#fbbf24;"></i> ${(resp && resp.error) || 'Could not reach MyLibrary Chrome Extension — reload it in chrome://extensions first.'}`, 'rgba(251,191,36,0.6)');
+                    return;
+                }
+                setSt(`<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Returned <strong>${resp.returnedCount || 0}</strong> active Kindle+ title(s).${resp.stoppedReason ? ' ' + resp.stoppedReason : ''}`, 'rgba(74,222,128,0.6)');
+            } catch (err) {
+                setSt(`<i class="fa-solid fa-triangle-exclamation" style="color:#f87171;"></i> Return failed: ${err && err.message ? err.message : err}`, 'rgba(248,113,113,0.6)');
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        };
+
+        window.returnAllAndCheckoutNext20KuAudio = async function (btnEl) {
+            if (!confirm(
+                'This will:\n' +
+                '1. Sync newly added NAS audiobooks & re-match your KU list\n' +
+                '2. Return ALL currently active Kindle+ borrows on Amazon\n' +
+                '3. Check out the next 19 oldest Kindle+ audiobooks NOT already in MyLibrary Audiobooks (strictly $0.00 free KU borrows only — never buys anything)\n\n' +
+                'Proceed?'
+            )) {
+                return;
+            }
+            const statusEl = document.getElementById('ku-sync-status-line');
+            const setSt = (html, borderColor) => {
+                if (!statusEl) return;
+                statusEl.style.display = 'block';
+                statusEl.style.borderColor = borderColor || 'rgba(251,146,60,0.6)';
+                statusEl.innerHTML = html;
+            };
+            if (btnEl) btnEl.disabled = true;
+            try {
+                if (!(await ensureKuExtensionReady(setSt))) return;
+                setSt('<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Step 1/3: Syncing NAS Audiobooks &amp; re-matching KU list against MyLibrary...', 'rgba(56,189,248,0.55)');
+                await fetch(`${BASE_PREFIX}/api/sync/ku-history/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'reconcile' })
+                });
+
+                setSt('<i class="fa-solid fa-spinner fa-spin" style="color:#fb923c;"></i> Step 2/3: Selecting next 19 oldest KU audiobooks not yet in MyLibrary Audiobooks...', 'rgba(251,146,60,0.55)');
+                const nextResp = await fetch(`${BASE_PREFIX}/api/sync/ku-history/?next_audio=35&order=oldest`);
+                const nextData = await nextResp.json();
+                const candidates = (nextData && Array.isArray(nextData.items)) ? nextData.items : [];
+                if (!candidates.length) {
+                    setSt('<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> All tracked Kindle+ audiobooks are already in MyLibrary Audiobooks! (Run <strong>Full KU History Sweep</strong> if you have older history not synced yet.)', 'rgba(74,222,128,0.6)');
+                    return;
+                }
+
+                setSt(
+                    `<i class="fa-solid fa-spinner fa-spin" style="color:#fdba74;"></i> Step 3/3: Returning all active Kindle+ borrows, then checking out up to <strong>19</strong> of <strong>${nextData.total_missing_audio || candidates.length}</strong> missing KU audiobooks via Chrome Extension... ` +
+                    `<span style="color:#94a3b8;">(If Amazon shows an "I am human" check in the opened tab, clear it and the batch will auto-resume!)</span>`,
+                    'rgba(251,146,60,0.65)'
+                );
+
+                const extResp = await sendExtensionBridgeRequest('RETURN_AND_CHECKOUT_KU_AUDIO', {
+                    returnFirst: true,
+                    targetCount: 19,
+                    items: candidates,
+                    mylibraryBaseUrl: window.location.origin + BASE_PREFIX
+                }, 900000);
+
+                if (!extResp || !extResp.ok) {
+                    setSt(`<i class="fa-solid fa-triangle-exclamation" style="color:#fbbf24;"></i> ${(extResp && extResp.error) || 'Could not reach MyLibrary Chrome Extension — click reload (↻) on it in chrome://extensions and retry.'}`, 'rgba(251,191,36,0.65)');
+                    return;
+                }
+                const extraNote = extResp.stoppedReason ? ` <span style="color:#fcd34d;">(${extResp.stoppedReason})</span>` : '';
+                setSt(
+                    `<i class="fa-solid fa-circle-check" style="color:#4ade80;"></i> Done! Returned <strong>${extResp.returnedCount || 0}</strong> active borrow(s) and checked out <strong>${extResp.borrowedCount || 0}</strong> missing KU audiobook(s)` +
+                    (extResp.skippedCount ? ` (${extResp.skippedCount} skipped as not free in KU)` : '') +
+                    `.${extraNote} Reloading...`,
+                    'rgba(74,222,128,0.65)'
+                );
+                setTimeout(() => window.location.reload(), 1800);
+            } catch (err) {
+                setSt(`<i class="fa-solid fa-triangle-exclamation" style="color:#f87171;"></i> Batch failed: ${err && err.message ? err.message : err}`, 'rgba(248,113,113,0.65)');
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        };
+
         window.sendSingleCardToKindle = async function (btnEl) {
             if (!btnEl) return;
             const asin = (btnEl.getAttribute('data-asin') || '').trim();
@@ -3959,8 +4279,9 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             if (_switchedPollInFlight) return;
             _switchedPollInFlight = true;
             let keepPolling = false;
+            let hadError = false;
             const ctrl = new AbortController();
-            const tId = setTimeout(() => ctrl.abort(), 12000);
+            const tId = setTimeout(() => ctrl.abort(), 15000);
             try {
                 const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
                     method: 'POST',
@@ -3975,6 +4296,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                     keepPolling = true;
                 }
             } catch (_) {
+                hadError = true;
                 if (_switchedWasRunning) keepPolling = true;
             } finally {
                 clearTimeout(tId);
@@ -3984,7 +4306,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 const _clr = window.mylibraryClearBgTimeout || clearTimeout;
                 const _set = window.mylibrarySetBgTimeout || setTimeout;
                 if (_switchedPollTimer) _clr(_switchedPollTimer);
-                _switchedPollTimer = _set(pollSwitchedNoMatchBatch, 3000);
+                const nextMs = hadError ? (document.hidden ? 20000 : 12000) : (document.hidden ? 15000 : 3000);
+                _switchedPollTimer = _set(pollSwitchedNoMatchBatch, nextMs);
             }
             if (window.mylibrarySetKeepAwake) window.mylibrarySetKeepAwake('switched_batch', keepPolling);
         }
@@ -4161,8 +4484,9 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             if (_aiNoMatchPollInFlight) return;
             _aiNoMatchPollInFlight = true;
             let keepPolling = false;
+            let hadError = false;
             const ctrl = new AbortController();
-            const tId = setTimeout(() => ctrl.abort(), 12000);
+            const tId = setTimeout(() => ctrl.abort(), 15000);
             try {
                 const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
                     method: 'POST',
@@ -4177,6 +4501,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                     keepPolling = true;
                 }
             } catch (_) {
+                hadError = true;
                 // Retry on transient worker reload or network blip so polling never stops while a batch is running
                 let wasActive = _aiNoMatchWasRunning;
                 try { if (sessionStorage.getItem(AI_NOMATCH_ACTIVE_KEY) === '1') wasActive = true; } catch (__) { }
@@ -4189,7 +4514,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 const _clr = window.mylibraryClearBgTimeout || clearTimeout;
                 const _set = window.mylibrarySetBgTimeout || setTimeout;
                 if (_aiNoMatchPollTimer) _clr(_aiNoMatchPollTimer);
-                _aiNoMatchPollTimer = _set(pollAiNoMatchBatch, 3500);
+                const nextMs = hadError ? (document.hidden ? 20000 : 12000) : (document.hidden ? 15000 : 3500);
+                _aiNoMatchPollTimer = _set(pollAiNoMatchBatch, nextMs);
             }
             if (window.mylibrarySetKeepAwake) window.mylibrarySetKeepAwake('ai_nomatch_batch', keepPolling);
         }
@@ -4457,8 +4783,9 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
             if (_magTocPollInFlight) return;
             _magTocPollInFlight = true;
             let keepPolling = false;
+            let hadError = false;
             const ctrl = new AbortController();
-            const tId = setTimeout(() => ctrl.abort(), 12000);
+            const tId = setTimeout(() => ctrl.abort(), 15000);
             try {
                 const urlP = new URLSearchParams(window.location.search || '');
                 const r = await fetch(`${BASE_PREFIX}/api/enrich/`, {
@@ -4497,6 +4824,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                     }
                 }
             } catch (_) {
+                hadError = true;
                 if (_magTocWasRunning || isAutoLoopMagTocEnabled()) keepPolling = true;
             } finally {
                 clearTimeout(tId);
@@ -4506,7 +4834,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 const _clr = window.mylibraryClearBgTimeout || clearTimeout;
                 const _set = window.mylibrarySetBgTimeout || setTimeout;
                 if (_magTocPollTimer) _clr(_magTocPollTimer);
-                _magTocPollTimer = _set(pollMagazineTocBatch, 3500);
+                const nextMs = hadError ? (document.hidden ? 20000 : 12000) : (document.hidden ? 15000 : 3500);
+                _magTocPollTimer = _set(pollMagazineTocBatch, nextMs);
             }
             if (window.mylibrarySetKeepAwake) window.mylibrarySetKeepAwake('mag_toc_batch', keepPolling || isAutoLoopMagTocEnabled());
         }

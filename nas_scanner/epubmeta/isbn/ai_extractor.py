@@ -80,14 +80,15 @@ class GeminiBookExtractor:
     )
 
     _MODEL_ALIASES = {
-        "gemini-3.5-flash-lite": "gemini-2.5-flash-lite",
-        "gemini-3.8-flash": "gemini-2.5-flash",
+        "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+        "gemini-2.5-flash": "gemini-3.5-flash",
+        "gemini-3.8-flash": "gemini-3.5-flash",
     }
 
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "gemini-2.5-flash-lite",
+        model: str = "gemini-3.5-flash-lite",
         raise_on_quota: bool = False,
         state_tracker: Optional[Any] = None,
         max_daily_cost_usd: Optional[float] = None,
@@ -97,7 +98,7 @@ class GeminiBookExtractor:
         bypass_daily_budget: bool = False,
     ):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        raw_m = (model or "gemini-2.5-flash-lite").strip()
+        raw_m = (model or "gemini-3.5-flash-lite").strip()
         self.model = self._MODEL_ALIASES.get(raw_m.lower(), raw_m)
         self.raise_on_quota = raise_on_quota
         self.bypass_daily_budget = bool(bypass_daily_budget)
@@ -214,6 +215,45 @@ class GeminiBookExtractor:
         except Exception:
             return False
 
+    @staticmethod
+    def clear_daily_cost_bypass_if_full_conversion() -> bool:
+        """
+        Clear `daily_cost_bypass_until` in config.json once full enrichment conversion
+        is reached (when `daily_cost_bypass_until_full_conversion` is enabled).
+        Returns True if any config file was updated.
+        """
+        from pathlib import Path
+
+        cleared = False
+        seen_resolved = set()
+        for cfg_p in (
+            Path("/config/config.json"),
+            Path("/app/nas_scanner/config.json"),
+            Path("/app/scanner/config.json"),
+            Path.cwd() / "config.json",
+        ):
+            try:
+                if not cfg_p.exists():
+                    continue
+                res_p = str(cfg_p.resolve())
+                if res_p in seen_resolved:
+                    continue
+                seen_resolved.add(res_p)
+                data = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore")) or {}
+                ep = data.get("epubmeta")
+                if not isinstance(ep, dict):
+                    continue
+                if ep.get("daily_cost_bypass_until") and ep.get("daily_cost_bypass_until_full_conversion", False):
+                    ep["daily_cost_bypass_until"] = None
+                    ep["daily_cost_bypass_until_full_conversion"] = False
+                    tmp_p = cfg_p.with_suffix(".json.tmp")
+                    tmp_p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    os.replace(tmp_p, cfg_p)
+                    cleared = True
+            except Exception as exc:
+                logger.warning("Could not clear daily_cost_bypass_until in %s: %s", cfg_p, exc)
+        return cleared
+
     def _check_daily_budget(self) -> None:
         """Verify that today's cumulative AI spend has not reached max_daily_cost_usd."""
         if getattr(self, "bypass_daily_budget", False) or self._is_daily_budget_bypassed():
@@ -274,7 +314,10 @@ class GeminiBookExtractor:
             spent = self._session_cost_usd
             reqs = self._session_requests
 
-        cap_str = f" / ${self.max_daily_cost_usd:.2f}" if self.max_daily_cost_usd is not None else ""
+        if getattr(self, "bypass_daily_budget", False) or self._is_daily_budget_bypassed():
+            cap_str = " (quota paused)"
+        else:
+            cap_str = f" / ${self.max_daily_cost_usd:.2f}" if self.max_daily_cost_usd is not None else ""
         logger.info(
             "Gemini AI usage: +%d in / +%d out tokens ($%.5f) | Today total: $%.4f%s (%d reqs)",
             int(in_tokens),

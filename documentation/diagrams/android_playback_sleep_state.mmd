@@ -1,0 +1,38 @@
+flowchart TB
+    IDLE(["Idle"]) -->|"openAudiobook(book)"| LOAD["Loading & Restoring\nMerged WebDAV State"]
+    LOAD -->|"Media3 prepared\n(chapter, position, speed)"| PLAY
+
+    subgraph PLAY["Playing (Foreground MediaSessionService)"]
+        ACT["Active Audio Playback"]
+        AUTO["5s Auto-Save Tick\n(Local + WebDAV + API)"]
+        SEEK["Transport Action\n-30s / -15s / +15s / +30s\nScrub / Prev or Next Ch."]
+        PIN["Manual Bookmark Pin\n(Save + Sync)"]
+        ACT <--> AUTO
+        ACT <--> SEEK
+        ACT <--> PIN
+    end
+
+    PLAY -->|"Pause / Unplug Headphones /\nAudio Focus Loss"| PAUSE["Paused\n(persistPosition)"]
+    PAUSE -->|"Resume Play\n(volume = 1.0)"| PLAY
+
+    subgraph SLEEP["Sleep Timer (Play for X Minutes / End of Chapter)"]
+        TOFF["Timer Off"]
+        TMIN["Countdown Minutes\n(15/30/45/60/90m or 1-480m)"]
+        TEND["Wait for End of Chapter"]
+        TFADE["Final 10s Fade-Out\nvolume = max(0.08, rem/10)"]
+        TEXP["Timer Expired\nPause, volume=1.0,\nDrop Sleep Stopped Pin\n(+45s Shake Grace Window)"]
+
+        TOFF -->|"Start Minutes\n(Drop Started Pin)"| TMIN
+        TOFF -->|"End of Chapter\n(Drop Started Pin)"| TEND
+        TMIN -->|"+10m Extend /\nShake Phone (Haptic)"| TMIN
+        TMIN -->|"remaining <= 10s"| TFADE
+        TFADE -->|"remaining == 0"| TEXP
+        TEND -->|"Chapter End /\nSTATE_ENDED"| TEXP
+        TEXP -->|"Shake within 45s\nResume + Extend"| TMIN
+        TMIN -->|"Cancel"| TOFF
+        TEND -->|"Cancel"| TOFF
+        TEXP -->|"Grace Elapsed"| TOFF
+    end
+
+    PLAY -->|"Configure Sleep Timer"| SLEEP
+    TEXP -->|"Auto-Pause & Sync"| PAUSE

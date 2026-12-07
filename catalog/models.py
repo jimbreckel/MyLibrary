@@ -388,12 +388,12 @@ class CatalogItem(models.Model):
 
     @property
     def file_date(self):
-        """Return the most recent file modification/creation date across attached files, or created_at."""
+        """Return the most recent last_added_at / file modification / creation date across attached files, or created_at."""
         try:
             dates = [
-                f.file_modified_at or f.file_created_at
+                f.last_added_at or f.file_modified_at or f.file_created_at
                 for f in self.files.all()
-                if (f.file_modified_at or f.file_created_at)
+                if (f.last_added_at or f.file_modified_at or f.file_created_at)
             ]
             if dates:
                 return max(dates)
@@ -467,7 +467,8 @@ class CatalogItem(models.Model):
                 'file_size': f.file_size,
                 'file_format': f.file_format,
                 'file_hash': f.file_hash,
-                'file_date': (f.file_modified_at or f.file_created_at).strftime('%Y-%m-%d') if (f.file_modified_at or f.file_created_at) else '',
+                'file_date': (f.last_added_at or f.file_modified_at or f.file_created_at).strftime('%Y-%m-%d') if (f.last_added_at or f.file_modified_at or f.file_created_at) else '',
+                'last_added_at': f.last_added_at.strftime('%Y-%m-%d') if f.last_added_at else '',
                 'is_invalid': f.is_invalid,
                 'has_drm': f.has_drm,
                 'drm_lock_state': f.drm_lock_state,
@@ -652,6 +653,7 @@ class FileLocation(models.Model):
     
     file_created_at = models.DateTimeField(blank=True, null=True)
     file_modified_at = models.DateTimeField(blank=True, null=True)
+    last_added_at = models.DateTimeField(blank=True, null=True, db_index=True)
     file_hash = models.CharField(max_length=64, db_index=True)  # SHA-256 hash
     is_invalid = models.BooleanField(default=False, db_index=True)
     has_drm = models.BooleanField(default=False, db_index=True)

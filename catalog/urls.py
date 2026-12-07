@@ -20,6 +20,7 @@ urlpatterns = [
     path('api/sync/cache/', api.CatalogCacheAPIView.as_view(), name='api_sync_cache'),
     path('api/sync/media/', api.MediaSyncAPIView.as_view(), name='api_sync_media'),
     path('api/sync/amazon/', api.AmazonBatchSyncAPIView.as_view(), name='api_sync_amazon'),
+    path('api/sync/ku-history/', api.KUBorrowedHistoryAPIView.as_view(), name='api_sync_ku_history'),
     path('api/kindle-pc/', api.KindlePCControlAPIView.as_view(), name='api_kindle_pc'),
     path('api/sync/owned/', api.PublisherOwnedBatchSyncAPIView.as_view(), name='api_sync_owned'),
     path('api/sync/cleanup/', api.FileCleanupAPIView.as_view(), name='api_sync_cleanup'),
