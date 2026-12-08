@@ -4469,6 +4469,113 @@ const initCatalogSearch = () => {
             });
     };
 
+    window.transformBookCover = function (transformAction = 'flip_vertical', mode = 'modal', btnEl = null) {
+        const isReview = mode === 'review';
+        const statusEl = document.getElementById(isReview ? 'er-cover-finder-status' : 'cover-finder-status');
+
+        let payload = { action: transformAction };
+        if (isReview) {
+            if (!activeReviewCtx || !activeReviewCtx.data) return;
+            const d = activeReviewCtx.data;
+            payload.item_id = activeReviewCtx.itemId || d.item_id || '';
+            payload.file_id = activeReviewCtx.fileId || d.file_id || '';
+            payload.file_path = d.file_path || '';
+            payload.isbn = d.candidate_isbn || d.orig_isbn || '';
+            payload.title = d.candidate_title || d.orig_title || '';
+            payload.authors = d.candidate_authors || d.orig_authors || '';
+        } else {
+            const ctx = window._activeModalItem || {};
+            const fallbackTitle = (document.getElementById('modal-title')?.textContent || '').trim();
+            const fallbackAuthors = (document.getElementById('modal-authors')?.textContent || '').trim();
+            payload.item_id = ctx.itemId || '';
+            payload.file_id = ctx.firstFileId || '';
+            payload.file_path = ctx.firstFilePath || '';
+            payload.isbn = ctx.isbn || '';
+            payload.title = ctx.title || fallbackTitle || '';
+            payload.authors = ctx.authors || fallbackAuthors || '';
+        }
+
+        if (btnEl) btnEl.disabled = true;
+        if (statusEl) {
+            statusEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Applying cover transform (${escapeHtml(transformAction)})...`;
+        }
+
+        fetch(`${BASE_PREFIX}/api/cover-generate/`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRFToken': getCookie('csrftoken')
+            },
+            body: JSON.stringify(payload)
+        })
+            .then(async r => {
+                const txt = await r.text();
+                try {
+                    return JSON.parse(txt);
+                } catch (_) {
+                    throw new Error(`Server returned HTTP ${r.status}`);
+                }
+            })
+            .then(res => {
+                if (btnEl) btnEl.disabled = false;
+                if (!res.ok) {
+                    if (statusEl) {
+                        statusEl.innerHTML = `<span style="color:#f87171;">Could not transform cover: ${escapeHtml(res.error || 'Unknown error')}</span>`;
+                    }
+                    return;
+                }
+                const newCoverUrl = res.cover_url || '';
+                const resolvedId = res.item_id || payload.item_id;
+
+                if (isReview) {
+                    const origItemId = (activeReviewCtx && (activeReviewCtx.origItemId || activeReviewCtx.itemId)) || payload.item_id || resolvedId;
+                    if (activeReviewCtx && activeReviewCtx.data && newCoverUrl) {
+                        const d = activeReviewCtx.data;
+                        d.orig_cover = newCoverUrl;
+                        d.UseDataUriCover = newCoverUrl;
+                        const origImg = document.getElementById('er-orig-cover-img');
+                        if (origImg) origImg.src = newCoverUrl;
+                        window.erPickField('cover', 'orig', true);
+                    }
+                    if ((origItemId || resolvedId) && newCoverUrl) {
+                        applyCardMetadataUpdate(origItemId || resolvedId, {
+                            item_id: resolvedId,
+                            cover_url: newCoverUrl,
+                            cover_updated: true,
+                            file_id: payload.file_id || '',
+                            file_path: payload.file_path || '',
+                        }, true);
+                    }
+                } else {
+                    const ctx = window._activeModalItem || {};
+                    const origItemId = ctx.itemId || payload.item_id;
+                    if (window._activeModalItem && newCoverUrl) {
+                        window._activeModalItem.cover = newCoverUrl;
+                        if (res.item_id) window._activeModalItem.itemId = res.item_id;
+                    }
+                    const modalImg = document.getElementById('modal-cover-img');
+                    if (modalImg && newCoverUrl) modalImg.src = newCoverUrl;
+                    applyCardMetadataUpdate(origItemId || resolvedId, { item_id: resolvedId, cover_url: newCoverUrl, cover_updated: true }, true);
+                    if (resolvedId && origItemId && resolvedId !== origItemId) {
+                        applyCardMetadataUpdate(resolvedId, { cover_url: newCoverUrl, cover_updated: true }, false);
+                    }
+                }
+
+                if (res.missing_cover_count !== undefined) {
+                    const cntEl = document.getElementById('sidebar-missing-cover-count');
+                    if (cntEl) cntEl.textContent = Number(res.missing_cover_count).toLocaleString();
+                }
+
+                if (statusEl) {
+                    statusEl.innerHTML = `<span style="color:#4ade80; font-weight:600;"><i class="fa-solid fa-circle-check"></i> Cover ${escapeHtml(res.transform_label || 'updated')} and marked valid!</span>`;
+                }
+            })
+            .catch(err => {
+                if (btnEl) btnEl.disabled = false;
+                if (statusEl) statusEl.textContent = 'Network error transforming cover: ' + err.message;
+            });
+    };
+
     // Interactive Cover Zoom Lightbox state & handlers
     let _coverZoomScale = 1;
     let _coverZoomX = 0;

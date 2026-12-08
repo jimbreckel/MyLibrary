@@ -6,6 +6,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+const val MAX_BOOKMARKS_PER_BOOK = 10
+
 enum class AudiobookSource {
     MYLIBRARY_STREAM,
     MYLIBRARY_DOWNLOADED,
@@ -36,6 +38,8 @@ data class BookmarkPin(
     val positionSec: Double,
     val formattedPosition: String,
     val createdAt: String,
+    val totalElapsedSec: Double = 0.0,
+    val progressPct: Double = 0.0,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -45,6 +49,12 @@ data class BookmarkPin(
         put("position_sec", positionSec)
         put("formatted_position", formattedPosition)
         put("created_at", createdAt)
+        if (totalElapsedSec > 0.0) {
+            put("total_elapsed_sec", (totalElapsedSec * 100.0).toLong() / 100.0)
+        }
+        if (progressPct > 0.0) {
+            put("progress_pct", (progressPct * 100.0).toLong() / 100.0)
+        }
     }
 
     companion object {
@@ -56,6 +66,8 @@ data class BookmarkPin(
             positionSec = obj.optDouble("position_sec", 0.0),
             formattedPosition = obj.optString("formatted_position", formatHms(obj.optDouble("position_sec", 0.0))),
             createdAt = obj.optString("created_at", ""),
+            totalElapsedSec = obj.optDouble("total_elapsed_sec", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0,
+            progressPct = obj.optDouble("progress_pct", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0,
         )
     }
 }
@@ -76,9 +88,13 @@ data class BookmarkState(
     val sleepTimerMinutes: Int = 30,
     val bookmarks: List<BookmarkPin> = emptyList(),
     val deletedBookmarkIds: List<String> = emptyList(),
+    val isFinished: Boolean = false,
     val updatedEpoch: Double = 0.0,
     val dirtyForSync: Boolean = false,
 ) {
+    val effectivelyFinished: Boolean
+        get() = isFinished || progressPct >= 98.5
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("version", 1)
         put("book_key", bookKey)
@@ -94,8 +110,14 @@ data class BookmarkState(
         put("progress_pct", (progressPct * 100.0).toLong() / 100.0)
         put("playback_rate", playbackRate.toDouble())
         put("sleep_timer_minutes", sleepTimerMinutes)
-        put("bookmarks", JSONArray().apply { bookmarks.forEach { put(it.toJson()) } })
+        put("bookmarks", JSONArray().apply {
+            bookmarks
+                .sortedWith(compareByDescending<BookmarkPin> { it.createdAt }.thenByDescending { it.id })
+                .take(MAX_BOOKMARKS_PER_BOOK)
+                .forEach { put(it.toJson()) }
+        })
         put("deleted_bookmark_ids", JSONArray().apply { deletedBookmarkIds.takeLast(100).forEach { put(it) } })
+        put("is_finished", isFinished)
         put("updated_epoch", updatedEpoch)
     }
 
@@ -128,13 +150,31 @@ data class BookmarkState(
                 progressPct = obj.optDouble("progress_pct", 0.0),
                 playbackRate = obj.optDouble("playback_rate", 1.0).toFloat().coerceIn(0.5f, 3.0f),
                 sleepTimerMinutes = obj.optInt("sleep_timer_minutes", 30).coerceIn(1, 480),
-                bookmarks = pins,
+                bookmarks = pins
+                    .sortedWith(compareByDescending<BookmarkPin> { it.createdAt }.thenByDescending { it.id })
+                    .take(MAX_BOOKMARKS_PER_BOOK),
                 deletedBookmarkIds = dels,
+                isFinished = obj.optBoolean("is_finished", false),
                 updatedEpoch = obj.optDouble("updated_epoch", 0.0),
             )
         }
     }
 }
+
+data class ShelfCount(
+    val name: String,
+    val count: Int,
+)
+
+data class AudiobookShelvesSummary(
+    val totalAudiobooks: Int = 0,
+    val interestingCount: Int = 0,
+    val new7dCount: Int = 0,
+    val new30dCount: Int = 0,
+    val tagShelves: List<ShelfCount> = emptyList(),
+    val topAuthors: List<ShelfCount> = emptyList(),
+    val topPublishers: List<ShelfCount> = emptyList(),
+)
 
 data class Audiobook(
     val id: String,
@@ -152,6 +192,11 @@ data class Audiobook(
     val companionPdfs: List<CompanionPdf> = emptyList(),
     val bookmarkState: BookmarkState? = null,
     val isDownloaded: Boolean = false,
+    val isInteresting: Boolean = false,
+    val tags: List<String> = emptyList(),
+    val descriptionSnippet: String = "",
+    val pubYear: Int? = null,
+    val addedDate: String = "",
 )
 
 enum class SleepTimerMode {
@@ -225,6 +270,29 @@ fun formatHms(seconds: Double): String {
 fun nowTimestampStr(): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
 
+fun formatBookmarkDateTime(createdAt: String): String {
+    val raw = createdAt.trim()
+    if (raw.isBlank()) return ""
+    val patterns = listOf(
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd HH:mm",
+    )
+    for (pat in patterns) {
+        try {
+            val parser = SimpleDateFormat(pat, Locale.US).apply { isLenient = false }
+            val dt = parser.parse(raw.substringBefore('.'))
+            if (dt != null) {
+                return SimpleDateFormat("MMM d, yyyy • h:mm a", Locale.getDefault()).format(dt)
+            }
+        } catch (_: Exception) {
+            // Try next format
+        }
+    }
+    return raw
+}
+
 fun mergeBookmarkStates(local: BookmarkState?, remote: BookmarkState?): BookmarkState? {
     if (local == null) return remote
     if (remote == null) return local
@@ -241,7 +309,7 @@ fun mergeBookmarkStates(local: BookmarkState?, remote: BookmarkState?): Bookmark
         }
         mergedPins.add(pin)
     }
-    mergedPins.sortByDescending { it.createdAt }
+    mergedPins.sortWith(compareByDescending<BookmarkPin> { it.createdAt }.thenByDescending { it.id })
 
     return primary.copy(
         bookKey = primary.bookKey.ifBlank { secondary.bookKey },
@@ -250,8 +318,9 @@ fun mergeBookmarkStates(local: BookmarkState?, remote: BookmarkState?): Bookmark
         authors = primary.authors.ifBlank { secondary.authors },
         filePath = primary.filePath.ifBlank { secondary.filePath },
         totalDurationSec = if (primary.totalDurationSec > 0) primary.totalDurationSec else secondary.totalDurationSec,
-        bookmarks = mergedPins.take(50),
+        bookmarks = mergedPins.take(MAX_BOOKMARKS_PER_BOOK),
         deletedBookmarkIds = deletedSet.toList().takeLast(100),
+        isFinished = primary.isFinished,
         updatedEpoch = maxOf(local.updatedEpoch, remote.updatedEpoch),
         dirtyForSync = false,
     )

@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Settings
@@ -24,18 +25,38 @@ import com.mylibrary.audiobook.data.CompanionPdf
 import com.mylibrary.audiobook.ui.*
 
 class MainActivity : ComponentActivity() {
+    private val openPlayerTrigger = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_NOW_PLAYING, false) == true) {
+            openPlayerTrigger.intValue += 1
+        }
         setContent {
             MyLibraryAudioTheme {
-                MyLibraryAudioRoot()
+                MyLibraryAudioRoot(openPlayerSignal = openPlayerTrigger.intValue)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_NOW_PLAYING, false)) {
+            openPlayerTrigger.intValue += 1
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_NOW_PLAYING = "open_now_playing"
     }
 }
 
 @Composable
-private fun MyLibraryAudioRoot(vm: MainViewModel = viewModel()) {
+private fun MyLibraryAudioRoot(
+    openPlayerSignal: Int = 0,
+    vm: MainViewModel = viewModel(),
+) {
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var showFullPlayer by remember { mutableStateOf(false) }
@@ -45,7 +66,23 @@ private fun MyLibraryAudioRoot(vm: MainViewModel = viewModel()) {
     val libraryBooks by vm.libraryBooks.collectAsState()
     val libraryTotal by vm.libraryTotal.collectAsState()
     val libraryLoading by vm.libraryLoading.collectAsState()
+    val libraryLoadingMore by vm.libraryLoadingMore.collectAsState()
+    val hasMoreLibrary by vm.hasMoreLibrary.collectAsState()
+    val libraryFilter by vm.libraryFilter.collectAsState()
+    val shelvesSummary by vm.shelvesSummary.collectAsState()
+    val shelvesLoading by vm.shelvesLoading.collectAsState()
+    val selectedTagShelf by vm.selectedTagShelf.collectAsState()
+    val selectedAuthorShelf by vm.selectedAuthorShelf.collectAsState()
+    val selectedPublisherShelf by vm.selectedPublisherShelf.collectAsState()
+    val onlyInteresting by vm.onlyInteresting.collectAsState()
+    val newAdditionsDays by vm.newAdditionsDays.collectAsState()
     val libraryError by vm.libraryError.collectAsState()
+
+    LaunchedEffect(openPlayerSignal) {
+        if (openPlayerSignal > 0 && playerState.currentBook != null) {
+            showFullPlayer = true
+        }
+    }
     val downloadedBooks by vm.downloadedBooks.collectAsState()
     val localFolderBooks by vm.localFolderBooks.collectAsState()
     val downloadsLoading by vm.downloadsLoading.collectAsState()
@@ -122,6 +159,7 @@ private fun MyLibraryAudioRoot(vm: MainViewModel = viewModel()) {
                 vm.settingsStore.update { it.copy(shakeToExtendSleep = enabled) }
                 vm.playerController.refreshShakeListenerState()
             },
+            onToggleInteresting = { book -> vm.toggleBookInteresting(book) },
             onCollapse = { showFullPlayer = false },
             onSyncBookmarksNow = { vm.syncAllBookmarksNow() },
             onOpenPdf = openCompanionPdf,
@@ -152,13 +190,19 @@ private fun MyLibraryAudioRoot(vm: MainViewModel = viewModel()) {
                     )
                     NavigationBarItem(
                         selected = selectedTab == 1,
-                        onClick = { selectedTab = 1; vm.refreshDownloads() },
+                        onClick = { selectedTab = 1; vm.refreshShelves() },
+                        icon = { Icon(Icons.Rounded.CollectionsBookmark, contentDescription = "Shelves") },
+                        label = { Text("Shelves") },
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2; vm.refreshDownloads() },
                         icon = { Icon(Icons.Rounded.DownloadDone, contentDescription = "Downloads") },
                         label = { Text("Downloads") },
                     )
                     NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
                         icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
                         label = { Text("Settings") },
                     )
@@ -176,22 +220,79 @@ private fun MyLibraryAudioRoot(vm: MainViewModel = viewModel()) {
                     books = libraryBooks,
                     totalCount = libraryTotal,
                     isLoading = libraryLoading,
+                    isLoadingMore = libraryLoadingMore,
+                    hasMore = hasMoreLibrary,
                     error = libraryError,
                     searchQuery = searchQuery,
                     sortMode = sortMode,
+                    libraryFilter = libraryFilter,
+                    onlyInteresting = onlyInteresting,
+                    newAdditionsDays = newAdditionsDays,
+                    selectedTagShelf = selectedTagShelf,
+                    selectedAuthorShelf = selectedAuthorShelf,
+                    selectedPublisherShelf = selectedPublisherShelf,
+                    interestingCount = shelvesSummary.interestingCount,
+                    new30dCount = shelvesSummary.new30dCount,
                     openingBookId = openingBookId,
                     activeDownloads = activeDownloads,
                     onSearchChange = { vm.updateSearchQuery(it) },
                     onSearchSubmit = { vm.refreshLibrary() },
                     onSortChange = { vm.updateSortMode(it) },
+                    onFilterChange = { vm.updateLibraryFilter(it) },
+                    onSelectInteresting = { vm.selectInterestingShelf(it) },
+                    onSelectNewAdditions = { vm.selectNewAdditionsShelf(it) },
+                    onSelectTagShelf = { vm.selectTagShelf(it) },
+                    onSelectAuthorShelf = { vm.selectAuthorShelf(it) },
+                    onClearShelfFilters = { vm.clearCatalogShelfFilters() },
+                    onLoadMore = { vm.loadNextLibraryPage() },
                     onRefresh = { vm.refreshLibrary() },
                     onSyncWebDav = { vm.syncAllBookmarksNow() },
                     onPlayBook = { book -> vm.playBook(book) { showFullPlayer = true } },
                     onDownloadBook = { vm.downloadBook(it) },
                     onCancelDownload = { vm.cancelDownload(it) },
+                    onToggleInteresting = { vm.toggleBookInteresting(it) },
+                    onAddTag = { b, t -> vm.addBookTag(b, t) },
+                    onRemoveTag = { b, t -> vm.removeBookTag(b, t) },
+                    onToggleFinished = { vm.toggleBookFinished(it) },
+                    onResetProgress = { vm.resetBookProgress(it) },
                 )
 
-                1 -> DownloadsScreen(
+                1 -> ShelvesScreen(
+                    shelves = shelvesSummary,
+                    isLoading = shelvesLoading,
+                    inProgressCount = libraryBooks.count {
+                        val bm = it.bookmarkState
+                        bm != null && bm.progressPct > 0.1 && !bm.effectivelyFinished
+                    },
+                    onRefresh = { vm.refreshShelves(forceRefresh = true) },
+                    onOpenInteresting = {
+                        vm.selectInterestingShelf(true)
+                        selectedTab = 0
+                    },
+                    onOpenNewAdditions = { days ->
+                        vm.selectNewAdditionsShelf(days)
+                        selectedTab = 0
+                    },
+                    onOpenInProgress = {
+                        vm.clearCatalogShelfFilters()
+                        vm.updateLibraryFilter("in_progress")
+                        selectedTab = 0
+                    },
+                    onOpenTagShelf = { tag ->
+                        vm.selectTagShelf(tag)
+                        selectedTab = 0
+                    },
+                    onOpenAuthorShelf = { author ->
+                        vm.selectAuthorShelf(author)
+                        selectedTab = 0
+                    },
+                    onOpenPublisherShelf = { pub ->
+                        vm.selectPublisherShelf(pub)
+                        selectedTab = 0
+                    },
+                )
+
+                2 -> DownloadsScreen(
                     appDownloadedBooks = downloadedBooks,
                     localFolderBooks = localFolderBooks,
                     localFolderUris = settings.localFolderUris,
@@ -205,7 +306,7 @@ private fun MyLibraryAudioRoot(vm: MainViewModel = viewModel()) {
                     onDeleteAppDownload = { vm.deleteDownload(it) },
                 )
 
-                2 -> SettingsScreen(
+                3 -> SettingsScreen(
                     settings = settings,
                     webDavTestResult = webDavTestResult,
                     lastSyncStatus = lastSyncStatus,
@@ -213,6 +314,7 @@ private fun MyLibraryAudioRoot(vm: MainViewModel = viewModel()) {
                     storageBytes = storageBytes,
                     onSaveSettings = { next ->
                         vm.settingsStore.update { next }
+                        vm.playerController.setAudioEnhancements(next.volumeBoostDb, next.skipSilence)
                         vm.playerController.refreshShakeListenerState()
                         vm.refreshLibrary()
                     },

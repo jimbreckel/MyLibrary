@@ -3,11 +3,13 @@ package com.mylibrary.audiobook.player
 import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.mylibrary.audiobook.data.Audiobook
 import com.mylibrary.audiobook.data.BookmarkPin
@@ -16,6 +18,7 @@ import com.mylibrary.audiobook.data.SettingsStore
 import com.mylibrary.audiobook.data.SleepTimerMode
 import com.mylibrary.audiobook.data.SleepTimerState
 import com.mylibrary.audiobook.data.formatHms
+import com.mylibrary.audiobook.widget.AudiobookWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,7 +32,15 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.ceil
+
+data class JumpUndoSnapshot(
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val positionSec: Double,
+    val createdAtMs: Long = System.currentTimeMillis(),
+)
 
 data class PlayerUiState(
     val currentBook: Audiobook? = null,
@@ -43,8 +54,11 @@ data class PlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val playbackRate: Float = 1.0f,
+    val volumeBoostDb: Int = 0,
+    val skipSilence: Boolean = false,
     val bookmarks: List<BookmarkPin> = emptyList(),
     val sleepTimer: SleepTimerState = SleepTimerState(),
+    val undoJump: JumpUndoSnapshot? = null,
     val saveStatusText: String = "Auto-saving position",
 )
 
@@ -64,8 +78,11 @@ class AudiobookPlayerController(
     private var progressTickJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var postSleepGraceJob: Job? = null
+    private var undoClearJob: Job? = null
     private var postSleepGraceUntilMs: Long = 0L
     private var lastAutoSaveMs: Long = 0L
+    private var lastPausedAtMs: Long = 0L
+    private var lastWidgetPushMs: Long = 0L
     private var singleFileVirtualMode: Boolean = false
     private var virtualEndOfChapterIdx: Int = -1
 
@@ -92,16 +109,64 @@ class AudiobookPlayerController(
         val mc = MediaController.Builder(context, token).buildAsync().await()
         mc.addListener(playerListener)
         controller = mc
+        val cur = settingsStore.current
+        sendAudioEnhancementsToService(mc, cur.volumeBoostDb, cur.skipSilence)
+        _state.update { it.copy(volumeBoostDb = cur.volumeBoostDb, skipSilence = cur.skipSilence) }
         startProgressTicker()
         return mc
+    }
+
+    private fun sendAudioEnhancementsToService(mc: MediaController, boostDb: Int, skipSilence: Boolean) {
+        runCatching {
+            val args = Bundle().apply {
+                putInt(PlaybackService.ARG_VOLUME_BOOST_DB, boostDb.coerceIn(0, 12))
+                putBoolean(PlaybackService.ARG_SKIP_SILENCE, skipSilence)
+            }
+            mc.sendCustomCommand(
+                SessionCommand(PlaybackService.CMD_SET_AUDIO_ENHANCEMENTS, Bundle.EMPTY),
+                args,
+            )
+        }
+    }
+
+    fun setAudioEnhancements(volumeBoostDb: Int, skipSilence: Boolean) {
+        val clamped = volumeBoostDb.coerceIn(0, 12)
+        settingsStore.update { it.copy(volumeBoostDb = clamped, skipSilence = skipSilence) }
+        _state.update { it.copy(volumeBoostDb = clamped, skipSilence = skipSilence) }
+        controller?.let { sendAudioEnhancementsToService(it, clamped, skipSilence) }
+    }
+
+    private fun pushWidgetUpdate(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastWidgetPushMs < 4_500L) return
+        val st = _state.value
+        val book = st.currentBook ?: return
+        lastWidgetPushMs = now
+        val sleepTag = when (st.sleepTimer.mode) {
+            SleepTimerMode.MINUTES -> "💤 ${formatHms(st.sleepTimer.remainingSec.toDouble())}"
+            SleepTimerMode.END_OF_CHAPTER -> "💤 End Ch."
+            SleepTimerMode.OFF -> ""
+        }
+        AudiobookWidgetProvider.saveSnapshotAndRefresh(
+            context = context,
+            title = book.title,
+            chapterLine = "Ch.${st.chapterIndex + 1}/${book.chapters.size}: ${st.chapterTitle}",
+            positionSec = st.positionSec,
+            chapterDurSec = st.chapterDurationSec,
+            overallPct = st.overallProgressPct,
+            isPlaying = st.isPlaying,
+            sleepTag = sleepTag,
+        )
     }
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
             if (!isPlaying && _state.value.currentBook != null) {
+                lastPausedAtMs = System.currentTimeMillis()
                 persistPosition()
             }
+            pushWidgetUpdate(force = true)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -211,6 +276,8 @@ class AudiobookPlayerController(
                 overallProgressPct = pct,
                 isPlaying = autoPlay,
                 playbackRate = rate,
+                volumeBoostDb = settingsStore.current.volumeBoostDb,
+                skipSilence = settingsStore.current.skipSilence,
                 bookmarks = mergedBm?.bookmarks ?: emptyList(),
                 sleepTimer = SleepTimerState(startedMinutes = mergedBm?.sleepTimerMinutes ?: 30),
                 saveStatusText = if (mergedBm != null) {
@@ -218,6 +285,8 @@ class AudiobookPlayerController(
                 } else "Auto-saving position",
             )
             lastAutoSaveMs = System.currentTimeMillis()
+            lastPausedAtMs = 0L
+            pushWidgetUpdate(force = true)
         }
     }
 
@@ -225,12 +294,71 @@ class AudiobookPlayerController(
         val mc = controller ?: return
         if (_state.value.currentBook == null) return
         if (mc.isPlaying) {
+            lastPausedAtMs = System.currentTimeMillis()
             mc.pause()
             persistPosition()
+            pushWidgetUpdate(force = true)
         } else {
             mc.volume = 1.0f
+            val rewindSec = computeSmartAutoRewindSec()
+            if (rewindSec > 0) {
+                val targetMs = (mc.currentPosition - rewindSec * 1000L).coerceAtLeast(0L)
+                mc.seekTo(targetMs)
+                syncPositionFromPlayer()
+                _state.update { it.copy(saveStatusText = "Auto-rewound -${rewindSec}s on resume") }
+            }
+            lastPausedAtMs = 0L
             mc.play()
+            pushWidgetUpdate(force = true)
         }
+    }
+
+    private fun computeSmartAutoRewindSec(): Int {
+        if (!settingsStore.current.smartAutoRewind || lastPausedAtMs <= 0L) return 0
+        val pausedSec = (System.currentTimeMillis() - lastPausedAtMs) / 1000L
+        return when {
+            pausedSec >= 3600L -> 30
+            pausedSec >= 600L -> 15
+            pausedSec >= 60L -> 5
+            else -> 0
+        }
+    }
+
+    private fun recordJumpOrigin(isCrossChapter: Boolean, deltaSec: Double) {
+        val st = _state.value
+        if (st.currentBook == null) return
+        if (!isCrossChapter && abs(deltaSec) < 20.0) return
+
+        val snapshot = JumpUndoSnapshot(
+            chapterIndex = st.chapterIndex,
+            chapterTitle = st.chapterTitle,
+            positionSec = st.positionSec,
+        )
+        _state.update { it.copy(undoJump = snapshot) }
+        undoClearJob?.cancel()
+        undoClearJob = scope.launch {
+            delay(8_500L)
+            _state.update { cur -> if (cur.undoJump === snapshot) cur.copy(undoJump = null) else cur }
+        }
+
+        if (settingsStore.current.autoBookmarkBeforeJump && (isCrossChapter || abs(deltaSec) >= 60.0)) {
+            persistPosition("Before Jump")
+        }
+    }
+
+    fun undoLastJump() {
+        val snap = _state.value.undoJump ?: return
+        undoClearJob?.cancel()
+        _state.update { it.copy(undoJump = null) }
+        jumpToChapter(snap.chapterIndex, snap.positionSec, autoPlay = true, recordUndo = false)
+        _state.update {
+            it.copy(saveStatusText = "Restored Ch.${snap.chapterIndex + 1} @ ${formatHms(snap.positionSec)}")
+        }
+    }
+
+    fun dismissUndoJump() {
+        undoClearJob?.cancel()
+        _state.update { it.copy(undoJump = null) }
     }
 
     fun seekRelative(deltaSec: Int) {
@@ -247,11 +375,13 @@ class AudiobookPlayerController(
         }
         syncPositionFromPlayer()
         persistPosition()
+        pushWidgetUpdate(force = true)
     }
 
     fun seekToSec(targetSecInChapter: Double) {
         val mc = controller ?: return
         val book = _state.value.currentBook ?: return
+        recordJumpOrigin(isCrossChapter = false, deltaSec = targetSecInChapter - _state.value.positionSec)
         val offsetMs = (targetSecInChapter * 1000.0).toLong().coerceAtLeast(0L)
         if (singleFileVirtualMode) {
             val ch = book.chapters.getOrNull(_state.value.chapterIndex) ?: return
@@ -261,6 +391,7 @@ class AudiobookPlayerController(
         }
         syncPositionFromPlayer()
         persistPosition()
+        pushWidgetUpdate(force = true)
     }
 
     /** Matches MyLibrary web: restarts chapter if >10s into current chapter, else goes to previous chapter. */
@@ -272,28 +403,35 @@ class AudiobookPlayerController(
             val ch = book.chapters[idx]
             val posInChMs = (mc.currentPosition - ch.startMs).coerceAtLeast(0L)
             if (posInChMs > 10_000L) {
+                recordJumpOrigin(isCrossChapter = false, deltaSec = -(posInChMs / 1000.0))
                 mc.seekTo(ch.startMs)
             } else {
+                recordJumpOrigin(isCrossChapter = true, deltaSec = 0.0)
                 val prevIdx = (idx - 1).coerceAtLeast(0)
                 mc.seekTo(book.chapters[prevIdx].startMs)
                 if (!mc.isPlaying) mc.play()
             }
             syncPositionFromPlayer()
             persistPosition()
+            pushWidgetUpdate(force = true)
             return
         }
         if (mc.currentPosition > 10_000L) {
+            recordJumpOrigin(isCrossChapter = false, deltaSec = -(mc.currentPosition / 1000.0))
             mc.seekTo(0L)
             syncPositionFromPlayer()
             persistPosition()
+            pushWidgetUpdate(force = true)
             return
         }
         val prevIdx = (mc.currentMediaItemIndex - 1).coerceAtLeast(0)
         if (prevIdx != mc.currentMediaItemIndex) {
+            recordJumpOrigin(isCrossChapter = true, deltaSec = 0.0)
             mc.seekTo(prevIdx, 0L)
             if (!mc.isPlaying) mc.play()
             syncPositionFromPlayer()
             persistPosition()
+            pushWidgetUpdate(force = true)
         } else {
             mc.seekTo(0L)
         }
@@ -305,26 +443,39 @@ class AudiobookPlayerController(
         if (singleFileVirtualMode) {
             val nextIdx = _state.value.chapterIndex + 1
             if (nextIdx < book.chapters.size) {
+                recordJumpOrigin(isCrossChapter = true, deltaSec = 0.0)
                 mc.seekTo(book.chapters[nextIdx].startMs)
                 if (!mc.isPlaying) mc.play()
                 syncPositionFromPlayer()
                 persistPosition()
+                pushWidgetUpdate(force = true)
             }
             return
         }
         val nextIdx = mc.currentMediaItemIndex + 1
         if (nextIdx < book.chapters.size) {
+            recordJumpOrigin(isCrossChapter = true, deltaSec = 0.0)
             mc.seekTo(nextIdx, 0L)
             if (!mc.isPlaying) mc.play()
             syncPositionFromPlayer()
             persistPosition()
+            pushWidgetUpdate(force = true)
         }
     }
 
-    fun jumpToChapter(chapterIndex: Int, startSec: Double = 0.0, autoPlay: Boolean = true) {
+    fun jumpToChapter(
+        chapterIndex: Int,
+        startSec: Double = 0.0,
+        autoPlay: Boolean = true,
+        recordUndo: Boolean = true,
+    ) {
         val mc = controller ?: return
         val book = _state.value.currentBook ?: return
         val clamped = chapterIndex.coerceIn(0, book.chapters.lastIndex)
+        if (recordUndo) {
+            val isCross = clamped != _state.value.chapterIndex
+            recordJumpOrigin(isCrossChapter = isCross, deltaSec = startSec - _state.value.positionSec)
+        }
         mc.volume = 1.0f
         val offsetMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
         if (singleFileVirtualMode) {
@@ -339,6 +490,7 @@ class AudiobookPlayerController(
         if (autoPlay) mc.play()
         syncPositionFromPlayer()
         persistPosition()
+        pushWidgetUpdate(force = true)
     }
 
     fun setPlaybackRate(rate: Float) {
@@ -349,8 +501,26 @@ class AudiobookPlayerController(
     }
 
     fun addManualBookmark(label: String = "") {
-        val finalLabel = label.trim().ifBlank { "Bookmarked Position" }
+        val finalLabel = label.trim().ifBlank { "Bookmark" }
         persistPosition(finalLabel)
+    }
+
+    fun updateCurrentBookInteresting(bookId: String, isInteresting: Boolean) {
+        _state.update { st ->
+            val cur = st.currentBook
+            if (cur != null && cur.id == bookId) {
+                st.copy(currentBook = cur.copy(isInteresting = isInteresting))
+            } else st
+        }
+    }
+
+    fun jumpToBookmark(pin: BookmarkPin) {
+        jumpToChapter(pin.chapterIndex, pin.positionSec, autoPlay = true)
+        _state.update {
+            it.copy(
+                saveStatusText = "Jumped to Ch.${pin.chapterIndex + 1} @ ${formatHms(pin.positionSec)}",
+            )
+        }
     }
 
     fun deleteBookmark(bookmarkId: String) {
@@ -549,6 +719,7 @@ class AudiobookPlayerController(
                         lastAutoSaveMs = now
                         persistPosition()
                     }
+                    pushWidgetUpdate(force = false)
                 }
                 delay(1000L)
             }
@@ -667,10 +838,15 @@ class AudiobookPlayerController(
             withContext(Dispatchers.Main.immediate) {
                 val pctStr = String.format("%.1f", saved.progressPct)
                 val syncTag = if (saved.dirtyForSync) "Offline" else "WebDAV ✓"
+                val statusMsg = if (bookmarkLabel.isNotBlank()) {
+                    "Bookmark saved (${saved.bookmarks.size}/10) • Ch.${st.chapterIndex + 1} @ ${formatHms(st.positionSec)}"
+                } else {
+                    "$syncTag Ch.${st.chapterIndex + 1} @ ${formatHms(st.positionSec)} ($pctStr%)"
+                }
                 _state.update {
                     it.copy(
                         bookmarks = saved.bookmarks,
-                        saveStatusText = "$syncTag Ch.${st.chapterIndex + 1} @ ${formatHms(st.positionSec)} ($pctStr%)",
+                        saveStatusText = statusMsg,
                     )
                 }
             }

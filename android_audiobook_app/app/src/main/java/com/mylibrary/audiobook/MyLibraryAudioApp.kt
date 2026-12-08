@@ -6,6 +6,7 @@ import com.mylibrary.audiobook.data.AudiobookDownloader
 import com.mylibrary.audiobook.data.BookmarkRepository
 import com.mylibrary.audiobook.data.LocalDownloadsScanner
 import com.mylibrary.audiobook.data.MyLibraryApiClient
+import com.mylibrary.audiobook.data.NetworkSyncMonitor
 import com.mylibrary.audiobook.data.SettingsStore
 import com.mylibrary.audiobook.data.WebDavBookmarkClient
 import com.mylibrary.audiobook.player.AudiobookPlayerController
@@ -27,6 +28,8 @@ class MyLibraryAudioApp : Application() {
         private set
     lateinit var appUpdater: AppUpdater
         private set
+    lateinit var networkSyncMonitor: NetworkSyncMonitor
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -38,5 +41,7 @@ class MyLibraryAudioApp : Application() {
         localScanner = LocalDownloadsScanner(this, settingsStore)
         playerController = AudiobookPlayerController(this, settingsStore, bookmarkRepository)
         appUpdater = AppUpdater(this, settingsStore, apiClient)
+        networkSyncMonitor = NetworkSyncMonitor(this, settingsStore, bookmarkRepository)
+        networkSyncMonitor.start()
     }
 }

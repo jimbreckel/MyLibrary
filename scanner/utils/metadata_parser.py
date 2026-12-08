@@ -1,3 +1,4 @@
+import re
 import os
 import hashlib
 import zipfile
@@ -545,9 +546,16 @@ def extract_metadata(filepath, item_type=None):
                 'file_format': 'DIR',
                 'file_hash': get_file_hash_for_dir(filepath)
             }
+            _d_base = os.path.basename(filepath).strip()
+            _d_clean = re.sub(r':\s+s\b', "'s", _d_base.replace('_', ': '))
+            _d_title, _d_auth = _d_clean, 'Unknown Author'
+            if '-' in _d_clean:
+                _dp, _da = _d_clean.rsplit('-', 1)
+                if _dp.strip() and _da.strip() and not re.match(r'^\d+$', _da.strip()):
+                    _d_title, _d_auth = _dp.strip(), _da.strip()
             meta = {
-                'title': os.path.basename(filepath),
-                'authors': 'Unknown Author',
+                'title': _d_title,
+                'authors': _d_auth,
                 'has_drm': False,
                 'is_invalid': False
             }

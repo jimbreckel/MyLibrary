@@ -10,6 +10,7 @@ import com.mylibrary.audiobook.MyLibraryAudioApp
 import com.mylibrary.audiobook.data.AppSettings
 import com.mylibrary.audiobook.data.AppUpdateInfo
 import com.mylibrary.audiobook.data.Audiobook
+import com.mylibrary.audiobook.data.AudiobookShelvesSummary
 import com.mylibrary.audiobook.data.AudiobookSource
 import com.mylibrary.audiobook.data.DownloadProgress
 import com.mylibrary.audiobook.player.PlayerUiState
@@ -39,6 +40,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _libraryLoading = MutableStateFlow(false)
     val libraryLoading: StateFlow<Boolean> = _libraryLoading.asStateFlow()
+
+    private val _libraryLoadingMore = MutableStateFlow(false)
+    val libraryLoadingMore: StateFlow<Boolean> = _libraryLoadingMore.asStateFlow()
+
+    private val _hasMoreLibrary = MutableStateFlow(false)
+    val hasMoreLibrary: StateFlow<Boolean> = _hasMoreLibrary.asStateFlow()
+
+    private val _libraryFilter = MutableStateFlow("all")
+    val libraryFilter: StateFlow<String> = _libraryFilter.asStateFlow()
+
+    private val _shelvesSummary = MutableStateFlow(AudiobookShelvesSummary())
+    val shelvesSummary: StateFlow<AudiobookShelvesSummary> = _shelvesSummary.asStateFlow()
+
+    private val _shelvesLoading = MutableStateFlow(false)
+    val shelvesLoading: StateFlow<Boolean> = _shelvesLoading.asStateFlow()
+
+    private val _selectedTagShelf = MutableStateFlow<String?>(null)
+    val selectedTagShelf: StateFlow<String?> = _selectedTagShelf.asStateFlow()
+
+    private val _selectedAuthorShelf = MutableStateFlow<String?>(null)
+    val selectedAuthorShelf: StateFlow<String?> = _selectedAuthorShelf.asStateFlow()
+
+    private val _selectedPublisherShelf = MutableStateFlow<String?>(null)
+    val selectedPublisherShelf: StateFlow<String?> = _selectedPublisherShelf.asStateFlow()
+
+    private val _onlyInteresting = MutableStateFlow(false)
+    val onlyInteresting: StateFlow<Boolean> = _onlyInteresting.asStateFlow()
+
+    private val _newAdditionsDays = MutableStateFlow(0)
+    val newAdditionsDays: StateFlow<Int> = _newAdditionsDays.asStateFlow()
+
+    private var currentLibraryPage = 1
+    private val libraryPageSize = 60
 
     private val _libraryError = MutableStateFlow<String?>(null)
     val libraryError: StateFlow<String?> = _libraryError.asStateFlow()
@@ -100,31 +134,244 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshLibrary()
     }
 
+    fun updateLibraryFilter(filter: String) {
+        _libraryFilter.value = filter
+    }
+
+    fun refreshShelves(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            _shelvesLoading.value = true
+            app.apiClient.fetchShelvesSummary(forceRefresh = forceRefresh).onSuccess {
+                _shelvesSummary.value = it
+            }
+            _shelvesLoading.value = false
+        }
+    }
+
+    fun selectTagShelf(tag: String?) {
+        _selectedTagShelf.value = tag
+        _selectedAuthorShelf.value = null
+        _selectedPublisherShelf.value = null
+        _onlyInteresting.value = false
+        _newAdditionsDays.value = 0
+        refreshLibrary()
+    }
+
+    fun selectAuthorShelf(author: String?) {
+        _selectedAuthorShelf.value = author
+        _selectedTagShelf.value = null
+        _selectedPublisherShelf.value = null
+        _onlyInteresting.value = false
+        _newAdditionsDays.value = 0
+        refreshLibrary()
+    }
+
+    fun selectPublisherShelf(publisher: String?) {
+        _selectedPublisherShelf.value = publisher
+        _selectedTagShelf.value = null
+        _selectedAuthorShelf.value = null
+        _onlyInteresting.value = false
+        _newAdditionsDays.value = 0
+        refreshLibrary()
+    }
+
+    fun selectInterestingShelf(enabled: Boolean) {
+        _onlyInteresting.value = enabled
+        if (enabled) {
+            _selectedTagShelf.value = null
+            _selectedAuthorShelf.value = null
+            _selectedPublisherShelf.value = null
+            _newAdditionsDays.value = 0
+        }
+        refreshLibrary()
+    }
+
+    fun selectNewAdditionsShelf(days: Int) {
+        _newAdditionsDays.value = days
+        if (days > 0) {
+            _sortMode.value = "added"
+            _selectedTagShelf.value = null
+            _selectedAuthorShelf.value = null
+            _selectedPublisherShelf.value = null
+            _onlyInteresting.value = false
+        }
+        refreshLibrary()
+    }
+
+    fun clearCatalogShelfFilters() {
+        _selectedTagShelf.value = null
+        _selectedAuthorShelf.value = null
+        _selectedPublisherShelf.value = null
+        _onlyInteresting.value = false
+        _newAdditionsDays.value = 0
+        _libraryFilter.value = "all"
+        refreshLibrary()
+    }
+
+    fun toggleBookInteresting(book: Audiobook) {
+        if (book.source == AudiobookSource.LOCAL_DOWNLOADS) {
+            _toastMessage.value = "Interesting sync is for NAS catalog audiobooks"
+            return
+        }
+        viewModelScope.launch {
+            val res = app.apiClient.toggleInterestingOnServer(book.id, targetState = !book.isInteresting)
+            res.onSuccess { newVal ->
+                _libraryBooks.value = _libraryBooks.value.map {
+                    if (it.id == book.id) it.copy(isInteresting = newVal) else it
+                }.let { list ->
+                    if (_onlyInteresting.value && !newVal) list.filterNot { it.id == book.id } else list
+                }
+                playerController.updateCurrentBookInteresting(book.id, newVal)
+                _toastMessage.value = if (newVal) "★ Added to Interesting: ${book.title}" else "Removed from Interesting: ${book.title}"
+                refreshShelves(forceRefresh = false)
+            }.onFailure { err ->
+                _toastMessage.value = "Failed to update Interesting: ${err.message}"
+            }
+        }
+    }
+
+    fun addBookTag(book: Audiobook, tag: String) {
+        val clean = tag.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            val res = app.apiClient.modifyTagOnServer(book.id, clean, remove = false)
+            res.onSuccess { updatedTags ->
+                _libraryBooks.value = _libraryBooks.value.map {
+                    if (it.id == book.id) it.copy(tags = updatedTags) else it
+                }
+                _toastMessage.value = "Added tag \"$clean\" to ${book.title}"
+                refreshShelves(forceRefresh = false)
+            }.onFailure { err ->
+                _toastMessage.value = "Tag update failed: ${err.message}"
+            }
+        }
+    }
+
+    fun removeBookTag(book: Audiobook, tag: String) {
+        viewModelScope.launch {
+            val res = app.apiClient.modifyTagOnServer(book.id, tag, remove = true)
+            res.onSuccess { updatedTags ->
+                _libraryBooks.value = _libraryBooks.value.map {
+                    if (it.id == book.id) it.copy(tags = updatedTags) else it
+                }
+                _toastMessage.value = "Removed tag \"$tag\""
+                refreshShelves(forceRefresh = false)
+            }.onFailure { err ->
+                _toastMessage.value = "Tag removal failed: ${err.message}"
+            }
+        }
+    }
+
     fun refreshLibrary() {
         viewModelScope.launch {
             _libraryLoading.value = true
             _libraryError.value = null
+            currentLibraryPage = 1
             val downloadedIds = withContext(Dispatchers.IO) { app.downloader.downloadedBookIds() }
             val localBms = withContext(Dispatchers.IO) { bookmarkRepository.loadAllLocal() }
-            val res = app.apiClient.fetchAudiobookList(
+            val res = app.apiClient.fetchAudiobookCatalogPage(
                 query = _searchQuery.value.trim(),
                 sort = _sortMode.value,
                 page = 1,
-                perPage = 150,
+                perPage = libraryPageSize,
+                onlyInteresting = _onlyInteresting.value,
+                newDays = _newAdditionsDays.value,
+                tagFilter = _selectedTagShelf.value.orEmpty(),
+                authorFilter = _selectedAuthorShelf.value.orEmpty(),
+                publisherFilter = _selectedPublisherShelf.value.orEmpty(),
+                includeShelves = true,
             )
-            res.onSuccess { (items, total) ->
-                _libraryBooks.value = items.map { book ->
+            res.onSuccess { pageRes ->
+                val mapped = pageRes.items.map { book ->
                     val mergedBm = com.mylibrary.audiobook.data.mergeBookmarkStates(localBms[book.webdavKey], book.bookmarkState)
                     book.copy(
                         isDownloaded = book.id in downloadedIds,
                         bookmarkState = mergedBm,
                     )
                 }
-                _libraryTotal.value = total
+                _libraryBooks.value = mapped
+                _libraryTotal.value = pageRes.total
+                _hasMoreLibrary.value = pageRes.hasMore
+                pageRes.shelves?.let { _shelvesSummary.value = it }
             }.onFailure { err ->
                 _libraryError.value = err.message ?: "Failed to reach MyLibrary server"
             }
             _libraryLoading.value = false
+        }
+    }
+
+    fun loadNextLibraryPage() {
+        if (_libraryLoading.value || _libraryLoadingMore.value || !_hasMoreLibrary.value) return
+        viewModelScope.launch {
+            _libraryLoadingMore.value = true
+            val nextPage = currentLibraryPage + 1
+            val downloadedIds = withContext(Dispatchers.IO) { app.downloader.downloadedBookIds() }
+            val localBms = withContext(Dispatchers.IO) { bookmarkRepository.loadAllLocal() }
+            val res = app.apiClient.fetchAudiobookCatalogPage(
+                query = _searchQuery.value.trim(),
+                sort = _sortMode.value,
+                page = nextPage,
+                perPage = libraryPageSize,
+                onlyInteresting = _onlyInteresting.value,
+                newDays = _newAdditionsDays.value,
+                tagFilter = _selectedTagShelf.value.orEmpty(),
+                authorFilter = _selectedAuthorShelf.value.orEmpty(),
+                publisherFilter = _selectedPublisherShelf.value.orEmpty(),
+                includeShelves = false,
+            )
+            res.onSuccess { pageRes ->
+                if (pageRes.items.isNotEmpty()) {
+                    currentLibraryPage = nextPage
+                    val existingIds = _libraryBooks.value.mapTo(HashSet()) { it.id }
+                    val newOnes = pageRes.items.filterNot { it.id in existingIds }.map { book ->
+                        val mergedBm = com.mylibrary.audiobook.data.mergeBookmarkStates(localBms[book.webdavKey], book.bookmarkState)
+                        book.copy(
+                            isDownloaded = book.id in downloadedIds,
+                            bookmarkState = mergedBm,
+                        )
+                    }
+                    val combined = _libraryBooks.value + newOnes
+                    _libraryBooks.value = combined
+                    _libraryTotal.value = pageRes.total
+                    _hasMoreLibrary.value = pageRes.hasMore
+                } else {
+                    _hasMoreLibrary.value = false
+                }
+            }
+            _libraryLoadingMore.value = false
+        }
+    }
+
+    fun toggleBookFinished(book: Audiobook) {
+        viewModelScope.launch {
+            val nextFinished = !(book.bookmarkState?.effectivelyFinished == true)
+            val updatedBm = bookmarkRepository.setBookFinished(book, nextFinished)
+            _libraryBooks.value = _libraryBooks.value.map {
+                if (it.webdavKey == book.webdavKey) it.copy(bookmarkState = updatedBm) else it
+            }
+            _downloadedBooks.value = _downloadedBooks.value.map {
+                if (it.webdavKey == book.webdavKey) it.copy(bookmarkState = updatedBm) else it
+            }
+            _localFolderBooks.value = _localFolderBooks.value.map {
+                if (it.webdavKey == book.webdavKey) it.copy(bookmarkState = updatedBm) else it
+            }
+            _toastMessage.value = if (nextFinished) "Marked finished: ${book.title}" else "Marked unfinished: ${book.title}"
+        }
+    }
+
+    fun resetBookProgress(book: Audiobook) {
+        viewModelScope.launch {
+            val updatedBm = bookmarkRepository.resetBookProgress(book)
+            _libraryBooks.value = _libraryBooks.value.map {
+                if (it.webdavKey == book.webdavKey) it.copy(bookmarkState = updatedBm) else it
+            }
+            _downloadedBooks.value = _downloadedBooks.value.map {
+                if (it.webdavKey == book.webdavKey) it.copy(bookmarkState = updatedBm) else it
+            }
+            _localFolderBooks.value = _localFolderBooks.value.map {
+                if (it.webdavKey == book.webdavKey) it.copy(bookmarkState = updatedBm) else it
+            }
+            _toastMessage.value = "Reset progress: ${book.title}"
         }
     }
 

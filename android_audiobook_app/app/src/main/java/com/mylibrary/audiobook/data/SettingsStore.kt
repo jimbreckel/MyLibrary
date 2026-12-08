@@ -18,6 +18,12 @@ data class AppSettings(
     val defaultSleepMinutes: Int = 30,
     val shakeToExtendSleep: Boolean = true,
     val shakeExtendMinutes: Int = 10,
+    val smartAutoRewind: Boolean = true,
+    val autoBookmarkBeforeJump: Boolean = true,
+    val volumeBoostDb: Int = 0,
+    val skipSilence: Boolean = false,
+    val bluetoothSkipSeeksInsteadOfChapter: Boolean = true,
+    val autoSyncOnReconnect: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val autoSyncWebDav: Boolean = true,
     val localFolderUris: List<String> = emptyList(),
@@ -50,6 +56,12 @@ class SettingsStore(context: Context) {
             defaultSleepMinutes = prefs.getInt("default_sleep_mins", 30).coerceIn(1, 480),
             shakeToExtendSleep = prefs.getBoolean("shake_to_extend_sleep", true),
             shakeExtendMinutes = prefs.getInt("shake_extend_mins", 10).coerceIn(1, 60),
+            smartAutoRewind = prefs.getBoolean("smart_auto_rewind", true),
+            autoBookmarkBeforeJump = prefs.getBoolean("auto_bookmark_before_jump", true),
+            volumeBoostDb = prefs.getInt("volume_boost_db", 0).coerceIn(0, 12),
+            skipSilence = prefs.getBoolean("skip_silence", false),
+            bluetoothSkipSeeksInsteadOfChapter = prefs.getBoolean("bt_skip_seeks", true),
+            autoSyncOnReconnect = prefs.getBoolean("auto_sync_on_reconnect", true),
             autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
             autoSyncWebDav = prefs.getBoolean("auto_sync_webdav", true),
             localFolderUris = rawFolders,
@@ -70,6 +82,12 @@ class SettingsStore(context: Context) {
             .putInt("default_sleep_mins", next.defaultSleepMinutes.coerceIn(1, 480))
             .putBoolean("shake_to_extend_sleep", next.shakeToExtendSleep)
             .putInt("shake_extend_mins", next.shakeExtendMinutes.coerceIn(1, 60))
+            .putBoolean("smart_auto_rewind", next.smartAutoRewind)
+            .putBoolean("auto_bookmark_before_jump", next.autoBookmarkBeforeJump)
+            .putInt("volume_boost_db", next.volumeBoostDb.coerceIn(0, 12))
+            .putBoolean("skip_silence", next.skipSilence)
+            .putBoolean("bt_skip_seeks", next.bluetoothSkipSeeksInsteadOfChapter)
+            .putBoolean("auto_sync_on_reconnect", next.autoSyncOnReconnect)
             .putBoolean("auto_check_updates", next.autoCheckUpdates)
             .putBoolean("auto_sync_webdav", next.autoSyncWebDav)
             .putStringSet("local_folder_uris", next.localFolderUris.toSet())

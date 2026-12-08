@@ -119,9 +119,14 @@ class BookmarkRepository(
                     positionSec = cleanPos,
                     formattedPosition = formatHms(cleanPos),
                     createdAt = nowTimestampStr(),
+                    totalElapsedSec = totalElapsedSec.coerceAtLeast(0.0),
+                    progressPct = pct,
                 )
             )
         }
+        val cappedPins = pins
+            .sortedWith(compareByDescending<BookmarkPin> { it.createdAt }.thenByDescending { it.id })
+            .take(MAX_BOOKMARKS_PER_BOOK)
 
         val state = BookmarkState(
             bookKey = book.webdavKey,
@@ -137,8 +142,9 @@ class BookmarkRepository(
             progressPct = pct,
             playbackRate = playbackRate,
             sleepTimerMinutes = sleepTimerMinutes,
-            bookmarks = pins.take(50),
+            bookmarks = cappedPins,
             deletedBookmarkIds = existing?.deletedBookmarkIds ?: emptyList(),
+            isFinished = if (pct >= 98.5) true else (existing?.isFinished == true && pct >= 95.0),
             updatedEpoch = nowEpoch,
             dirtyForSync = true,
         )
@@ -221,5 +227,84 @@ class BookmarkRepository(
         val summary = "Synced ${allKeys.size} books (↑$pushed pushed, ↓$pulled pulled)"
         _lastSyncStatus.value = "$summary @ ${nowTimestampStr().substringAfter(' ')}"
         Result.success(summary)
+    }
+
+    /**
+     * Lightweight reconnect flush: pushes only locally modified (`dirtyForSync`) bookmarks
+     * when the device regains network connectivity.
+     */
+    suspend fun flushDirtyBookmarksIfNeeded(): Int = withContext(Dispatchers.IO) {
+        if (!settingsStore.current.webDavEnabled || !settingsStore.current.autoSyncOnReconnect) return@withContext 0
+        val dirtyEntries = loadAllLocal().values.filter { it.dirtyForSync }
+        if (dirtyEntries.isEmpty()) return@withContext 0
+        var pushed = 0
+        for (loc in dirtyEntries) {
+            val remote = webDavClient.fetchBookmark(loc.bookKey).getOrNull()
+            val merged = mergeBookmarkStates(loc, remote) ?: loc
+            if (webDavClient.pushBookmark(merged).isSuccess) {
+                saveLocal(merged.copy(dirtyForSync = false))
+                pushed++
+            }
+        }
+        if (pushed > 0) {
+            _lastSyncStatus.value = "Auto-synced $pushed offline book(s) @ ${nowTimestampStr().substringAfter(' ')}"
+        }
+        pushed
+    }
+
+    suspend fun setBookFinished(book: Audiobook, finished: Boolean): BookmarkState = withContext(Dispatchers.IO) {
+        val existing = loadLocal(book.webdavKey) ?: book.bookmarkState
+        val dur = existing?.totalDurationSec?.takeIf { it > 0.0 } ?: book.totalDurationSec
+        val updated = (existing ?: BookmarkState(
+            bookKey = book.webdavKey,
+            catalogItemId = if (book.source != AudiobookSource.LOCAL_DOWNLOADS) book.id else "",
+            title = book.title,
+            authors = book.authors,
+            filePath = book.dirPath,
+            totalDurationSec = dur,
+        )).copy(
+            isFinished = finished,
+            progressPct = if (finished) 100.0 else (if ((existing?.progressPct ?: 0.0) >= 98.5) 0.0 else (existing?.progressPct ?: 0.0)),
+            totalElapsedSec = if (finished && dur > 0.0) dur else (existing?.totalElapsedSec ?: 0.0),
+            updatedEpoch = System.currentTimeMillis() / 1000.0,
+            dirtyForSync = true,
+        )
+        saveLocal(updated)
+        if (settingsStore.current.webDavEnabled && settingsStore.current.autoSyncWebDav) {
+            webDavClient.pushBookmark(updated).onSuccess {
+                saveLocal(updated.copy(dirtyForSync = false))
+                _lastSyncStatus.value = "WebDAV synced @ ${nowTimestampStr().substringAfter(' ')}"
+            }
+        }
+        updated
+    }
+
+    suspend fun resetBookProgress(book: Audiobook): BookmarkState = withContext(Dispatchers.IO) {
+        val existing = loadLocal(book.webdavKey) ?: book.bookmarkState
+        val updated = (existing ?: BookmarkState(
+            bookKey = book.webdavKey,
+            catalogItemId = if (book.source != AudiobookSource.LOCAL_DOWNLOADS) book.id else "",
+            title = book.title,
+            authors = book.authors,
+            filePath = book.dirPath,
+            totalDurationSec = book.totalDurationSec,
+        )).copy(
+            chapterIndex = 0,
+            chapterTitle = book.chapters.firstOrNull()?.title ?: "",
+            positionSec = 0.0,
+            totalElapsedSec = 0.0,
+            progressPct = 0.0,
+            isFinished = false,
+            updatedEpoch = System.currentTimeMillis() / 1000.0,
+            dirtyForSync = true,
+        )
+        saveLocal(updated)
+        if (settingsStore.current.webDavEnabled && settingsStore.current.autoSyncWebDav) {
+            webDavClient.pushBookmark(updated).onSuccess {
+                saveLocal(updated.copy(dirtyForSync = false))
+                _lastSyncStatus.value = "WebDAV synced @ ${nowTimestampStr().substringAfter(' ')}"
+            }
+        }
+        updated
     }
 }

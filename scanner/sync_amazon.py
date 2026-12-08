@@ -419,23 +419,28 @@ def fetch_amazon_via_browser(
                 print(f"  [WARN] Could not inspect Kindle Notebook page: {e}")
 
         if fetch_audible:
-            print("\n[3/3] Fetching Purchased Audible Audiobooks (https://www.audible.com/library/titles)...")
+            print("\n[3/3] Fetching Purchased Audible Audiobooks — Books Only, No Podcasts (https://www.audible.com/library/audiobooks)...")
             try:
-                page.goto("https://www.audible.com/library/titles?pageSize=50", wait_until="domcontentloaded", timeout=60000)
+                page.goto("https://www.audible.com/library/audiobooks?pageSize=50", wait_until="domcontentloaded", timeout=60000)
                 _wait_for_stable_page(page, settle_sec=2.0)
-                if "ap/signin" in page.url or "signin" in page.url.lower():
+                if "audible.com/library" not in page.url.lower() or "signin" in page.url.lower():
                     print("  Waiting for Audible SSO / sign-in redirect (complete sign-in in Chrome if prompted)...")
-                    for _ in range(180):
+                    for _ in range(300):
                         time.sleep(1)
-                        if "audible.com/library" in page.url and "signin" not in page.url.lower():
+                        u_low = page.url.lower()
+                        if "audible.com/library" in u_low and "signin" not in u_low and "ap/" not in u_low:
                             break
-                    _wait_for_stable_page(page, settle_sec=2.0)
+                    _wait_for_stable_page(page, settle_sec=2.5)
+                try:
+                    page.wait_for_selector('div[id^="adbl-library-content-row-"], .adbl-library-content-row', timeout=12000)
+                except Exception:
+                    pass
 
                 audible_count = 0
                 for page_num in range(1, 40):
                     if page_num > 1:
                         page.goto(
-                            f"https://www.audible.com/library/titles?pageSize=50&page={page_num}",
+                            f"https://www.audible.com/library/audiobooks?pageSize=50&page={page_num}",
                             wait_until="domcontentloaded",
                             timeout=45000,
                         )
@@ -453,7 +458,12 @@ def fetch_amazon_via_browser(
                                 const authorEl = row.querySelector('.authorLabel a, li.authorLabel');
                                 const imgEl = row.querySelector('img.bc-pub-block, img');
                                 const rowText = row.innerText || '';
-                                const isPlus = /Included in Plus|Audible Plus/i.test(rowText);
+                                if (/\\bUnavailable\\b/i.test(rowText) && !/\\bDownload\\b/i.test(rowText)) {
+                                    return;
+                                }
+                                const actionBtns = Array.from(row.querySelectorAll('button, a.bc-button, span.bc-button-text, [id*="remove-from-library"]'));
+                                const hasRemoveBtn = actionBtns.some((el) => /^Remove(\\s+from\\s+library)?$/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
+                                const isPlus = /Included in Plus|Audible Plus/i.test(rowText) || hasRemoveBtn;
                                 const isFinished = /Finished/i.test(rowText);
                                 const timeLeftMatch = rowText.match(/(\\d+h\\s*\\d*m|\\d+m)\\s+left/i);
                                 if (titleEl && titleEl.innerText.trim()) {
@@ -510,8 +520,25 @@ def fetch_amazon_via_browser(
         context.close()
 
     items_list = list(all_items.values())
-    EXPORT_JSON_PATH.write_text(json.dumps(items_list, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"\nSaved local snapshot of {len(items_list):,} Amazon/Kindle/Audible items to: {EXPORT_JSON_PATH}")
+    merged_snapshot = list(items_list)
+    if EXPORT_JSON_PATH.exists() and not (fetch_kindle and fetch_audible):
+        try:
+            prev_items = json.loads(EXPORT_JSON_PATH.read_text(encoding="utf-8"))
+            if isinstance(prev_items, list):
+                fetched_types = {("AUDIBLE" if fetch_audible and not fetch_kindle else "KINDLE")}
+                if fetch_kindle:
+                    fetched_types.add("KINDLE")
+                if fetch_audible:
+                    fetched_types.add("AUDIBLE")
+                kept_prev = [
+                    x for x in prev_items
+                    if isinstance(x, dict) and str(x.get("item_type") or "KINDLE").upper() not in fetched_types
+                ]
+                merged_snapshot = kept_prev + items_list
+        except Exception:
+            pass
+    EXPORT_JSON_PATH.write_text(json.dumps(merged_snapshot, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"\nSaved local snapshot of {len(merged_snapshot):,} Amazon/Kindle/Audible items to: {EXPORT_JSON_PATH}")
     return items_list
 
 

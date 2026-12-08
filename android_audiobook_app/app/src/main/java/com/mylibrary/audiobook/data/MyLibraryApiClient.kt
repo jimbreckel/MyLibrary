@@ -62,15 +62,86 @@ class MyLibraryApiClient(
             Result.failure(lastErr)
         }
 
-    suspend fun fetchAudiobookList(
+    data class AudiobookListPage(
+        val items: List<Audiobook>,
+        val total: Int,
+        val hasMore: Boolean,
+        val shelves: AudiobookShelvesSummary? = null,
+    )
+
+    private fun parseShelfCounts(arr: JSONArray?): List<ShelfCount> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val n = o.optString("name", "").trim()
+                if (n.isNotBlank()) add(ShelfCount(n, o.optInt("count", 0)))
+            }
+        }
+    }
+
+    private fun parseShelvesSummary(obj: JSONObject?): AudiobookShelvesSummary? {
+        if (obj == null) return null
+        return AudiobookShelvesSummary(
+            totalAudiobooks = obj.optInt("total_audiobooks", 0),
+            interestingCount = obj.optInt("interesting_count", 0),
+            new7dCount = obj.optInt("new_7d_count", 0),
+            new30dCount = obj.optInt("new_30d_count", 0),
+            tagShelves = parseShelfCounts(obj.optJSONArray("tag_shelves")),
+            topAuthors = parseShelfCounts(obj.optJSONArray("top_authors")),
+            topPublishers = parseShelfCounts(obj.optJSONArray("top_publishers")),
+        )
+    }
+
+    private fun parseTagsList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i, "").trim()
+                if (v.isNotBlank()) add(v)
+            }
+        }
+    }
+
+    suspend fun fetchShelvesSummary(forceRefresh: Boolean = false): Result<AudiobookShelvesSummary> =
+        withServerFailover { base ->
+            val ref = if (forceRefresh) "&refresh=1" else ""
+            val req = Request.Builder().url("$base/api/audiobook/?shelves=1$ref").get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("MyLibrary shelves HTTP ${resp.code}")
+                val json = JSONObject(resp.body?.string().orEmpty())
+                if (!json.optBoolean("ok", false)) {
+                    throw IOException(json.optString("error", "Shelves error"))
+                }
+                parseShelvesSummary(json) ?: AudiobookShelvesSummary()
+            }
+        }
+
+    suspend fun fetchAudiobookCatalogPage(
         query: String = "",
         sort: String = "recent",
         page: Int = 1,
-        perPage: Int = 120,
-    ): Result<Pair<List<Audiobook>, Int>> = withServerFailover { base ->
-        val qEnc = URLEncoder.encode(query, "UTF-8")
-        val url = "$base/api/audiobook/?list=1&q=$qEnc&sort=$sort&page=$page&per_page=$perPage"
-        val req = Request.Builder().url(url).get().build()
+        perPage: Int = 60,
+        onlyInteresting: Boolean = false,
+        newDays: Int = 0,
+        tagFilter: String = "",
+        authorFilter: String = "",
+        publisherFilter: String = "",
+        includeShelves: Boolean = false,
+    ): Result<AudiobookListPage> = withServerFailover { base ->
+        val sb = StringBuilder("$base/api/audiobook/?list=1")
+        if (query.isNotBlank()) sb.append("&q=").append(URLEncoder.encode(query, "UTF-8"))
+        sb.append("&sort=").append(URLEncoder.encode(sort, "UTF-8"))
+        sb.append("&page=").append(page)
+        sb.append("&per_page=").append(perPage)
+        if (onlyInteresting) sb.append("&interesting=1")
+        if (newDays > 0) sb.append("&new_days=").append(newDays)
+        if (tagFilter.isNotBlank()) sb.append("&tag=").append(URLEncoder.encode(tagFilter, "UTF-8"))
+        if (authorFilter.isNotBlank()) sb.append("&author=").append(URLEncoder.encode(authorFilter, "UTF-8"))
+        if (publisherFilter.isNotBlank()) sb.append("&publisher=").append(URLEncoder.encode(publisherFilter, "UTF-8"))
+        if (includeShelves) sb.append("&include_shelves=1")
+
+        val req = Request.Builder().url(sb.toString()).get().build()
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("MyLibrary HTTP ${resp.code}")
             val json = JSONObject(resp.body?.string().orEmpty())
@@ -97,6 +168,7 @@ class MyLibraryApiClient(
                             filePath = dirPath,
                         )
                     } else null
+                    val yearVal = if (it.has("pub_year") && !it.isNull("pub_year")) it.optInt("pub_year") else null
                     add(
                         Audiobook(
                             id = id,
@@ -111,13 +183,32 @@ class MyLibraryApiClient(
                             source = AudiobookSource.MYLIBRARY_STREAM,
                             totalDurationSec = bm?.totalDurationSec ?: 0.0,
                             bookmarkState = bm,
+                            isInteresting = it.optBoolean("is_interesting", false),
+                            tags = parseTagsList(it.optJSONArray("tags")),
+                            descriptionSnippet = it.optString("description_snippet", ""),
+                            pubYear = yearVal,
+                            addedDate = it.optString("added_date", ""),
                         )
                     )
                 }
             }
-            list to json.optInt("total", list.size)
+            AudiobookListPage(
+                items = list,
+                total = json.optInt("total", list.size),
+                hasMore = json.optBoolean("has_more", false),
+                shelves = parseShelvesSummary(json.optJSONObject("shelves")),
+            )
         }
     }
+
+    suspend fun fetchAudiobookList(
+        query: String = "",
+        sort: String = "recent",
+        page: Int = 1,
+        perPage: Int = 120,
+    ): Result<Pair<List<Audiobook>, Int>> =
+        fetchAudiobookCatalogPage(query = query, sort = sort, page = page, perPage = perPage)
+            .map { it.items to it.total }
 
     suspend fun fetchAudiobookDetail(itemId: String): Result<Audiobook> = withServerFailover { base ->
         val idEnc = URLEncoder.encode(itemId, "UTF-8")
@@ -191,9 +282,49 @@ class MyLibraryApiClient(
                 chapters = chapters,
                 companionPdfs = pdfs,
                 bookmarkState = bm,
+                isInteresting = json.optBoolean("is_interesting", false),
+                tags = parseTagsList(json.optJSONArray("tags")),
+                descriptionSnippet = json.optString("description_snippet", ""),
+                pubYear = if (json.has("pub_year") && !json.isNull("pub_year")) json.optInt("pub_year") else null,
             )
         }
     }
+
+    suspend fun toggleInterestingOnServer(itemId: String, targetState: Boolean? = null): Result<Boolean> =
+        withServerFailover { base ->
+            val body = JSONObject().apply {
+                put("action", "toggle_interesting")
+                put("item_id", itemId)
+                if (targetState != null) put("is_interesting", targetState)
+            }.toString().toRequestBody(jsonType)
+            val req = Request.Builder().url("$base/api/audiobook/").post(body).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("MyLibrary interesting HTTP ${resp.code}")
+                val json = JSONObject(resp.body?.string().orEmpty())
+                if (!json.optBoolean("ok", false)) {
+                    throw IOException(json.optString("error", "Toggle interesting failed"))
+                }
+                json.optBoolean("is_interesting", targetState ?: false)
+            }
+        }
+
+    suspend fun modifyTagOnServer(itemId: String, tag: String, remove: Boolean = false): Result<List<String>> =
+        withServerFailover { base ->
+            val body = JSONObject().apply {
+                put("action", if (remove) "remove_tag" else "add_tag")
+                put("item_id", itemId)
+                put("tag", tag.trim())
+            }.toString().toRequestBody(jsonType)
+            val req = Request.Builder().url("$base/api/audiobook/").post(body).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("MyLibrary tag HTTP ${resp.code}")
+                val json = JSONObject(resp.body?.string().orEmpty())
+                if (!json.optBoolean("ok", false)) {
+                    throw IOException(json.optString("error", "Update tag failed"))
+                }
+                parseTagsList(json.optJSONArray("tags"))
+            }
+        }
 
     suspend fun postPositionToServer(state: BookmarkState, bookmarkLabel: String = ""): Result<Unit> {
         if (state.catalogItemId.isBlank()) return Result.success(Unit)

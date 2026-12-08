@@ -1,0 +1,935 @@
+{% extends 'catalog/base.html' %}
+{% load static humanize %}
+
+{% block title %}AI Usage &amp; Controls - MyLibrary{% endblock %}
+
+{% block extra_css %}
+<style>
+    .ai-status-banner {
+        border-radius: 16px;
+        padding: 1.25rem 1.4rem;
+        margin-bottom: 1.35rem;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1.15rem;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(15, 23, 42, 0.84);
+        transition: border-color 0.2s ease, background 0.2s ease;
+    }
+    .ai-status-banner.state-active {
+        border-color: rgba(34, 197, 94, 0.45);
+        background: linear-gradient(135deg, rgba(20, 83, 45, 0.34), rgba(15, 23, 42, 0.88));
+    }
+    .ai-status-banner.state-auto_only {
+        border-color: rgba(245, 158, 11, 0.55);
+        background: linear-gradient(135deg, rgba(120, 53, 15, 0.36), rgba(15, 23, 42, 0.88));
+    }
+    .ai-status-banner.state-all {
+        border-color: rgba(239, 68, 68, 0.6);
+        background: linear-gradient(135deg, rgba(127, 29, 29, 0.42), rgba(15, 23, 42, 0.9));
+    }
+    .ai-status-left {
+        display: flex;
+        align-items: center;
+        gap: 1rem;
+        flex: 1 1 320px;
+    }
+    .ai-status-orb {
+        width: 50px;
+        height: 50px;
+        border-radius: 14px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 1.35rem;
+        flex-shrink: 0;
+    }
+    .state-active .ai-status-orb { background: rgba(34, 197, 94, 0.18); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .state-auto_only .ai-status-orb { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .state-all .ai-status-orb { background: rgba(239, 68, 68, 0.22); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5); }
+
+    .ai-status-title {
+        font-size: 1.15rem;
+        font-weight: 800;
+        color: #f8fafc;
+        display: flex;
+        align-items: center;
+        gap: 0.55rem;
+        flex-wrap: wrap;
+    }
+    .ai-status-sub {
+        font-size: 0.84rem;
+        color: #cbd5e1;
+        margin-top: 0.25rem;
+    }
+    .ai-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.22rem 0.62rem;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        white-space: nowrap;
+    }
+    .pill-green { background: rgba(34, 197, 94, 0.16); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.38); }
+    .pill-amber { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.42); }
+    .pill-red { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .pill-cyan { background: rgba(56, 189, 248, 0.16); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.38); }
+    .pill-purple { background: rgba(168, 85, 247, 0.18); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.4); }
+    .pill-slate { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.3); }
+
+    .ai-controls-right {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.55rem;
+    }
+    .ai-btn {
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-radius: 10px;
+        padding: 0.58rem 0.95rem;
+        font-size: 0.83rem;
+        font-weight: 700;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        color: #f8fafc;
+        background: rgba(30, 41, 59, 0.9);
+        transition: transform 0.12s ease, filter 0.12s ease, opacity 0.12s ease;
+    }
+    .ai-btn:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.12); }
+    .ai-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .ai-btn-danger { background: linear-gradient(135deg, #dc2626, #991b1b); border-color: rgba(248, 113, 113, 0.5); }
+    .ai-btn-warn { background: linear-gradient(135deg, #d97706, #92400e); border-color: rgba(251, 191, 36, 0.5); }
+    .ai-btn-success { background: linear-gradient(135deg, #16a34a, #166534); border-color: rgba(74, 222, 128, 0.5); }
+    .ai-btn-primary { background: linear-gradient(135deg, #0284c7, #0369a1); border-color: rgba(56, 189, 248, 0.5); }
+
+    .ai-reason-input {
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        color: #f8fafc;
+        border-radius: 9px;
+        padding: 0.54rem 0.8rem;
+        font-size: 0.82rem;
+        min-width: 210px;
+    }
+    .ai-reason-input::placeholder { color: #64748b; }
+
+    .ai-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+        gap: 1rem;
+        margin-bottom: 1.4rem;
+    }
+    .ai-kpi-card {
+        background: rgba(15, 23, 42, 0.8);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 14px;
+        padding: 1.05rem 1.2rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
+    }
+    .ai-kpi-label {
+        font-size: 0.74rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #94a3b8;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.4rem;
+    }
+    .ai-kpi-val {
+        font-size: 1.65rem;
+        font-weight: 800;
+        color: #f8fafc;
+        font-variant-numeric: tabular-nums;
+    }
+    .ai-kpi-sub {
+        font-size: 0.78rem;
+        color: #94a3b8;
+        font-variant-numeric: tabular-nums;
+    }
+    .ai-progress-track {
+        height: 7px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.16);
+        overflow: hidden;
+        margin-top: 0.3rem;
+    }
+    .ai-progress-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #38bdf8, #a855f7);
+        transition: width 0.3s ease;
+    }
+
+    .ai-two-col {
+        display: grid;
+        grid-template-columns: minmax(0, 1.7fr) minmax(300px, 1fr);
+        gap: 1.2rem;
+        margin-bottom: 1.4rem;
+    }
+    @media (max-width: 980px) {
+        .ai-two-col { grid-template-columns: 1fr; }
+    }
+    .ai-panel {
+        background: rgba(15, 23, 42, 0.8);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 16px;
+        padding: 1.15rem 1.3rem;
+        margin-bottom: 1.3rem;
+    }
+    .ai-two-col .ai-panel { margin-bottom: 0; }
+    .ai-panel-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem;
+        margin-bottom: 1rem;
+    }
+    .ai-panel-title {
+        font-size: 1rem;
+        font-weight: 800;
+        color: #f8fafc;
+        display: flex;
+        align-items: center;
+        gap: 0.55rem;
+    }
+    .ai-chart-toggle {
+        display: inline-flex;
+        background: rgba(30, 41, 59, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 9px;
+        padding: 2px;
+        gap: 2px;
+    }
+    .ai-chart-toggle button {
+        border: none;
+        background: transparent;
+        color: #94a3b8;
+        font-size: 0.75rem;
+        font-weight: 700;
+        padding: 0.3rem 0.65rem;
+        border-radius: 7px;
+        cursor: pointer;
+    }
+    .ai-chart-toggle button.active {
+        background: rgba(56, 189, 248, 0.22);
+        color: #e0f2fe;
+    }
+
+    .ai-bar-chart-wrap {
+        position: relative;
+        height: 210px;
+        display: flex;
+        align-items: flex-end;
+        gap: 4px;
+        padding: 1.2rem 0.25rem 0.3rem;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .ai-bar-col {
+        flex: 1 1 0;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        align-items: center;
+        position: relative;
+        cursor: pointer;
+    }
+    .ai-bar-rect {
+        width: 100%;
+        max-width: 24px;
+        min-height: 2px;
+        border-radius: 5px 5px 2px 2px;
+        background: linear-gradient(180deg, #38bdf8, #6366f1);
+        transition: height 0.25s ease, filter 0.15s ease;
+    }
+    .ai-bar-col.is-zero .ai-bar-rect {
+        background: rgba(148, 163, 184, 0.16);
+    }
+    .ai-bar-col:hover .ai-bar-rect {
+        filter: brightness(1.3);
+    }
+    .ai-chart-axis {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.72rem;
+        color: #94a3b8;
+        margin-top: 0.45rem;
+        font-variant-numeric: tabular-nums;
+    }
+    .ai-chart-tooltip {
+        font-size: 0.8rem;
+        color: #e2e8f0;
+        margin-top: 0.6rem;
+        min-height: 1.25rem;
+        padding: 0.45rem 0.7rem;
+        border-radius: 9px;
+        background: rgba(30, 41, 59, 0.65);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        font-variant-numeric: tabular-nums;
+    }
+
+    .ai-form-row {
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
+        margin-bottom: 0.85rem;
+    }
+    .ai-form-row label {
+        font-size: 0.78rem;
+        font-weight: 700;
+        color: #cbd5e1;
+    }
+    .ai-input, .ai-select {
+        background: rgba(30, 41, 59, 0.9);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        color: #f8fafc;
+        border-radius: 9px;
+        padding: 0.55rem 0.75rem;
+        font-size: 0.86rem;
+        width: 100%;
+    }
+    .ai-hint {
+        font-size: 0.74rem;
+        color: #94a3b8;
+        line-height: 1.4;
+    }
+
+    .ai-table-wrap {
+        overflow-x: auto;
+    }
+    .ai-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.83rem;
+    }
+    .ai-table th {
+        text-align: left;
+        padding: 0.6rem 0.7rem;
+        color: #94a3b8;
+        font-size: 0.72rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+        white-space: nowrap;
+    }
+    .ai-table td {
+        padding: 0.62rem 0.7rem;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+        color: #e2e8f0;
+        vertical-align: middle;
+    }
+    .ai-table tr:hover td {
+        background: rgba(51, 65, 85, 0.28);
+    }
+    .ai-mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.78rem;
+        font-variant-numeric: tabular-nums;
+    }
+    .ai-toast {
+        position: fixed;
+        bottom: 22px;
+        right: 22px;
+        z-index: 9999;
+        padding: 0.75rem 1.15rem;
+        border-radius: 12px;
+        font-size: 0.85rem;
+        font-weight: 700;
+        color: #f8fafc;
+        background: rgba(15, 23, 42, 0.96);
+        border: 1px solid rgba(56, 189, 248, 0.5);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+        display: none;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<header class="dashboard-header" style="margin-bottom:1.25rem;">
+    <div class="logo-section">
+        <h1><i class="fa-solid fa-microchip" style="color:#38bdf8;"></i> AI Usage &amp; Controls</h1>
+        <span>Gemini API Spend, Token Telemetry, Aligned Models &amp; Instant Kill-Switch (Live Across Web &amp; Scanner)</span>
+    </div>
+
+    <div class="stats-container">
+        <button type="button" class="stat-badge action-badge" id="btn-ai-autorefresh" onclick="toggleAiAutoRefresh();" title="Toggle 15-second live polling">
+            <i class="fa-solid fa-rotate cyan" id="ai-autorefresh-icon"></i>
+            <span>Auto-Refresh: <strong id="ai-autorefresh-label">15s</strong></span>
+        </button>
+        <button type="button" class="stat-badge action-badge" onclick="loadAiUsageData(true);" title="Refresh telemetry immediately">
+            <i class="fa-solid fa-arrows-rotate purple"></i>
+            <span>Refresh Now</span>
+        </button>
+        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Conversion &amp; Import Status Dashboard">
+            <i class="fa-solid fa-chart-line"></i>
+            <span>Status Dashboard</span>
+        </a>
+        <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn" title="Open Unenriched Books Waterfall Breakdown">
+            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
+            <span>Unenriched Status</span>
+        </a>
+        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Catalog Search">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>Catalog Search</span>
+        </a>
+    </div>
+</header>
+
+<!-- Live Status & Kill-Switch Banner -->
+<section class="ai-status-banner state-{{ report.status.mode }}" id="ai-status-banner">
+    <div class="ai-status-left">
+        <div class="ai-status-orb" id="ai-status-orb">
+            <i class="fa-solid {% if report.status.mode == 'all' %}fa-octagon-exclamation{% elif report.status.mode == 'auto_only' %}fa-pause{% else %}fa-bolt{% endif %}"></i>
+        </div>
+        <div>
+            <div class="ai-status-title">
+                <span id="ai-status-headline">
+                    {% if report.status.mode == 'all' %}All Gemini AI Suspended
+                    {% elif report.status.mode == 'auto_only' %}Background AI Suspended
+                    {% else %}Gemini AI Active{% endif %}
+                </span>
+                <span class="ai-pill {% if report.status.mode == 'all' %}pill-red{% elif report.status.mode == 'auto_only' %}pill-amber{% else %}pill-green{% endif %}" id="ai-status-pill">
+                    {% if report.status.mode == 'all' %}ALL PAUSED{% elif report.status.mode == 'auto_only' %}AUTO PAUSED{% else %}ACTIVE{% endif %}
+                </span>
+                <span class="ai-pill pill-cyan" id="ai-model-pill">{{ report.config.gemini_model }}</span>
+            </div>
+            <div class="ai-status-sub" id="ai-status-sub">
+                {% if report.status.suspended %}
+                    {{ report.status.reason|default:"Suspended via dashboard" }}{% if report.status.suspended_at %} • Since {{ report.status.suspended_at }}{% endif %}
+                {% else %}
+                    Both automatic scanner enrichment and on-demand web AI tools are enabled. Changes apply instantaneously with zero container restart.
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <div class="ai-controls-right">
+        <input type="text" id="ai-suspend-reason" class="ai-reason-input" placeholder="Optional reason (e.g. checking bill)..." value="{{ report.status.reason }}">
+        <button type="button" class="ai-btn ai-btn-warn" id="btn-suspend-auto" onclick="sendAiAction('suspend_auto');" title="Pause background scanner &amp; batch submissions, while keeping manual UI buttons working">
+            <i class="fa-solid fa-pause"></i> Suspend Auto-Only
+        </button>
+        <button type="button" class="ai-btn ai-btn-danger" id="btn-suspend-all" onclick="sendAiAction('suspend_all');" title="Immediately block ALL Gemini API calls across web and scanner">
+            <i class="fa-solid fa-hand"></i> Suspend All AI
+        </button>
+        <button type="button" class="ai-btn ai-btn-success" id="btn-resume-ai" onclick="sendAiAction('resume');" title="Resume all Gemini AI calls immediately">
+            <i class="fa-solid fa-play"></i> Resume AI
+        </button>
+    </div>
+</section>
+
+<!-- KPI Cards -->
+<section class="ai-kpi-grid">
+    <div class="ai-kpi-card">
+        <div class="ai-kpi-label">
+            <span><i class="fa-solid fa-calendar-day" style="color:#38bdf8;"></i> Today (UTC)</span>
+            <span id="kpi-cap-badge" class="ai-pill {% if report.config.bypass_active %}pill-amber{% else %}pill-cyan{% endif %}">
+                {% if report.config.bypass_active %}Cap Paused{% else %}{{ report.summary.today_cap_pct }}% of ${{ report.config.max_daily_cost_usd|floatformat:2 }}{% endif %}
+            </span>
+        </div>
+        <div class="ai-kpi-val" id="kpi-today-cost">${{ report.summary.today.cost_usd|floatformat:4 }}</div>
+        <div class="ai-kpi-sub" id="kpi-today-meta">
+            {{ report.summary.today.requests|intcomma }} reqs • {{ report.summary.today.input_tokens|intcomma }} in / {{ report.summary.today.output_tokens|intcomma }} out
+        </div>
+        <div class="ai-progress-track">
+            <div class="ai-progress-fill" id="kpi-today-bar" style="width: {% if report.summary.today_cap_pct > 100 %}100{% else %}{{ report.summary.today_cap_pct }}{% endif %}%;"></div>
+        </div>
+    </div>
+
+    <div class="ai-kpi-card">
+        <div class="ai-kpi-label"><span><i class="fa-solid fa-calendar-week" style="color:#c084fc;"></i> Last 7 Days</span></div>
+        <div class="ai-kpi-val" id="kpi-7d-cost">${{ report.summary.last_7d.cost_usd|floatformat:4 }}</div>
+        <div class="ai-kpi-sub" id="kpi-7d-meta">
+            {{ report.summary.last_7d.requests|intcomma }} reqs • {{ report.summary.last_7d.input_tokens|intcomma }} in / {{ report.summary.last_7d.output_tokens|intcomma }} out
+        </div>
+    </div>
+
+    <div class="ai-kpi-card">
+        <div class="ai-kpi-label"><span><i class="fa-solid fa-calendar" style="color:#4ade80;"></i> Last 30 Days</span></div>
+        <div class="ai-kpi-val" id="kpi-30d-cost">${{ report.summary.last_30d.cost_usd|floatformat:4 }}</div>
+        <div class="ai-kpi-sub" id="kpi-30d-meta">
+            {{ report.summary.last_30d.requests|intcomma }} reqs • {{ report.summary.last_30d.input_tokens|intcomma }} in / {{ report.summary.last_30d.output_tokens|intcomma }} out
+        </div>
+    </div>
+
+    <div class="ai-kpi-card">
+        <div class="ai-kpi-label"><span><i class="fa-solid fa-coins" style="color:#fbbf24;"></i> All-Time Logged</span></div>
+        <div class="ai-kpi-val" id="kpi-all-cost">${{ report.summary.all_time.cost_usd|floatformat:4 }}</div>
+        <div class="ai-kpi-sub" id="kpi-all-meta">
+            {{ report.summary.all_time.requests|intcomma }} reqs • {{ report.summary.all_time.input_tokens|intcomma }} in / {{ report.summary.all_time.output_tokens|intcomma }} out
+        </div>
+    </div>
+
+    <div class="ai-kpi-card">
+        <div class="ai-kpi-label"><span><i class="fa-solid fa-layer-group" style="color:#f472b6;"></i> Batch API Queue</span></div>
+        <div class="ai-kpi-val" id="kpi-batch-queued">{{ report.summary.batch_counts.queued|intcomma }}</div>
+        <div class="ai-kpi-sub" id="kpi-batch-meta">
+            {{ report.summary.batch_active_jobs }} active jobs • {{ report.summary.batch_counts.completed|intcomma }} completed
+        </div>
+    </div>
+</section>
+
+<!-- Daily Spend Chart + Model & Budget Settings -->
+<section class="ai-two-col">
+    <div class="ai-panel">
+        <div class="ai-panel-head">
+            <div class="ai-panel-title">
+                <i class="fa-solid fa-chart-column" style="color:#38bdf8;"></i>
+                <span>30-Day Daily AI Usage</span>
+            </div>
+            <div class="ai-chart-toggle">
+                <button type="button" id="chart-mode-cost" class="active" onclick="setChartMode('cost');">Spend ($ USD)</button>
+                <button type="button" id="chart-mode-reqs" onclick="setChartMode('requests');">Requests</button>
+            </div>
+        </div>
+        <div class="ai-bar-chart-wrap" id="ai-bar-chart"></div>
+        <div class="ai-chart-axis">
+            <span id="chart-axis-start">--</span>
+            <span id="chart-axis-peak">Peak: --</span>
+            <span id="chart-axis-end">Today</span>
+        </div>
+        <div class="ai-chart-tooltip" id="ai-chart-tooltip">
+            Hover or click any day bar to inspect exact requests, tokens, and estimated USD cost.
+        </div>
+    </div>
+
+    <div class="ai-panel">
+        <div class="ai-panel-head">
+            <div class="ai-panel-title">
+                <i class="fa-solid fa-sliders" style="color:#c084fc;"></i>
+                <span>Model &amp; Budget Settings</span>
+            </div>
+            <span class="ai-pill {% if report.config.has_api_key %}pill-green{% else %}pill-red{% endif %}" id="cfg-key-pill">
+                Key: {{ report.config.key_masked }}
+            </span>
+        </div>
+
+        <div class="ai-form-row">
+            <label for="cfg-model-select">Primary Text / Vision Model (All Components)</label>
+            <select id="cfg-model-select" class="ai-select">
+                <option value="gemini-3.5-flash-lite" {% if report.config.gemini_model == 'gemini-3.5-flash-lite' %}selected{% endif %}>gemini-3.5-flash-lite ($0.10 / $0.40 per 1M — Recommended)</option>
+                <option value="gemini-3.5-flash" {% if report.config.gemini_model == 'gemini-3.5-flash' %}selected{% endif %}>gemini-3.5-flash ($0.30 / $2.50 per 1M — Higher Accuracy)</option>
+            </select>
+            <div class="ai-hint">Fallback text model: <code>gemini-3.5-flash</code>. Cover image generation: <code>gemini-3.1-flash-lite-image</code> &rarr; <code>gemini-3.1-flash-image</code>.</div>
+        </div>
+
+        <div class="ai-form-row">
+            <label for="cfg-daily-cap">Daily Automated Spend Cap (USD)</label>
+            <input type="number" id="cfg-daily-cap" class="ai-input" step="0.25" min="0" value="{{ report.config.max_daily_cost_usd }}">
+            <div class="ai-hint" id="cfg-bypass-status">
+                {% if report.config.bypass_active %}
+                    <strong style="color:#fbbf24;">Daily cap is currently PAUSED</strong>
+                    {% if report.config.bypass_until %}(until {{ report.config.bypass_until }}){% endif %}
+                    {% if report.config.bypass_until_full_conversion %} • full-conversion bypass ON{% endif %}.
+                {% else %}
+                    <strong style="color:#4ade80;">Daily cap is ENFORCED</strong> at ${{ report.config.max_daily_cost_usd|floatformat:2 }}/day UTC.
+                {% endif %}
+            </div>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:0.5rem; margin-top:0.85rem;">
+            <button type="button" class="ai-btn ai-btn-primary" onclick="saveModelAndCap();">
+                <i class="fa-solid fa-floppy-disk"></i> Save Model &amp; Cap
+            </button>
+            <button type="button" class="ai-btn" onclick="enforceDailyCapNow();" title="Clear any temporary daily budget pause and enforce the USD cap immediately">
+                <i class="fa-solid fa-shield-halved" style="color:#4ade80;"></i> Enforce Cap Now
+            </button>
+            <button type="button" class="ai-btn" onclick="pauseCapDays(10);" title="Temporarily pause the daily cap for 10 days during large backlog runs">
+                <i class="fa-solid fa-forward" style="color:#fbbf24;"></i> Pause Cap 10d
+            </button>
+        </div>
+    </div>
+</section>
+
+<!-- AI Integration Points Matrix -->
+<section class="ai-panel">
+    <div class="ai-panel-head">
+        <div class="ai-panel-title">
+            <i class="fa-solid fa-diagram-project" style="color:#4ade80;"></i>
+            <span>All AI API Integration Points (12 Aligned Touchpoints)</span>
+        </div>
+        <span class="ai-hint">Suspending <strong>Auto-Only</strong> pauses Automatic rows while keeping On-Demand web tools active. Suspending <strong>All AI</strong> pauses every row.</span>
+    </div>
+    <div class="ai-table-wrap">
+        <table class="ai-table">
+            <thead>
+                <tr>
+                    <th>Feature / Touchpoint</th>
+                    <th>Component</th>
+                    <th>Trigger</th>
+                    <th>Aligned Model</th>
+                    <th>Live Status</th>
+                </tr>
+            </thead>
+            <tbody id="ai-touchpoints-tbody"></tbody>
+        </table>
+    </div>
+</section>
+
+<!-- Gemini Batch Jobs -->
+<section class="ai-panel">
+    <div class="ai-panel-head">
+        <div class="ai-panel-title">
+            <i class="fa-solid fa-boxes-stacked" style="color:#f472b6;"></i>
+            <span>Gemini Batch API Jobs (50% Discount)</span>
+        </div>
+        <span class="ai-hint">Suspending AI blocks new batch submissions while still allowing already-submitted jobs to harvest completed results safely.</span>
+    </div>
+    <div class="ai-table-wrap">
+        <table class="ai-table">
+            <thead>
+                <tr>
+                    <th>Job Name</th>
+                    <th>Model</th>
+                    <th>Status</th>
+                    <th>Items</th>
+                    <th>Est. Input Tokens</th>
+                    <th>Est. Cost</th>
+                    <th>Created</th>
+                </tr>
+            </thead>
+            <tbody id="ai-batch-tbody"></tbody>
+        </table>
+    </div>
+</section>
+
+<!-- Recent AI Events Live Feed -->
+<section class="ai-panel">
+    <div class="ai-panel-head">
+        <div class="ai-panel-title">
+            <i class="fa-solid fa-wave-square" style="color:#fbbf24;"></i>
+            <span>Recent AI Calls &amp; Control Events</span>
+        </div>
+        <span class="ai-hint" id="ai-last-updated">Updated: {{ report.generated_at }}</span>
+    </div>
+    <div class="ai-table-wrap">
+        <table class="ai-table">
+            <thead>
+                <tr>
+                    <th>Timestamp (UTC)</th>
+                    <th>Source</th>
+                    <th>Trigger</th>
+                    <th>Model</th>
+                    <th>Tokens (In / Out)</th>
+                    <th>Est. Cost</th>
+                    <th>Status</th>
+                    <th>Detail</th>
+                </tr>
+            </thead>
+            <tbody id="ai-events-tbody"></tbody>
+        </table>
+    </div>
+</section>
+
+<div class="ai-toast" id="ai-toast"></div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    let _aiReport = {{ report_json|safe }};
+    let _chartMode = 'cost';
+    let _autoRefreshOn = true;
+    let _autoRefreshTimer = null;
+
+    function fmtNum(n) {
+        return Number(n || 0).toLocaleString();
+    }
+    function fmtUsd(v) {
+        const num = Number(v || 0);
+        return '$' + (num >= 1 ? num.toFixed(3) : num.toFixed(4));
+    }
+    function escHtml(s) {
+        return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function showAiToast(msg, isErr) {
+        const el = document.getElementById('ai-toast');
+        if (!el) return;
+        el.textContent = msg;
+        el.style.borderColor = isErr ? 'rgba(248, 113, 113, 0.7)' : 'rgba(74, 222, 128, 0.65)';
+        el.style.display = 'block';
+        clearTimeout(el._t);
+        el._t = setTimeout(() => { el.style.display = 'none'; }, 3800);
+    }
+
+    function renderAiDashboard(data) {
+        if (!data || !data.status) return;
+        _aiReport = data;
+        const st = data.status;
+        const cfg = data.config || {};
+        const sum = data.summary || {};
+
+        // 1. Status banner
+        const banner = document.getElementById('ai-status-banner');
+        banner.className = 'ai-status-banner state-' + (st.mode || 'active');
+        const orb = document.getElementById('ai-status-orb');
+        const headline = document.getElementById('ai-status-headline');
+        const pill = document.getElementById('ai-status-pill');
+        const sub = document.getElementById('ai-status-sub');
+        const modelPill = document.getElementById('ai-model-pill');
+
+        if (st.mode === 'all') {
+            orb.innerHTML = '<i class="fa-solid fa-hand"></i>';
+            headline.textContent = 'All Gemini AI Suspended';
+            pill.className = 'ai-pill pill-red';
+            pill.textContent = 'ALL PAUSED';
+            sub.textContent = (st.reason || 'Suspended via dashboard') + (st.suspended_at ? ' • Since ' + st.suspended_at : '');
+        } else if (st.mode === 'auto_only') {
+            orb.innerHTML = '<i class="fa-solid fa-pause"></i>';
+            headline.textContent = 'Background AI Suspended';
+            pill.className = 'ai-pill pill-amber';
+            pill.textContent = 'AUTO PAUSED';
+            sub.textContent = (st.reason || 'Scanner/Auto AI paused; manual UI tools allowed') + (st.suspended_at ? ' • Since ' + st.suspended_at : '');
+        } else {
+            orb.innerHTML = '<i class="fa-solid fa-bolt"></i>';
+            headline.textContent = 'Gemini AI Active';
+            pill.className = 'ai-pill pill-green';
+            pill.textContent = 'ACTIVE';
+            sub.textContent = 'Both automatic scanner enrichment and on-demand web AI tools are enabled. Changes apply instantaneously with zero container restart.';
+        }
+        modelPill.textContent = cfg.gemini_model || 'gemini-3.5-flash-lite';
+
+        document.getElementById('btn-resume-ai').disabled = !st.suspended;
+        document.getElementById('btn-suspend-all').disabled = (st.suspended && st.mode === 'all');
+        document.getElementById('btn-suspend-auto').disabled = (st.suspended && st.mode === 'auto_only');
+
+        // 2. KPI cards
+        const td = sum.today || {};
+        const d7 = sum.last_7d || {};
+        const d30 = sum.last_30d || {};
+        const at = sum.all_time || {};
+        const bc = sum.batch_counts || {};
+
+        document.getElementById('kpi-today-cost').textContent = fmtUsd(td.cost_usd);
+        document.getElementById('kpi-today-meta').textContent = `${fmtNum(td.requests)} reqs • ${fmtNum(td.input_tokens)} in / ${fmtNum(td.output_tokens)} out`;
+        const capPct = Math.min(100, Math.max(0, Number(sum.today_cap_pct || 0)));
+        document.getElementById('kpi-today-bar').style.width = capPct + '%';
+        const capBadge = document.getElementById('kpi-cap-badge');
+        if (cfg.bypass_active) {
+            capBadge.className = 'ai-pill pill-amber';
+            capBadge.textContent = 'Cap Paused';
+        } else {
+            capBadge.className = capPct >= 90 ? 'ai-pill pill-red' : 'ai-pill pill-cyan';
+            capBadge.textContent = `${Number(sum.today_cap_pct || 0).toFixed(1)}% of $${Number(cfg.max_daily_cost_usd || 0).toFixed(2)}`;
+        }
+
+        document.getElementById('kpi-7d-cost').textContent = fmtUsd(d7.cost_usd);
+        document.getElementById('kpi-7d-meta').textContent = `${fmtNum(d7.requests)} reqs • ${fmtNum(d7.input_tokens)} in / ${fmtNum(d7.output_tokens)} out`;
+        document.getElementById('kpi-30d-cost').textContent = fmtUsd(d30.cost_usd);
+        document.getElementById('kpi-30d-meta').textContent = `${fmtNum(d30.requests)} reqs • ${fmtNum(d30.input_tokens)} in / ${fmtNum(d30.output_tokens)} out`;
+        document.getElementById('kpi-all-cost').textContent = fmtUsd(at.cost_usd);
+        document.getElementById('kpi-all-meta').textContent = `${fmtNum(at.requests)} reqs • ${fmtNum(at.input_tokens)} in / ${fmtNum(at.output_tokens)} out`;
+        document.getElementById('kpi-batch-queued').textContent = fmtNum(bc.queued);
+        document.getElementById('kpi-batch-meta').textContent = `${fmtNum(sum.batch_active_jobs)} active jobs • ${fmtNum(bc.completed)} completed`;
+
+        // 3. Config panel
+        const sel = document.getElementById('cfg-model-select');
+        if (sel && document.activeElement !== sel) sel.value = cfg.gemini_model || 'gemini-3.5-flash-lite';
+        const capInp = document.getElementById('cfg-daily-cap');
+        if (capInp && document.activeElement !== capInp) capInp.value = cfg.max_daily_cost_usd ?? 3.0;
+        const keyPill = document.getElementById('cfg-key-pill');
+        keyPill.className = 'ai-pill ' + (cfg.has_api_key ? 'pill-green' : 'pill-red');
+        keyPill.textContent = 'Key: ' + (cfg.key_masked || 'missing');
+        const bypassEl = document.getElementById('cfg-bypass-status');
+        if (cfg.bypass_active) {
+            let extra = cfg.bypass_until ? ` (until ${escHtml(cfg.bypass_until)})` : '';
+            if (cfg.bypass_until_full_conversion) extra += ' • full-conversion bypass ON';
+            bypassEl.innerHTML = `<strong style="color:#fbbf24;">Daily cap is currently PAUSED</strong>${extra}.`;
+        } else {
+            bypassEl.innerHTML = `<strong style="color:#4ade80;">Daily cap is ENFORCED</strong> at $${Number(cfg.max_daily_cost_usd || 0).toFixed(2)}/day UTC.`;
+        }
+
+        // 4. Chart
+        renderBarChart();
+
+        // 5. Touchpoints
+        const tpBody = document.getElementById('ai-touchpoints-tbody');
+        tpBody.innerHTML = (data.touchpoints || []).map(tp => {
+            const trigCls = tp.trigger === 'Automatic' ? 'pill-purple' : (tp.trigger.includes('Semi') ? 'pill-amber' : 'pill-cyan');
+            const stPill = tp.active
+                ? '<span class="ai-pill pill-green"><i class="fa-solid fa-circle-check"></i> Active</span>'
+                : '<span class="ai-pill pill-red"><i class="fa-solid fa-circle-pause"></i> Suspended</span>';
+            return `<tr>
+                <td><strong>${escHtml(tp.name)}</strong><div class="ai-hint">${escHtml(tp.description)}</div></td>
+                <td>${escHtml(tp.component)}</td>
+                <td><span class="ai-pill ${trigCls}">${escHtml(tp.trigger)}</span></td>
+                <td class="ai-mono">${escHtml(tp.model)}</td>
+                <td>${stPill}</td>
+            </tr>`;
+        }).join('');
+
+        // 6. Batch jobs
+        const bjBody = document.getElementById('ai-batch-tbody');
+        const jobs = data.batch_jobs || [];
+        if (!jobs.length) {
+            bjBody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:#64748b; padding:1.1rem;">No Gemini Batch API jobs recorded yet.</td></tr>';
+        } else {
+            bjBody.innerHTML = jobs.map(j => {
+                const stUp = String(j.status || '').toUpperCase();
+                let pCls = 'pill-slate';
+                if (stUp.includes('SUCCEED') || stUp.includes('COMPLET')) pCls = 'pill-green';
+                else if (stUp.includes('FAIL') || stUp.includes('CANCEL')) pCls = 'pill-red';
+                else if (stUp.includes('RUN') || stUp.includes('PEND') || stUp.includes('SUBMIT')) pCls = 'pill-amber';
+                return `<tr>
+                    <td class="ai-mono">${escHtml(j.job_name)}</td>
+                    <td class="ai-mono">${escHtml(j.model)}</td>
+                    <td><span class="ai-pill ${pCls}">${escHtml(j.status)}</span></td>
+                    <td class="ai-mono">${fmtNum(j.items_count)}</td>
+                    <td class="ai-mono">${fmtNum(j.estimated_input_tokens)}</td>
+                    <td class="ai-mono">${fmtUsd(j.estimated_cost_usd)}</td>
+                    <td class="ai-mono">${escHtml((j.created_at || '').slice(0, 19).replace('T', ' '))}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        // 7. Recent events
+        const evBody = document.getElementById('ai-events-tbody');
+        const events = data.recent_events || [];
+        if (!events.length) {
+            evBody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:#64748b; padding:1.1rem;">No live AI call events logged yet. New calls and suspend/resume actions will appear here automatically.</td></tr>';
+        } else {
+            evBody.innerHTML = events.map(ev => {
+                const stLow = String(ev.status || '').toLowerCase();
+                let pCls = 'pill-green';
+                if (stLow === 'suspended') pCls = 'pill-red';
+                else if (stLow === 'resumed' || stLow === 'config_updated') pCls = 'pill-cyan';
+                else if (stLow !== 'ok') pCls = 'pill-amber';
+                return `<tr>
+                    <td class="ai-mono">${escHtml(ev.created_at)}</td>
+                    <td class="ai-mono">${escHtml(ev.source)}</td>
+                    <td><span class="ai-pill ${ev.trigger_type === 'auto' ? 'pill-purple' : 'pill-cyan'}">${escHtml(ev.trigger_type)}</span></td>
+                    <td class="ai-mono">${escHtml(ev.model || '—')}</td>
+                    <td class="ai-mono">${ev.input_tokens || ev.output_tokens ? fmtNum(ev.input_tokens) + ' / ' + fmtNum(ev.output_tokens) : '—'}</td>
+                    <td class="ai-mono">${ev.cost_usd ? fmtUsd(ev.cost_usd) : '—'}</td>
+                    <td><span class="ai-pill ${pCls}">${escHtml(ev.status)}</span></td>
+                    <td style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(ev.detail)}">${escHtml(ev.detail || '—')}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        document.getElementById('ai-last-updated').textContent = 'Updated: ' + (data.generated_at || '');
+    }
+
+    function setChartMode(mode) {
+        _chartMode = mode;
+        document.getElementById('chart-mode-cost').classList.toggle('active', mode === 'cost');
+        document.getElementById('chart-mode-reqs').classList.toggle('active', mode === 'requests');
+        renderBarChart();
+    }
+
+    function renderBarChart() {
+        const series = (_aiReport && _aiReport.daily_series) || [];
+        const wrap = document.getElementById('ai-bar-chart');
+        if (!wrap) return;
+        const vals = series.map(d => _chartMode === 'cost' ? Number(d.cost_usd || 0) : Number(d.requests || 0));
+        const maxVal = Math.max(...vals, _chartMode === 'cost' ? 0.0001 : 1);
+
+        document.getElementById('chart-axis-start').textContent = series.length ? series[0].date : '--';
+        document.getElementById('chart-axis-end').textContent = series.length ? series[series.length - 1].date : 'Today';
+        const peakVal = Math.max(...vals, 0);
+        document.getElementById('chart-axis-peak').textContent =
+            'Peak: ' + (_chartMode === 'cost' ? fmtUsd(peakVal) : fmtNum(peakVal) + ' reqs');
+
+        wrap.innerHTML = series.map((d, idx) => {
+            const v = vals[idx];
+            const pct = v > 0 ? Math.max(4, Math.round((v / maxVal) * 100)) : 2;
+            const zeroCls = v <= 0 ? ' is-zero' : '';
+            return `<div class="ai-bar-col${zeroCls}" onmouseenter="showBarDetail(${idx});" onclick="showBarDetail(${idx});">
+                <div class="ai-bar-rect" style="height:${pct}%;"></div>
+            </div>`;
+        }).join('');
+    }
+
+    function showBarDetail(idx) {
+        const d = ((_aiReport && _aiReport.daily_series) || [])[idx];
+        if (!d) return;
+        const tt = document.getElementById('ai-chart-tooltip');
+        tt.innerHTML = `<strong>${escHtml(d.date)}</strong> &nbsp;|&nbsp; Spend: <strong style="color:#38bdf8;">${fmtUsd(d.cost_usd)}</strong> &nbsp;|&nbsp; Requests: <strong>${fmtNum(d.requests)}</strong> &nbsp;|&nbsp; Tokens: ${fmtNum(d.input_tokens)} in / ${fmtNum(d.output_tokens)} out`;
+    }
+
+    async function loadAiUsageData(manual) {
+        try {
+            const r = await fetch('{% url "catalog:api_ai_usage" %}?days=30', { cache: 'no-store' });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            const data = await r.json();
+            renderAiDashboard(data);
+            if (manual) showAiToast('AI telemetry refreshed.');
+        } catch (err) {
+            if (manual) showAiToast('Failed to refresh AI telemetry: ' + err.message, true);
+        }
+    }
+
+    async function sendAiPost(payload) {
+        try {
+            const r = await fetch('{% url "catalog:api_ai_usage" %}', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await r.json();
+            if (!r.ok || !data.ok) throw new Error(data.error || ('HTTP ' + r.status));
+            renderAiDashboard(data);
+            showAiToast(data.message || 'AI controls updated.');
+        } catch (err) {
+            showAiToast('Update failed: ' + err.message, true);
+        }
+    }
+
+    function sendAiAction(action) {
+        const reason = (document.getElementById('ai-suspend-reason')?.value || '').trim();
+        sendAiPost({ action, reason });
+    }
+
+    function saveModelAndCap() {
+        const gemini_model = document.getElementById('cfg-model-select').value;
+        const max_daily_cost_usd = parseFloat(document.getElementById('cfg-daily-cap').value);
+        if (isNaN(max_daily_cost_usd) || max_daily_cost_usd < 0) {
+            showAiToast('Please enter a valid daily USD cap (>= 0).', true);
+            return;
+        }
+        sendAiPost({ action: 'update_config', gemini_model, max_daily_cost_usd });
+    }
+
+    function enforceDailyCapNow() {
+        const max_daily_cost_usd = parseFloat(document.getElementById('cfg-daily-cap').value);
+        sendAiPost({
+            action: 'update_config',
+            max_daily_cost_usd: isNaN(max_daily_cost_usd) ? undefined : max_daily_cost_usd,
+            clear_bypass: true,
+        });
+    }
+
+    function pauseCapDays(days) {
+        sendAiPost({ action: 'update_config', bypass_days: days });
+    }
+
+    function scheduleAutoRefresh() {
+        if (_autoRefreshTimer) { clearInterval(_autoRefreshTimer); _autoRefreshTimer = null; }
+        const lbl = document.getElementById('ai-autorefresh-label');
+        if (lbl) lbl.textContent = _autoRefreshOn ? '15s' : 'OFF';
+        if (_autoRefreshOn) {
+            _autoRefreshTimer = setInterval(() => loadAiUsageData(false), 15000);
+        }
+    }
+
+    function toggleAiAutoRefresh() {
+        _autoRefreshOn = !_autoRefreshOn;
+        scheduleAutoRefresh();
+    }
+
+    renderAiDashboard(_aiReport);
+    scheduleAutoRefresh();
+</script>
+{% endblock %}

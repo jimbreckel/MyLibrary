@@ -1,0 +1,2270 @@
+{
+  "0008287147": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "0008378819": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "0062698516": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "0062888447": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0062973231": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0062980920": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0358172284": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0525635688": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0593166868": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0593168828": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0593215656": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0593339533": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0593340000": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "0804192766": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1039403883": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1094073628": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1094075221": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1094075469": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1094130389": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "109417436X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "125023400X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1250771870": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1250818664": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1400170648": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1452184712": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1515942767": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1526616971": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1541431952": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1541432045": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1543698565": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1549133128": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1549150340": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1629976644": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Lecture"
+  },
+  "1630154768": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1630154792": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1644650851": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Lecture"
+  },
+  "1684414172": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1684574625": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1705030718": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1705223508": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1705282148": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1705293026": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713502615": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713507250": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713525089": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1713532190": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713542714": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713547023": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713550709": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713554984": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713555107": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1713563185": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1713570319": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1713580934": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "171358770X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713598566": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713602067": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713608014": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713612186": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713612216": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713620685": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1713621584": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1713631172": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1721354468": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1721356630": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1721365982": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1721366016": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1721373896": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1721374000": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1721386890": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1772308382": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1772308927": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1772309753": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774240572": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774242427": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774242699": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774244896": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774245779": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1774246449": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774247461": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774248174": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1774248824": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774249936": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1774249987": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799716511": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799716813": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799749789": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799749819": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799750027": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "179975023X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799750310": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1799750345": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1799750604": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799750760": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1799755444": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799761673": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1799771504": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1799773752": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1977332595": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1978637578": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1978691254": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1982527811": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "198265256X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "1984832271": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "1984886878": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B002UZYQ7Q": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B002UZYTSW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B002V1AA7Y": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B002V1BITS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B002V1LHIA": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B002V8H6HO": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0036GMG84": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0036GRGL6": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00375PP4Q": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0038KP4ZA": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B003D8W7BG": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B003RB3FQK": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B004AL876Y": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B004J4PWHO": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B004UBWG1G": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0064DWG4K": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00769VOXA": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B007MF0IXU": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00BFHCRCG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00BLPSZ82": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00C1KNM9I": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00CLERXIA": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00D8J46DW": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Lecture"
+  },
+  "B00ET96AMU": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00IFGBAEG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00JW3JQSS": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00L1GU3WC": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00MFSA7XU": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00NHY147E": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00Q5NQ3DO": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00QSNAX4G": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00RKMHUYU": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00SAHU8UW": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00T6R5OM2": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00TXR2ZLI": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00U9RRYZS": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00URXOQ1E": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B00VQTE4OC": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B00W47P4D0": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B013RGDL40": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B013U9P80Y": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B013V2QVLK": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0143R3NAY": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B014X1DS8W": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B016N9U1XW": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B017DQC7RW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B017RUZC4E": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B01BZCCS9C": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01CRMRR0Y": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01CUWL108": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B01D24NLWO": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01DV2D9QU": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01E46MHTC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01FCTJAHC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01HFLOJPI": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B01I28NFEE": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01J4AXII2": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B01JK097V8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01KKPH1VA": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01M4RZAK1": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01MSW5FNJ": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B01MT38CK9": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B01N0QSW7Z": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B01NH9LWK5": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B06WP73N5W": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B06X1C61LJ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B06X96PC67": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B06X9DK32S": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B06XBY428W": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B06XC52SY1": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B06XCFMV71": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B06XS3VMBM": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B06Y4ZS7ZF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B071P7T6BP": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0725MJTMR": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B072MLGY5S": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B072R1CY4P": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B074GG7MT1": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0758LTFB4": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Lecture"
+  },
+  "B07623LB2C": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B076DJCZTM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0773RQNWQ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B077511Z4Z": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07751MT8S": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0778NS7FG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B077JC8KYY": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B078B3V9SS": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B078YCHWVD": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0792K87FP": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B079LVR55D": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B079T7NGXQ": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07B4JGFJT": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07B8P93W8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07BGJSJ93": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07BKMW59S": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07BLZDZFQ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07CYTZZ1C": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07DCZZ634": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07DKVVNWK": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07DM7KWV1": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07DRNFDCY": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07DW48GMY": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07FKTV171": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07FLMX55T": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07FN1Q1TB": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07HGG8LJJ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07KX49Y98": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07L15BZ93": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07L5WXBNT": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07M8LX86K": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07MJ7GLRP": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07N98Q95K": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Hypnosis"
+  },
+  "B07NBX4MWV": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07NLJPY75": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07NRSYGHX": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B07NRTQY2G": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07QY2QMCR": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07R113M3B": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07RT12V4Q": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B07RZW1GP3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07SV4T7K7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B07SXBB3FS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07T2F8VJM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07VMBFMWR": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07VX763TN": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07WCCQJKF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07XDCC6HP": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07XLDRFND": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07XQLXGJW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07XVMZRF6": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07XZJ98RY": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07YLMN5PG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07YNYF8CX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07YVL6K4G": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07YVNJG6T": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07ZP9BGVX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Lecture"
+  },
+  "B07ZRY8L2Q": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B07ZRZNXDV": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B081D9H5J3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B081TH32DS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B082LSC2RR": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B082MQ5TDB": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B082YHVMCG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0833FMYH9": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B083MVZ91Y": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B083YRVK7V": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0842XRT7P": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Lecture"
+  },
+  "B0842XZJC7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Lecture"
+  },
+  "B084C1GN1M": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B084N8WWSC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B0852XM2XT": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B085F3F6CX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B085S9889N": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0861RK8LF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B086R2N27Y": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B086R6J9HN": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B086XHPM8P": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0875KWW44": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0875LK6M2": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Radio/TV Program"
+  },
+  "B0875MV37V": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B087X9SQ37": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0883GHNZQ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B088RM2K2J": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B089QW59BV": {
+    "content_delivery_type": "Periodical",
+    "content_type": "Show"
+  },
+  "B089T5SW3N": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B08B46CK1J": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08B473LPG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B08BDQ36W5": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08BG846D3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08C3XGN8L": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08DDC8Y8F": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08DDCVRRC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08DDD5V8J": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08DDJ56J2": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B08DG7X16V": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B08F2XTMR7": {
+    "content_delivery_type": "Periodical",
+    "content_type": "Show"
+  },
+  "B08FRMTVQ5": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08GM58NHZ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08JJMS2VN": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJMYDP3": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJP5ZMN": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJP5ZQS": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJPHP2J": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJQ37H3": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJQ4T3L": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJQMZ7N": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08JJRD7D9": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K4SB2PZ": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K551Q3Z": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K55LSZL": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K55MTJH": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K55Q9QK": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K568H41": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K56G7WH": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K56TYWD": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K5761K1": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K57CX78": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K57L2GJ": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K57QR9G": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K57T5HB": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K584K66": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K585LBN": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K58ZL8K": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08K59PRRQ": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B08V4DVJP4": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08VLGDK32": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B08WJKZWW9": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08WWKQFC4": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B08X7CJY9Y": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08X7KL3TF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08X8JF6T7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08X8L9MJZ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08X917VLR": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B08YP22NPF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B08ZT487W1": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B091JDFPSL": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0931YXZ4T": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0945QVTTW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0946FW7D7": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B094NY9DLN": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B098G33RYH": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B099P1BJM2": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09BZSY65C": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09FWXQTFQ": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09GJ1LS5D": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09HSTJX91": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09HYZQRR7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Lecture"
+  },
+  "B09JFHB8JD": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09JFJX7PG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09JFQM711": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09KNXJFWC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09L55NZ82": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09L59NKFX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09M5GGS42": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09MGF8LXC": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09PCCMWDG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09PDTY3B7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09PXD8QKV": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09Q77S5JH": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09Q7NS4GZ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09Q96BPHW": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B09R2JQVCN": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09RGDDVT5": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09RTJ2W88": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09RTJ7KT1": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09RTKS4YY": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09RTLDS39": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09S1BV4FQ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09S83RHDF": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09V1RV9H3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Lecture"
+  },
+  "B09V3BLYWL": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09V9BQV72": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09VJ85G7V": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09VLLRRTT": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09WH5YKPS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09WPVGPDB": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09X8W5CXW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09YDLFXW4": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09YDLHWRC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09YVLSMTH": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B09ZKHHJYH": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B09ZPQ8PBS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B1W29X9W": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B2BW6S65": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B3F6LYLW": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0B3PYX94P": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B4ZR423B": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B51ZZ2GC": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0B5PXCS7N": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B64HNVF3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B8K48NX4": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0B9FF2TJZ": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0B9HV9ZH7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0B9Q8CMDN": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BDGNXXBH": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BG5V2F18": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0BG6FFS5S": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BH9BP65L": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0BH9CP8GR": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0BHDVCSK4": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0BHFFFP9W": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BHJJWW7R": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BHKWJS1W": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BJ141Y9D": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BJ19MF3H": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BJSLSWLP": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BK9YS8YH": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0BKTRKJ1H": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BLTDL5KL": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BLV8NZ2X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BLY5PL64": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BLZMZFVK": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BNNXMYKX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BPB5ZJDF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BSRBGXCM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BT6WB7PZ": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0BVCZNJVX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BVD25SYT": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0BWFQD6RV": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BWH3FBV7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BWV47BHW": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0BXFLP74D": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BXFSDJ9N": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BXMLP7XS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BXMZ8LWB": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BY9J2JK6": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BYTGKL3W": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0BZ18ZSL5": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BZ1BSF9X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BZ1V1LVW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BZ8ZGR9C": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0BZB9BZ5G": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C28W9Z8X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C3DM7HW3": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0C3WL2TN8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C3WNFTS3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C4FW65PZ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C4QVZ5FD": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C5FJB366": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C5S42GK6": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0C67B5BYW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7D2RVMP": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0C7HHK7Y8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7HHMRDM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7HHVW5X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7HK3G2V": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7HK5CVD": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7HKHDGR": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7HMMD1N": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7LSVX45": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0C7SDZ46S": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CBNCLWL3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CBY6L9M2": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0CC6L7B94": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CC6YNDTH": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CCGVC2LW": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0CCP2ZN8N": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0CFBBZ4QG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CFRJX34S": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CFVZSP8B": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CGBVQ17P": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CHBMDQF8": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0CJ5KMY7L": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CJ8WR3MX": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CJCL499H": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0CK54RD2K": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CK55LQJ2": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CKZMNHQN": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CKZWP6KC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CLDC27V8": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CLW38M9P": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CLW78B68": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CN3D52LC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CN3QQ7T7": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CN3Z1KZM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Performance"
+  },
+  "B0CN9TCLP1": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CN9V7XFZ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CNHF5PKD": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CNQPHXYX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CP2QQWL9": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CP2XNSPD": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CP4K33X9": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CQ12S51P": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CQ8ZL5T8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CQ917229": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CQDCX3C9": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CS73RFL3": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CS75DPJV": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CSLV7Q21": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CT6CBXGZ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CT6XRWYR": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CTYJGYFS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CV67BBTN": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CVCCRSSH": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CW6NNB3T": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CWHWZTSC": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0CWVW8QRJ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CY2H5HMZ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CY36RN7X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CY38BXCF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CY5QHKYW": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CYHMPML4": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CZ1GJSV2": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CZ4S4JSM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0CZ4ZTQRX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D2JG7X3J": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D363WCWL": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D365V3RT": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D47Z6KDT": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D5JM3HHL": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D63J9HPG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D6S36DSP": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D7QTH5L8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D85BB2WM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D8BZSM1F": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0D9HXSCMV": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DB6DR81X": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DBN3Q1D9": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DBNCNVYF": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0DC75YWZ8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DD7X99LT": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DFMXDH2J": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DHLTN9BX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DJZXPRP5": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0DK3ZHY3H": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0DLPC7V7T": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DLQMKHHJ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DMFTMMG4": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DMTM1Z5T": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DMW4HF5H": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DNLBPPYG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DNRJX3YV": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DQ94FWZB": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DRLGM7H8": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0DS2VST1B": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DV5PL751": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DY8DWD2Q": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DZJ5M84V": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0DZY25XWF": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F1525BNG": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0F15XPF7H": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F28312ZM": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F283Y7S5": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F28665FX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F2WGF95S": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F3PKTPLC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F54NFDXD": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F63ZKD6Q": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F6ZCRTVX": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0F8QX3YCK": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F8W6QHLB": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0F9WRZ6SX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FDH3V8T2": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FDH4D7FX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FJGCM7WK": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FKJRHKC7": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0FM7V98QQ": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FTD1HQRK": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0FTT77RQ8": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Lecture"
+  },
+  "B0FVM6HSXG": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FW4TB624": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FY7463LS": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0FZS5NF83": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0G26RV23V": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0G459HN6Y": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0G65VWQCD": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0G66VX2QK": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0G6TJFDZV": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0G8VZ5QY1": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GGTG9PNC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GH1JQNZR": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GK583G6M": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GMSB4KPB": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GP1GNK98": {
+    "content_delivery_type": "PodcastParent",
+    "content_type": "Podcast"
+  },
+  "B0GR1RS46B": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Meditation"
+  },
+  "B0GRGG2DXX": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GRW9TWQC": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GZ1HWN2M": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0GZ8FLF2G": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0H11JHT8K": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  },
+  "B0H4YBK8K5": {
+    "content_delivery_type": "MultiPartBook",
+    "content_type": "Product"
+  },
+  "B0H6GZTG38": {
+    "content_delivery_type": "SinglePartBook",
+    "content_type": "Product"
+  }
+}

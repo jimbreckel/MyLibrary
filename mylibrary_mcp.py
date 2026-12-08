@@ -80,7 +80,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "name": "mylibrary_search_catalog",
         "description": (
             "Search and filter the 1.33M+ item MyLibrary BookDB catalog and virtual shelves by keyword query "
-            "(title, author, ISBN, description, toc:, cat:, tag:, fletter:, has:author, missing:author, missing:year, "
+            "(title, author, ISBN, description, toc:, cat:, tag:, fletter:, missing:desc, has:desc, has:author, missing:author, missing:year, "
             "directional year ranges like 1990..2000 [ascending] or 2000..1990 [descending], @yyyy@, is:enriched), "
             "item type, file format, virtual shelf (`enrich_status`), folder, or sort order."
         ),

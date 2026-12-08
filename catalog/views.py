@@ -3634,6 +3634,87 @@ class StatusDashboardAPIView(APIView):
     permission_classes = []
 
     def get(self, request):
+        if request.GET.get('ai_usage') == '1':
+            from django.db import connection
+            report = {}
+            with connection.cursor() as cur:
+                cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name")
+                tables = [r[0] for r in cur.fetchall()]
+                report['tables'] = [t for t in tables if any(k in t for k in ('ai', 'usage', 'cover', 'toc', 'processed', 'telemetry', 'batch', 'enrich'))]
+
+                if 'ai_usage_daily' in tables:
+                    cur.execute("SELECT * FROM ai_usage_daily ORDER BY 1 DESC LIMIT 20")
+                    cols = [d[0] for d in cur.description]
+                    report['ai_usage_daily'] = [dict(zip(cols, [str(x) if x is not None else None for x in r])) for r in cur.fetchall()]
+
+                if 'catalog_generated_covers' in tables:
+                    cur.execute("""
+                        SELECT (created_at AT TIME ZONE 'America/New_York')::date::text AS day_et,
+                               CASE WHEN style_label LIKE '%AI Illustration%' THEN 'ai_image' ELSE 'procedural' END AS kind,
+                               COUNT(*)
+                        FROM catalog_generated_covers
+                        WHERE created_at >= NOW() - INTERVAL '12 days'
+                        GROUP BY 1, 2
+                        ORDER BY 1 DESC, 2
+                    """)
+                    report['generated_covers_by_day'] = [
+                        {'day': r[0], 'kind': r[1], 'count': int(r[2])} for r in cur.fetchall()
+                    ]
+
+                for toc_tbl in [t for t in tables if 'toc' in t]:
+                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name=%s", [toc_tbl])
+                    tcols = [r[0] for r in cur.fetchall()]
+                    ts_c = next((c for c in ('extracted_at', 'updated_at', 'created_at') if c in tcols), None)
+                    m_c = next((c for c in ('extract_method', 'extraction_method', 'method', 'source') if c in tcols), None)
+                    if ts_c:
+                        sel_m = m_c if m_c else "'all'"
+                        grp_m = f", {m_c}" if m_c else ""
+                        cur.execute(f"""
+                            SELECT ({ts_c}::timestamptz AT TIME ZONE 'America/New_York')::date::text AS day_et,
+                                   {sel_m} AS method,
+                                   COUNT(*)
+                            FROM {toc_tbl}
+                            WHERE {ts_c} IS NOT NULL AND {ts_c}::timestamptz >= NOW() - INTERVAL '12 days'
+                            GROUP BY 1{grp_m}
+                            ORDER BY 1 DESC, 3 DESC
+                        """)
+                        report[toc_tbl] = [{'day': r[0], 'method': str(r[1]), 'count': int(r[2])} for r in cur.fetchall()]
+
+                if 'processed_files' in tables:
+                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='processed_files'")
+                    pcols = [r[0] for r in cur.fetchall()]
+                    ts_c = next((c for c in ('processed_at', 'updated_at', 'last_attempt_at', 'timestamp') if c in pcols), None)
+                    report['processed_files_cols'] = pcols
+                    if ts_c:
+                        cur.execute(f"""
+                            SELECT ({ts_c}::timestamptz AT TIME ZONE 'America/New_York')::date::text AS day_et,
+                                   status,
+                                   COUNT(*)
+                            FROM processed_files
+                            WHERE {ts_c} IS NOT NULL AND {ts_c}::timestamptz >= NOW() - INTERVAL '12 days'
+                            GROUP BY 1, 2
+                            ORDER BY 1 DESC, 3 DESC
+                        """)
+                        report['processed_files_by_day'] = [
+                            {'day': r[0], 'status': str(r[1]), 'count': int(r[2])} for r in cur.fetchall()
+                        ]
+
+                cur.execute("""
+                    SELECT (updated_at AT TIME ZONE 'America/New_York')::date::text AS day_et,
+                           item_type,
+                           COUNT(*) FILTER (WHERE description IS NOT NULL AND length(btrim(description)) > 30) AS with_desc,
+                           COUNT(*)
+                    FROM catalog_catalogitem
+                    WHERE updated_at >= NOW() - INTERVAL '12 days'
+                    GROUP BY 1, 2
+                    ORDER BY 1 DESC, 4 DESC
+                """)
+                report['catalog_items_updated_by_day'] = [
+                    {'day': r[0], 'item_type': r[1], 'with_desc': int(r[2]), 'total': int(r[3])}
+                    for r in cur.fetchall()
+                ]
+            return Response({'ok': True, 'ai_audit': report})
+
         vx_unlocked = bool(request.session.get('vx_unlocked', False))
         return Response(get_conversion_and_import_status(vx_unlocked=vx_unlocked))
 
@@ -4418,6 +4499,81 @@ class UnenrichedStatusAPIView(APIView):
     def get(self, request):
         force_ref = str(request.GET.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
         return Response(get_unenriched_books_waterfall_status(force_refresh=force_ref))
+
+
+class AIUsageDashboardView(TemplateView):
+    """
+    Dedicated `/mylibrary/ai-usage/` dashboard showing live Gemini AI spend, token usage,
+    batch queue status, all AI integration points, and instant Suspend / Resume controls.
+    """
+    template_name = 'catalog/ai_usage.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        from .opds import get_ai_usage_dashboard_data
+        try:
+            days = int(self.request.GET.get('days', 30))
+        except (ValueError, TypeError):
+            days = 30
+        report = get_ai_usage_dashboard_data(days=days)
+        context['vx_unlocked'] = bool(self.request.session.get('vx_unlocked', False))
+        context['report'] = report
+        context['report_json'] = json.dumps(report, ensure_ascii=False)
+        return context
+
+
+class AIUsageAPIView(APIView):
+    """
+    JSON API endpoint (`/mylibrary/api/ai-usage/`) for live AI Usage telemetry and
+    instant Suspend / Resume / Budget & Model configuration updates.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .opds import get_ai_usage_dashboard_data
+        try:
+            days = int(request.GET.get('days', 30))
+        except (ValueError, TypeError):
+            days = 30
+        return Response(get_ai_usage_dashboard_data(days=days))
+
+    def post(self, request):
+        from .opds import update_ai_control_settings
+        body = request.data if isinstance(request.data, dict) else {}
+        action = str(body.get('action') or '').strip().lower()
+        max_daily_cost = body.get('max_daily_cost_usd')
+        if max_daily_cost is not None and str(max_daily_cost).strip() != '':
+            try:
+                max_daily_cost = float(max_daily_cost)
+            except (ValueError, TypeError):
+                return Response({'ok': False, 'error': 'Invalid max_daily_cost_usd value.'}, status=400)
+        else:
+            max_daily_cost = None
+        gemini_model = body.get('gemini_model')
+        if gemini_model is not None:
+            gemini_model = str(gemini_model).strip() or None
+        bypass_days = body.get('bypass_days')
+        if bypass_days is not None and str(bypass_days).strip() != '':
+            try:
+                bypass_days = int(bypass_days)
+            except (ValueError, TypeError):
+                return Response({'ok': False, 'error': 'Invalid bypass_days value.'}, status=400)
+        else:
+            bypass_days = None
+        clear_bypass = bool(body.get('clear_bypass', False))
+        reason = str(body.get('reason') or '').strip()
+
+        res = update_ai_control_settings(
+            action=action,
+            max_daily_cost_usd=max_daily_cost,
+            gemini_model=gemini_model,
+            bypass_days=bypass_days,
+            clear_bypass=clear_bypass,
+            reason=reason,
+        )
+        status_code = 200 if res.get('ok') else 400
+        return Response(res, status=status_code)
 
 
 def _get_scanner_db_path() -> Path:
@@ -6270,7 +6426,7 @@ class ToggleInterestingAPIView(APIView):
     permission_classes = []
 
     def post(self, request):
-        from .opds import set_book_interesting
+        from .opds import invalidate_audiobook_catalog_cache, set_book_interesting
 
         body = request.data or {}
         item_id = (body.get('item_id') or request.GET.get('item_id') or '').strip()
@@ -6280,6 +6436,7 @@ class ToggleInterestingAPIView(APIView):
             is_interesting = str(raw_state).lower() in ('1', 'true', 'yes')
 
         res = set_book_interesting(item_id, is_interesting)
+        invalidate_audiobook_catalog_cache()
         return Response(res, status=200 if res.get('ok') else 400)
 
 
@@ -6446,6 +6603,83 @@ class CoverGenerateAPIView(APIView):
         style_hint = (body.get('style_hint') or '').strip()
         query = (body.get('query') or '').strip()
         apply_immediately = str(body.get('apply_immediately', 'true')).lower() not in ('0', 'false', 'no')
+
+        if action in ('flip_vertical', 'flip_horizontal', 'rotate_90_cw', 'rotate_90_ccw', 'rotate_180'):
+            import base64
+            import io
+            import requests
+            from PIL import Image
+            from .opds import apply_book_cover_to_item, resolve_catalog_item_by_id_or_fallback
+
+            item = resolve_catalog_item_by_id_or_fallback(
+                item_id,
+                file_id=file_id,
+                file_path=file_path,
+                isbn=isbn,
+                title=title,
+                authors=authors,
+                query=query,
+            )
+            if not item:
+                return Response({'ok': False, 'error': f'CatalogItem not found: {item_id}'}, status=404)
+
+            raw_bytes = None
+            src_thumb = (item.cover_thumbnail or '').strip()
+            if src_thumb.startswith('data:image/') and ',' in src_thumb:
+                try:
+                    raw_bytes = base64.b64decode(src_thumb.split(',', 1)[1])
+                except Exception:
+                    raw_bytes = None
+            if not raw_bytes and item.cover_image_url:
+                try:
+                    r_img = requests.get(item.cover_image_url, timeout=8.0)
+                    if r_img.status_code == 200 and len(r_img.content) > 200:
+                        raw_bytes = r_img.content
+                except Exception:
+                    raw_bytes = None
+            if not raw_bytes:
+                return Response({'ok': False, 'error': 'This item has no active cover image to flip or rotate.'}, status=422)
+
+            try:
+                img = Image.open(io.BytesIO(raw_bytes))
+                if img.mode not in ('RGB', 'L'):
+                    img = img.convert('RGB')
+                if action == 'flip_vertical':
+                    img = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                    op_label = 'Flipped Vertically'
+                elif action == 'flip_horizontal':
+                    img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                    op_label = 'Flipped Horizontally'
+                elif action == 'rotate_90_cw':
+                    img = img.transpose(Image.Transpose.ROTATE_270)
+                    op_label = 'Rotated 90° CW'
+                elif action == 'rotate_90_ccw':
+                    img = img.transpose(Image.Transpose.ROTATE_90)
+                    op_label = 'Rotated 90° CCW'
+                else:
+                    img = img.transpose(Image.Transpose.ROTATE_180)
+                    op_label = 'Rotated 180°'
+
+                buf = io.BytesIO()
+                img.save(buf, format='JPEG', quality=90, optimize=True)
+                data_uri = f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+            except Exception as exc:
+                return Response({'ok': False, 'error': f'Failed to transform cover image: {exc}'}, status=422)
+
+            res = apply_book_cover_to_item(
+                item.id,
+                data_uri,
+                file_id=file_id,
+                file_path=file_path,
+                isbn=isbn,
+                title=title,
+                authors=authors,
+                query=query,
+                user_selected=True,
+                selected_candidate={'source': f'Cover {op_label}', 'title': item.title or ''},
+            )
+            res['transform_label'] = op_label
+            return Response(res, status=200 if res.get('ok') else 422)
 
         if action in ('revert', 'revert_original', 'original'):
             res = revert_book_cover_to_original(
@@ -7894,10 +8128,27 @@ class AudiobookPlayerAPIView(APIView):
             return resp
 
         item_id = (request.GET.get('item_id') or '').strip()
+        if request.GET.get('shelves') in ('1', 'true', 'yes'):
+            from .opds import get_audiobook_catalog_index
+            force_ref = request.GET.get('refresh') in ('1', 'true', 'yes')
+            idx = get_audiobook_catalog_index(force_refresh=force_ref)
+            return Response({'ok': True, **idx['shelves']})
+
         if not item_id or request.GET.get('list') in ('1', 'true', 'yes'):
-            # Fast searchable paginated list of NAS audiobooks for Android / mobile clients
+            # Fast searchable paginated list of NAS audiobooks with Interesting, New Additions & Tag Bookshelves
+            from .opds import filter_audiobook_rows_by_query, get_audiobook_catalog_index
             q = (request.GET.get('q') or '').strip()
             sort_mode = (request.GET.get('sort') or 'recent').strip().lower()
+            only_interesting = request.GET.get('interesting') in ('1', 'true', 'yes')
+            tag_filter = (request.GET.get('tag') or '').strip()
+            author_filter = (request.GET.get('author') or '').strip()
+            publisher_filter = (request.GET.get('publisher') or '').strip()
+            include_shelves = request.GET.get('include_shelves') in ('1', 'true', 'yes')
+            force_ref = request.GET.get('refresh') in ('1', 'true', 'yes')
+            try:
+                new_days = max(0, int(request.GET.get('new_days') or 0))
+            except ValueError:
+                new_days = 0
             try:
                 page = max(1, int(request.GET.get('page') or 1))
             except ValueError:
@@ -7907,43 +8158,33 @@ class AudiobookPlayerAPIView(APIView):
             except ValueError:
                 per_page = 60
 
-            qs = CatalogItem.objects.filter(item_type='AUDIOBOOK').prefetch_related('files')
+            idx = get_audiobook_catalog_index(force_refresh=force_ref)
+            rows_out = list(idx['rows'])
+
+            if only_interesting:
+                rows_out = [r for r in rows_out if r.get('is_interesting')]
+            if new_days > 0:
+                import time as _t
+                cutoff_ts = _t.time() - new_days * 86400
+                rows_out = [r for r in rows_out if float(r.get('added_epoch') or 0.0) >= cutoff_ts]
+            if tag_filter:
+                tf_low = tag_filter.lower()
+                rows_out = [r for r in rows_out if any(t.lower() == tf_low for t in (r.get('tags') or []))]
+            if author_filter:
+                af_low = author_filter.lower()
+                rows_out = [r for r in rows_out if af_low in (r.get('authors') or '').lower()]
+            if publisher_filter:
+                pf_low = publisher_filter.lower()
+                rows_out = [r for r in rows_out if pf_low in (r.get('publisher') or '').lower()]
             if q:
-                qs = qs.filter(Q(title__icontains=q) | Q(authors__icontains=q) | Q(asin__icontains=q))
-            items_all = list(qs.order_by('title')[:2000])
-            bm_map = get_all_audiobook_bookmarks_map()
+                rows_out = filter_audiobook_rows_by_query(rows_out, q)
 
-            rows_out = []
-            for it in items_all:
-                f_list = list(it.files.all())
-                fp = ''
-                for fl in f_list:
-                    if str(fl.file_path or '').startswith('/audiobooks/'):
-                        fp = str(fl.file_path)
-                        break
-                if not fp and f_list:
-                    fp = str(f_list[0].file_path or '')
-                wkey = compute_audiobook_webdav_key(title=it.title or '', file_path=fp, item_id=it.id)
-                bm = bm_map.get(str(it.id)) or bm_map.get(f"key:{wkey}") or {}
-                rows_out.append({
-                    'item_id': str(it.id),
-                    'title': it.title or '',
-                    'authors': it.authors or '',
-                    'publisher': it.publisher or '',
-                    'asin': it.asin or '',
-                    'cover_url': f"/mylibrary/opds/cover/{it.id}.jpg",
-                    'dir_path': fp,
-                    'webdav_key': wkey,
-                    'bookmark_state': bm,
-                    'progress_pct': float(bm.get('progress_pct') or 0.0),
-                    'updated_epoch': float(bm.get('updated_epoch') or 0.0),
-                    'created_epoch': it.created_at.timestamp() if it.created_at else 0.0,
-                })
-
-            if sort_mode == 'recent':
-                rows_out.sort(key=lambda x: (-x['updated_epoch'], -x['created_epoch'], x['title'].lower()))
-            elif sort_mode == 'added':
-                rows_out.sort(key=lambda x: (-x['created_epoch'], x['title'].lower()))
+            if only_interesting and sort_mode == 'recent':
+                rows_out.sort(key=lambda x: (x.get('interesting_rank', 999999), -x['updated_epoch'], x['title'].lower()))
+            elif sort_mode == 'added' or new_days > 0:
+                rows_out.sort(key=lambda x: (-x.get('added_epoch', 0.0), -x['created_epoch'], x['title'].lower()))
+            elif sort_mode == 'recent':
+                rows_out.sort(key=lambda x: (-x['updated_epoch'], -x.get('added_epoch', 0.0), x['title'].lower()))
             elif sort_mode == 'author':
                 rows_out.sort(key=lambda x: (x['authors'].lower(), x['title'].lower()))
             else:
@@ -7951,15 +8192,21 @@ class AudiobookPlayerAPIView(APIView):
 
             total = len(rows_out)
             start_i = (page - 1) * per_page
-            page_items = rows_out[start_i : start_i + per_page]
-            return Response({
+            page_items = [
+                {k: v for k, v in r.items() if not k.startswith('_')}
+                for r in rows_out[start_i : start_i + per_page]
+            ]
+            resp_data = {
                 'ok': True,
                 'total': total,
                 'page': page,
                 'per_page': per_page,
                 'has_more': (start_i + per_page) < total,
                 'items': page_items,
-            })
+            }
+            if include_shelves:
+                resp_data['shelves'] = idx['shelves']
+            return Response(resp_data)
 
         item = resolve_catalog_item_by_id_or_fallback(item_id)
         if not item:
@@ -7989,9 +8236,24 @@ class AudiobookPlayerAPIView(APIView):
         dir_path_val = info.get('dir_path') or target_path
         bm_state = get_audiobook_bookmark(item.id, title=item.title or '', file_path=dir_path_val)
         wkey = compute_audiobook_webdav_key(title=item.title or '', file_path=dir_path_val, item_id=item.id)
+        from .opds import (
+            _strip_audiobook_desc_header,
+            derive_audiobook_tags,
+            get_all_audiobook_custom_tags_map,
+            get_interesting_item_ids,
+        )
+        cid_str = str(item.id)
+        is_interesting = cid_str in set(get_interesting_item_ids())
+        custom_tags = get_all_audiobook_custom_tags_map().get(cid_str, [])
+        tags_list = derive_audiobook_tags(
+            item.title or info.get('title') or '',
+            item.description or info.get('description') or '',
+            item.publisher or info.get('publisher') or '',
+            custom_tags,
+        )
         return Response({
             'ok': True,
-            'item_id': str(item.id),
+            'item_id': cid_str,
             'webdav_key': wkey,
             'title': item.title or info.get('title') or '',
             'authors': item.authors or info.get('authors') or '',
@@ -7999,6 +8261,10 @@ class AudiobookPlayerAPIView(APIView):
             'asin': item.asin or info.get('asin') or '',
             'cover_url': f"/mylibrary/opds/cover/{item.id}.jpg",
             'dir_path': dir_path_val,
+            'is_interesting': is_interesting,
+            'tags': tags_list,
+            'description_snippet': _strip_audiobook_desc_header(item.description or info.get('description') or '')[:600],
+            'pub_year': item.pub_date.year if item.pub_date else info.get('pub_year'),
             'total_size': info.get('total_size') or 0,
             'total_duration_sec': info.get('total_duration_sec') or 0.0,
             'formatted_duration': info.get('formatted_duration') or '0:00',
@@ -8011,7 +8277,10 @@ class AudiobookPlayerAPIView(APIView):
     def post(self, request):
         from .opds import (
             delete_audiobook_bookmark_pin,
+            invalidate_audiobook_catalog_cache,
             save_audiobook_position,
+            set_audiobook_custom_tag,
+            set_book_interesting,
             sync_nas_audiobooks_to_bookdb,
         )
         body = request.data or {}
@@ -8021,14 +8290,31 @@ class AudiobookPlayerAPIView(APIView):
             force = bool(body.get('force_refresh', False))
             res = sync_nas_audiobooks_to_bookdb(force_refresh=force)
             _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
+            invalidate_audiobook_catalog_cache()
             return Response(res)
 
         item_id = str(body.get('item_id') or '').strip()
         if not item_id:
             return Response({'ok': False, 'error': 'item_id is required'}, status=400)
 
+        if action == 'toggle_interesting':
+            raw_state = body.get('is_interesting')
+            target_state = None if raw_state is None else (str(raw_state).lower() in ('1', 'true', 'yes'))
+            res = set_book_interesting(item_id, target_state)
+            invalidate_audiobook_catalog_cache()
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action == 'add_tag':
+            res = set_audiobook_custom_tag(item_id, str(body.get('tag') or ''), remove=False)
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action == 'remove_tag':
+            res = set_audiobook_custom_tag(item_id, str(body.get('tag') or ''), remove=True)
+            return Response(res, status=200 if res.get('ok') else 400)
+
         if action == 'delete_bookmark':
             bm_id = str(body.get('bookmark_id') or '').strip()
+            invalidate_audiobook_catalog_cache()
             return Response(delete_audiobook_bookmark_pin(item_id, bm_id))
 
         label = str(body.get('label') or '').strip()

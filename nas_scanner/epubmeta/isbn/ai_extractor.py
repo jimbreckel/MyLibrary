@@ -310,6 +310,28 @@ class GeminiBookExtractor:
             )
             spent = float(daily.get("estimated_cost_usd") or self._session_cost_usd)
             reqs = int(daily.get("requests_count") or self._session_requests)
+            try:
+                with self.state_tracker._get_connection() as _ev_conn:
+                    _ev_conn.execute(
+                        """
+                        INSERT INTO ai_usage_events (
+                            source, trigger_type, model, input_tokens, output_tokens,
+                            estimated_cost_usd, status, detail
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "gemini_extractor",
+                            "manual" if getattr(self, "bypass_daily_budget", False) else "auto",
+                            str(self.model or ""),
+                            int(in_tokens),
+                            int(total_out_tokens),
+                            float(cost_usd),
+                            "ok",
+                            f"session_req={self._session_requests}",
+                        ),
+                    )
+            except Exception:
+                pass
         else:
             spent = self._session_cost_usd
             reqs = self._session_requests
@@ -328,8 +350,48 @@ class GeminiBookExtractor:
             reqs,
         )
 
+    @staticmethod
+    def get_ai_suspend_state() -> Dict[str, Any]:
+        """Read live global AI suspension settings from config.json (no restart required)."""
+        from pathlib import Path
+        for cfg_p in (
+            Path("/config/config.json"),
+            Path("/app/nas_scanner/config.json"),
+            Path("/app/scanner/config.json"),
+            Path.cwd() / "config.json",
+        ):
+            try:
+                if cfg_p.exists():
+                    d = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore")) or {}
+                    ep = d.get("epubmeta") or {}
+                    suspended = bool(ep.get("ai_suspended", False))
+                    mode = str(ep.get("ai_suspend_mode") or "all").strip().lower()
+                    if mode not in ("all", "auto_only"):
+                        mode = "all"
+                    return {
+                        "suspended": suspended,
+                        "mode": mode if suspended else "active",
+                        "reason": str(ep.get("ai_suspended_reason") or "").strip(),
+                        "suspended_at": str(ep.get("ai_suspended_at") or "").strip(),
+                    }
+            except Exception:
+                continue
+        return {"suspended": False, "mode": "active", "reason": "", "suspended_at": ""}
+
+    @classmethod
+    def is_ai_suspended(cls, is_manual: bool = False) -> bool:
+        """Return True if Gemini API calls should currently be blocked for this caller type."""
+        st = cls.get_ai_suspend_state()
+        if not st.get("suspended"):
+            return False
+        if st.get("mode") == "auto_only":
+            return not is_manual
+        return True
+
     @property
     def is_available(self) -> bool:
+        if self.is_ai_suspended(is_manual=getattr(self, "bypass_daily_budget", False)):
+            return False
         if getattr(self, "quota_exhausted", False):
             return False
         if not getattr(self, "bypass_daily_budget", False) and _check_gemini_cooldown():
@@ -617,6 +679,9 @@ class GeminiBookExtractor:
         Automatically prefers live paid keys from config.json and retries on 400 FAILED_PRECONDITION / 429.
         Returns list of created batch job names (e.g. `['batches/...']`).
         """
+        if self.is_ai_suspended(is_manual=False):
+            logger.info("Gemini AI is suspended; skipping Batch API submission.")
+            return []
         candidate_keys = self._discover_live_api_keys()
         if not candidate_keys or not self.state_tracker or not hasattr(self.state_tracker, "get_queued_ai_batch_items"):
             return []

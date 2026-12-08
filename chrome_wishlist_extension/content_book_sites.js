@@ -82,6 +82,71 @@
     }
   }
 
+  function runLongBackgroundJob(payload, callback) {
+    if (!isExtensionContextValid()) {
+      teardownInvalidatedContext();
+      if (typeof callback === 'function') {
+        callback({ ok: false, error: 'Extension was updated/reloaded — please refresh this MyLibrary tab (F5) and try again.' });
+      }
+      return;
+    }
+    let finished = false;
+    let heartbeatTimer = null;
+    let port = null;
+    const finish = (resp) => {
+      if (finished) return;
+      finished = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (port) {
+        try { port.disconnect(); } catch (_) {}
+        port = null;
+      }
+      if (typeof callback === 'function') callback(resp);
+    };
+    try {
+      port = chrome.runtime.connect({ name: 'mylibrary-ku-job' });
+      port.onMessage.addListener((msg) => {
+        if (!msg) return;
+        if (msg.type === 'PONG') return;
+        if (msg.type === 'KU_JOB_PROGRESS') {
+          window.postMessage({
+            source: 'MYLIBRARY_EXTENSION_PROGRESS',
+            text: msg.text || '',
+            level: msg.level || 'info'
+          }, '*');
+          return;
+        }
+        if (msg.type === 'JOB_RESULT') {
+          finish(msg.result || { ok: false, error: 'Empty response from MyLibrary extension background worker' });
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        const lastErr = chrome.runtime && chrome.runtime.lastError;
+        if (!finished) {
+          // Fallback to safeSendMessage if background worker is still on older code prior to chrome://extensions reload
+          safeSendMessage(payload, (fallbackResp) => {
+            finish(fallbackResp || {
+              ok: false,
+              error: (lastErr && lastErr.message) || 'Extension background worker disconnected — click Reload (↻) in chrome://extensions and retry.'
+            });
+          });
+        }
+      });
+      // 15-second heartbeat keeps MV3 service worker and Port alive well past Chrome's 30s idle cutoff
+      heartbeatTimer = setInterval(() => {
+        if (port && !finished) {
+          try { port.postMessage({ type: 'PING' }); } catch (_) {}
+        }
+      }, 15000);
+      port.postMessage({ type: 'START_JOB', payload });
+    } catch (err) {
+      safeSendMessage(payload, finish);
+    }
+  }
+
   function escapeHtml(str) {
     return String(str || '')
       .replace(/&/g, '&amp;')
@@ -1083,13 +1148,16 @@
         const reqId = ev.data.reqId || '';
         const action = ev.data.action || '';
         if (action === 'PING_EXTENSION') {
-          window.postMessage({
-            source: 'MYLIBRARY_EXTENSION',
-            reqId,
-            ok: true,
-            version: '1.5.0',
-            supportsKuAutomation: true
-          }, '*');
+          safeSendMessage({ type: 'PING_BACKGROUND' }, (bgResp) => {
+            const bgOk = Boolean(bgResp && bgResp.ok && bgResp.supportsKuAutomation);
+            window.postMessage({
+              source: 'MYLIBRARY_EXTENSION',
+              reqId,
+              ok: true,
+              version: bgOk ? (bgResp.bgVersion || '1.5.5') : '1.4.0 (background worker needs Reload ↻ in chrome://extensions)',
+              supportsKuAutomation: bgOk
+            }, '*');
+          });
           return;
         }
       if (action === 'CHECK_ANNAS_SINGLE' || action === 'OPEN_ANNAS_SESSION_TAB') {
@@ -1112,7 +1180,7 @@
         return;
       }
       if (action === 'RETURN_ALL_KU' || action === 'RETURN_AND_CHECKOUT_KU_AUDIO') {
-        safeSendMessage(
+        runLongBackgroundJob(
           {
             type: action,
             items: ev.data.items || [],
@@ -1133,8 +1201,27 @@
         );
         return;
       }
+      if (action === 'SYNC_AUDIBLE_LIBRARY') {
+        runLongBackgroundJob(
+          {
+            type: 'SYNC_AUDIBLE_LIBRARY',
+            mylibraryBaseUrl: ev.data.mylibraryBaseUrl || ''
+          },
+          (resp) => {
+            window.postMessage(
+              {
+                source: 'MYLIBRARY_EXTENSION',
+                reqId,
+                ...(resp || { ok: false, error: 'No response from MyLibrary extension background worker' })
+              },
+              '*'
+            );
+          }
+        );
+        return;
+      }
       if (action === 'SYNC_KU_HISTORY') {
-        safeSendMessage(
+        runLongBackgroundJob(
           {
             type: 'SYNC_KU_HISTORY',
             incremental: ev.data.incremental !== false,
@@ -1883,8 +1970,15 @@
       if (msg.type === 'EXEC_RETURN_ALL_KU_ON_PAGE') {
         (async () => {
           try {
+            const sendProg = (text, level = 'info') => {
+              showKuOverlayBanner(text, level === 'warn' ? 'rgba(180,83,9,0.96)' : 'rgba(15,23,42,0.95)');
+              try {
+                chrome.runtime.sendMessage({ type: 'KU_FORWARD_PROGRESS', originTabId: msg.originTabId, text, level });
+              } catch (_) {}
+            };
+
             if (isAmazonCheckpointOrSignIn()) {
-              showKuOverlayBanner('⏸ MyLibrary KU Return paused — please clear Amazon verification; it will resume automatically.', 'rgba(180,83,9,0.96)');
+              sendProg('⏸ MyLibrary KU Return paused — please clear Amazon verification; it will resume automatically.', 'warn');
               sendResponse({ ok: false, checkpoint: true });
               return;
             }
@@ -1893,6 +1987,7 @@
             if (stateSel && stateSel.options) {
               const curOpt = Array.from(stateSel.options).find((o) => /current|active/i.test(o.textContent || o.value || ''));
               if (curOpt && stateSel.value !== curOpt.value) {
+                sendProg('Switching Amazon Kindle+ filter to Current active borrows...');
                 stateSel.value = curOpt.value;
                 stateSel.dispatchEvent(new Event('change', { bubbles: true }));
                 await new Promise((r) => setTimeout(r, 1800));
@@ -1908,6 +2003,7 @@
                 const curLink = Array.from(document.querySelectorAll('a.a-dropdown-link, li.a-dropdown-item a'))
                   .find((a) => /^current$/i.test((a.innerText || '').trim()) && a.offsetParent !== null);
                 if (curLink) {
+                  sendProg('Filtering Kindle+ Central to Current active borrows...');
                   curLink.click();
                   await new Promise((r) => setTimeout(r, 2000));
                 }
@@ -1916,10 +2012,11 @@
 
             const returnedAsins = [];
             const failedAsins = [];
+            let scrollNudges = 0;
             // Repeatedly find visible Return buttons on the page (up to 40 safety cap)
             for (let pass = 0; pass < 40; pass++) {
               if (isAmazonCheckpointOrSignIn()) {
-                showKuOverlayBanner('⏸ MyLibrary KU Return paused — please clear Amazon verification; it will resume automatically.', 'rgba(180,83,9,0.96)');
+                sendProg('⏸ MyLibrary KU Return paused — please clear Amazon verification; it will resume automatically.', 'warn');
                 sendResponse({ ok: false, checkpoint: true, returnedAsins, failedAsins });
                 return;
               }
@@ -1928,14 +2025,24 @@
                 const st = window.getComputedStyle(c);
                 return st && st.display !== 'none' && st.visibility !== 'hidden' && c.offsetParent !== null;
               });
-              if (!containers.length) break;
+              if (!containers.length) {
+                if (scrollNudges < 2) {
+                  scrollNudges += 1;
+                  window.scrollTo(0, document.body.scrollHeight);
+                  await new Promise((r) => setTimeout(r, 1400));
+                  continue;
+                }
+                break;
+              }
 
               let clickedAny = false;
               for (const box of containers) {
                 const asin = (box.id || '').replace(/^returnActionContainer-/i, '').trim().toUpperCase();
                 const btn = box.querySelector(`#returnButton-${asin} input.a-button-input, #returnButton-${asin}, input[type="submit"]`);
                 if (!btn || btn.offsetParent === null) continue;
-                showKuOverlayBanner(`↩ Returning Kindle+ title ${asin} (${returnedAsins.length + 1} returned)...`);
+                const titleNode = document.getElementById(`itemTitle-${asin}`);
+                const titleTxt = titleNode && titleNode.textContent ? titleNode.textContent.replace(/\s+/g, ' ').trim().slice(0, 42) : asin;
+                sendProg(`↩ Returning Kindle+ borrow #${returnedAsins.length + 1}: ${titleTxt} (${asin})...`);
                 btn.click();
                 clickedAny = true;
 
@@ -1955,6 +2062,9 @@
                 }
                 if (confirmed) {
                   returnedAsins.push(asin);
+                  try {
+                    chrome.runtime.sendMessage({ type: 'KU_BOOK_RETURNED', asin, originTabId: msg.originTabId });
+                  } catch (_) {}
                 } else {
                   failedAsins.push(asin);
                 }
@@ -1968,6 +2078,151 @@
             sendResponse({ ok: true, returnedAsins, failedAsins, returnedCount: returnedAsins.length });
           } catch (err) {
             sendResponse({ ok: false, error: err ? err.message : 'Return failed' });
+          }
+        })();
+        return true;
+      }
+
+      if (msg.type === 'EXEC_SYNC_AUDIBLE_ON_PAGE') {
+        (async () => {
+          try {
+            const sendProg = (text, level = 'info') => {
+              showKuOverlayBanner(text, level === 'warn' ? 'rgba(180,83,9,0.96)' : 'rgba(15,23,42,0.95)');
+              try {
+                chrome.runtime.sendMessage({ type: 'KU_FORWARD_PROGRESS', originTabId: msg.originTabId, text, level });
+              } catch (_) {}
+            };
+
+            const hrefLow = (location.href || '').toLowerCase();
+            if (isAmazonCheckpointOrSignIn() || hrefLow.includes('/sign-in') || hrefLow.includes('/signin')) {
+              sendProg('⏸ Audible sign-in required — please sign in in this Audible tab; sync will resume automatically.', 'warn');
+              sendResponse({ ok: false, checkpoint: true });
+              return;
+            }
+
+            const parseAudibleDoc = (rootDoc) => {
+              const out = [];
+              const rows = rootDoc.querySelectorAll('div[id^="adbl-library-content-row-"], .adbl-library-content-row');
+              rows.forEach((row) => {
+                const asinInput = row.querySelector('[data-asin]');
+                let asin = (row.getAttribute('data-asin') || (asinInput ? asinInput.getAttribute('data-asin') : '') || '').trim().toUpperCase();
+                const pdLinks = Array.from(row.querySelectorAll('a[href*="/pd/"], a[href*="/podcast/"]'));
+                const hasPodcastHref = pdLinks.some((a) => {
+                  const h = a.getAttribute('href') || '';
+                  return /\/podcast\/|-Podcast\/[A-Z0-9]{10}/i.test(h);
+                });
+                const rowText = row.innerText || row.textContent || '';
+                if (hasPodcastHref || /\bView\s+episodes\b|\bPodcast\s+episodes\b/i.test(rowText)) {
+                  return;
+                }
+                // Skip locked/expired Audible Plus Catalog loans ("🔒 Unavailable" + "Remove")
+                // Note: On DOMParser pages (page >= 2), row.innerText includes hidden .bc-hidden elements that contain "Download",
+                // so inspect non-hidden badge/button elements directly rather than checking !/Download/.test(rowText)!
+                const isInsideHidden = (el) => Boolean(el && el.closest && el.closest('.bc-hidden, [hidden], [aria-hidden="true"], script, style'));
+                const badgeAndBtnEls = Array.from(
+                  row.querySelectorAll('button, a.bc-button, span.bc-button-text, span.bc-text, [id*="unavailable" i], [class*="unavailable" i], [id*="remove-from-library" i]')
+                ).filter((el) => !isInsideHidden(el));
+                const hasUnavailableBadge =
+                  Boolean(row.querySelector('input[name*="isUnavailable" i][value="true" i]')) ||
+                  badgeAndBtnEls.some((el) => /^Unavailable$/i.test((el.textContent || '').replace(/\s+/g, ' ').trim()));
+                if (hasUnavailableBadge) {
+                  return;
+                }
+                const hasDownloadLink = Boolean(row.querySelector('a[href*="/download" i], a[href*="cds.audible" i]'));
+                const hasRemoveFromLibraryBtn = badgeAndBtnEls.some((el) => /^Remove(\s+from\s+library)?$/i.test((el.textContent || '').replace(/\s+/g, ' ').trim()));
+                if (hasRemoveFromLibraryBtn && !hasDownloadLink) {
+                  return;
+                }
+                if (!asin) {
+                  const pdLink = row.querySelector('a[href*="/pd/"]');
+                  const mPd = pdLink && (pdLink.getAttribute('href') || '').match(/\/pd\/[^/?#]*?([A-Z0-9]{10})(?:[/?#]|$)/i);
+                  if (mPd) asin = mPd[1].toUpperCase();
+                }
+                const titleEl = row.querySelector('.bc-size-headline3, a[href*="/pd/"]:not(:has(img)), .bc-list-item a[href*="/pd/"], .bc-text-bold');
+                const authorEl = row.querySelector('.authorLabel a, li.authorLabel');
+                const imgEl = row.querySelector('img.bc-pub-block, img');
+                const isPlus = /Included in Plus|Audible Plus/i.test(rowText) || hasRemoveFromLibraryBtn;
+                const isFinished = /\bFinished\b/i.test(rowText);
+                const timeLeftMatch = rowText.match(/(\d+h\s*\d*m|\d+m)\s+left/i);
+                const rawTitle = titleEl ? (titleEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+                if (!rawTitle) return;
+                const author = authorEl
+                  ? (authorEl.textContent || '').replace(/^\s*By:\s*/i, '').replace(/\s+/g, ' ').trim() || 'Unknown Author'
+                  : 'Unknown Author';
+                out.push({
+                  asin,
+                  title: rawTitle,
+                  authors: author,
+                  item_type: 'AUDIBLE',
+                  origin_type: isPlus ? 'AUDIBLE_PLUS' : 'AUDIBLE_PURCHASE',
+                  is_kindle_plus: Boolean(isPlus),
+                  badge_label: isPlus ? 'Audible+ (Plus Catalog)' : 'Purchased on Audible',
+                  short_badge: isPlus ? 'Audible+' : 'Purchased on Audible',
+                  cover_image_url: imgEl ? (imgEl.getAttribute('src') || '') : '',
+                  percentage_read: isFinished ? 100 : (timeLeftMatch ? 50 : 0),
+                  has_bookmarks: Boolean(isFinished || timeLeftMatch),
+                  annotations_count: 0,
+                  last_annotated_date: '',
+                  notes_preview: isFinished ? 'Finished' : (timeLeftMatch ? timeLeftMatch[0] : ''),
+                  web_reader_url: asin ? `https://www.audible.com/pd/${asin}` : ''
+                });
+              });
+              return out;
+            };
+
+            // If landed on audible.com homepage without /library/titles (e.g. signed out banner), check sign-in link
+            let firstRows = parseAudibleDoc(document);
+            if (!firstRows.length && document.querySelector('a[href*="/sign-in"], a[href*="/ap/signin"]')) {
+              sendProg('⏸ Please click Sign In on Audible in this tab — sync will auto-resume once your library loads.', 'warn');
+              sendResponse({ ok: false, checkpoint: true });
+              return;
+            }
+
+            const collected = [];
+            const seen = new Set();
+            const addBatch = (batch) => {
+              let added = 0;
+              for (const it of batch) {
+                const k = (it.asin || it.title).toUpperCase();
+                if (seen.has(k)) continue;
+                seen.add(k);
+                it.recency_rank = collected.length + 1;
+                collected.push(it);
+                added += 1;
+              }
+              return added;
+            };
+
+            addBatch(firstRows);
+            let pagesFetched = 1;
+            sendProg(`🎧 Audible Sweep: page 1 — ${collected.length} Audible title(s) found...`);
+
+            const basePath = location.pathname.includes('/library/audiobooks') ? '/library/audiobooks' : '/library/titles';
+            if (firstRows.length >= 50) {
+              const parser = new DOMParser();
+              for (let pageNum = 2; pageNum <= 50; pageNum++) {
+                const r = await fetch(`${basePath}?pageSize=50&page=${pageNum}`, {
+                  method: 'GET',
+                  credentials: 'include'
+                });
+                if (!r.ok) break;
+                const html = await r.text();
+                const doc = parser.parseFromString(html, 'text/html');
+                const batch = parseAudibleDoc(doc);
+                if (!batch.length) break;
+                const added = addBatch(batch);
+                pagesFetched += 1;
+                sendProg(`🎧 Audible Sweep: page ${pagesFetched} — ${collected.length} Audible title(s) found...`);
+                if (added === 0 || batch.length < 50) break;
+                await new Promise((res) => setTimeout(res, 180));
+              }
+            }
+
+            const purchasedCnt = collected.filter((x) => x.origin_type === 'AUDIBLE_PURCHASE').length;
+            showKuOverlayBanner(`✅ Captured ${collected.length} Audible title(s) (${purchasedCnt} Purchased) — comparing vs MyLibrary Audiobooks...`, 'rgba(21,128,61,0.95)');
+            sendResponse({ ok: true, items: collected, pagesFetched, purchasedCount: purchasedCnt });
+          } catch (err) {
+            sendResponse({ ok: false, error: err ? err.message : 'Audible sweep failed' });
           }
         })();
         return true;

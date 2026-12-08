@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -347,6 +348,9 @@ fun SleepTimerSheet(
 @Composable
 fun BookmarksSheet(
     bookmarks: List<BookmarkPin>,
+    currentChapterIndex: Int,
+    currentPositionSec: Double,
+    currentOverallPct: Double,
     saveStatusText: String,
     webDavStatus: String,
     onDismiss: () -> Unit,
@@ -356,6 +360,11 @@ fun BookmarksSheet(
     onSyncNow: () -> Unit,
 ) {
     var noteInput by remember { mutableStateOf("") }
+    val sortedBookmarks = remember(bookmarks) {
+        bookmarks
+            .sortedWith(compareByDescending<BookmarkPin> { it.createdAt }.thenByDescending { it.id })
+            .take(MAX_BOOKMARKS_PER_BOOK)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -375,21 +384,34 @@ fun BookmarksSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Rounded.Bookmark, contentDescription = null, tint = MyLibColors.SkyAccent)
-                    Text("Bookmarks & Sleep Pins (${bookmarks.size})", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Icon(Icons.Rounded.Bookmarks, contentDescription = null, tint = MyLibColors.SkyAccent)
+                    Column {
+                        Text(
+                            text = "Bookmarks (${sortedBookmarks.size} / $MAX_BOOKMARKS_PER_BOOK)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                        )
+                        Text(
+                            text = "Last $MAX_BOOKMARKS_PER_BOOK saved • Most recent first • Tap to jump",
+                            color = MyLibColors.TextMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
                 TextButton(onClick = onSyncNow) {
                     Icon(Icons.Rounded.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp), tint = MyLibColors.Emerald)
                     Spacer(Modifier.width(4.dp))
-                    Text("Sync WebDAV", fontSize = 12.sp, color = MyLibColors.Emerald)
+                    Text("Sync", fontSize = 12.sp, color = MyLibColors.Emerald)
                 }
             }
 
             Text(
-                text = "$saveStatusText  •  $webDavStatus",
-                color = MyLibColors.TextMuted,
+                text = "Current: Ch.${currentChapterIndex + 1} @ ${formatHms(currentPositionSec)} (${String.format("%.1f%%", currentOverallPct)}) • $webDavStatus",
+                color = MyLibColors.TextSecondary,
                 fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
                 maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
 
             Row(
@@ -400,7 +422,7 @@ fun BookmarksSheet(
                 OutlinedTextField(
                     value = noteInput,
                     onValueChange = { noteInput = it },
-                    placeholder = { Text("Label (e.g. Before falling asleep)...") },
+                    placeholder = { Text("Optional note (or leave blank)...") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = {
@@ -416,13 +438,15 @@ fun BookmarksSheet(
                     },
                     shape = RoundedCornerShape(10.dp),
                 ) {
+                    Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("Save", fontWeight = FontWeight.Bold)
                 }
             }
 
-            if (bookmarks.isEmpty()) {
+            if (sortedBookmarks.isEmpty()) {
                 Text(
-                    text = "No bookmarks yet. Tap Save above or start a Sleep Timer to drop a pin synced to U:\\webdav\\Apps\\Audiobooks.",
+                    text = "No bookmarks saved for this book yet. Tap Save above or Bookmark on the player to record up to $MAX_BOOKMARKS_PER_BOOK positions with date & time.",
                     color = MyLibColors.TextMuted,
                     fontSize = 13.sp,
                     modifier = Modifier.padding(vertical = 12.dp),
@@ -431,49 +455,122 @@ fun BookmarksSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 320.dp),
+                        .heightIn(max = 380.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(bookmarks, key = { it.id }) { pin ->
+                    itemsIndexed(sortedBookmarks, key = { _, pin -> pin.id }) { idx, pin ->
+                        val dateTimeText = formatBookmarkDateTime(pin.createdAt).ifBlank { pin.createdAt }
+                        val overallInfo = buildString {
+                            if (pin.totalElapsedSec > 0.0) append(formatHms(pin.totalElapsedSec))
+                            if (pin.progressPct > 0.0) {
+                                if (isNotEmpty()) append(" • ")
+                                append(String.format("%.1f%%", pin.progressPct))
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(MyLibColors.BgCard)
-                                .border(1.dp, MyLibColors.SkyAccent.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
+                                .border(
+                                    1.dp,
+                                    if (idx == 0) MyLibColors.SkyAccent.copy(alpha = 0.6f) else MyLibColors.SkyAccent.copy(alpha = 0.25f),
+                                    RoundedCornerShape(12.dp),
+                                )
                                 .clickable { onJumpToBookmark(pin); onDismiss() }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(if (idx == 0) MyLibColors.SkyAccent.copy(alpha = 0.22f) else MyLibColors.BgSurface),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "#${idx + 1}",
+                                    color = if (idx == 0) MyLibColors.SkyLight else MyLibColors.TextMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                // Primary position line
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
                                     Text(
-                                        text = pin.label,
-                                        color = MyLibColors.SkyLight,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    Text(
-                                        text = "(${formatHms(pin.positionSec)})",
+                                        text = "Ch.${pin.chapterIndex + 1} @ ${formatHms(pin.positionSec)}",
                                         color = MyLibColors.Emerald,
                                         fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
                                     )
+                                    if (overallInfo.isNotBlank()) {
+                                        Text(
+                                            text = "($overallInfo)",
+                                            color = MyLibColors.TextSecondary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
+                                // Chapter title & optional label
                                 Text(
-                                    text = "Ch.${pin.chapterIndex + 1}: ${pin.chapterTitle} • ${pin.createdAt}",
-                                    color = MyLibColors.TextMuted,
-                                    fontSize = 11.sp,
+                                    text = buildString {
+                                        if (pin.label.isNotBlank()) append(pin.label)
+                                        if (pin.chapterTitle.isNotBlank()) {
+                                            if (isNotEmpty()) append(" • ")
+                                            append(pin.chapterTitle)
+                                        }
+                                    },
+                                    color = MyLibColors.SkyLight,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                // Date & time line
+                                if (dateTimeText.isNotBlank()) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Schedule,
+                                            contentDescription = null,
+                                            tint = MyLibColors.TextMuted,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        Text(
+                                            text = dateTimeText,
+                                            color = MyLibColors.TextMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
-                            IconButton(onClick = { onDeleteBookmark(pin.id) }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Delete", tint = MyLibColors.Rose, modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.PlayCircle,
+                                contentDescription = "Jump to bookmark",
+                                tint = MyLibColors.SkyAccent,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            IconButton(
+                                onClick = { onDeleteBookmark(pin.id) },
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Delete", tint = MyLibColors.Rose, modifier = Modifier.size(16.dp))
                             }
                         }
                     }
@@ -599,4 +696,275 @@ fun formatBytes(bytes: Long): String {
     val mb = bytes / (1024.0 * 1024.0)
     return if (mb >= 1024.0) String.format("%.2f GB", mb / 1024.0)
     else String.format("%.1f MB", mb)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AudioEnhancementSheet(
+    volumeBoostDb: Int,
+    skipSilence: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (volumeBoostDb: Int, skipSilence: Boolean) -> Unit,
+) {
+    val boostLevels = listOf(0, 3, 6, 9, 12)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MyLibColors.BgSurface,
+        contentColor = MyLibColors.TextPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = MyLibColors.SkyAccent)
+                Text("Audio Boost & Silence Trim", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = MyLibColors.TextPrimary)
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Volume Boost (for quiet narrators or driving)",
+                    color = MyLibColors.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    boostLevels.forEach { db ->
+                        val selected = volumeBoostDb == db
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onApply(db, skipSilence) },
+                            label = {
+                                Text(
+                                    text = if (db == 0) "Off" else "+${db}dB",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MyLibColors.BgCard)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Skip Silence",
+                        color = MyLibColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Automatically trims long pauses without changing narrator pitch",
+                        color = MyLibColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(
+                    checked = skipSilence,
+                    onCheckedChange = { onApply(volumeBoostDb, it) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BookDetailSheet(
+    book: Audiobook,
+    onDismiss: () -> Unit,
+    onPlay: () -> Unit,
+    onDownload: () -> Unit,
+    onToggleInteresting: () -> Unit,
+    onTagClick: (String) -> Unit,
+    onAuthorClick: (String) -> Unit,
+    onAddTag: (String) -> Unit,
+    onRemoveTag: (String) -> Unit,
+) {
+    var newTagInput by remember { mutableStateOf("") }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MyLibColors.BgSurface,
+        contentColor = MyLibColors.TextPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                AudiobookCover(
+                    coverUrl = book.coverUrl,
+                    title = book.title,
+                    modifier = Modifier.size(84.dp),
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = book.title,
+                        color = MyLibColors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (book.authors.isNotBlank()) {
+                        Text(
+                            text = book.authors,
+                            color = MyLibColors.SkyLight,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { onAuthorClick(book.authors); onDismiss() },
+                        )
+                    }
+                    val metaLine = buildList {
+                        if (book.publisher.isNotBlank()) add(book.publisher)
+                        if (book.pubYear != null) add("${book.pubYear}")
+                        if (book.addedDate.isNotBlank()) add("Added ${book.addedDate}")
+                    }.joinToString(" • ")
+                    if (metaLine.isNotBlank()) {
+                        Text(metaLine, color = MyLibColors.TextMuted, fontSize = 11.sp)
+                    }
+                }
+            }
+
+            // Primary Actions Row: Play, Interesting Star, Offline Download
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = { onPlay(); onDismiss() },
+                    modifier = Modifier.weight(1.2f),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Play", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onToggleInteresting,
+                    modifier = Modifier.weight(1.2f),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(
+                        imageVector = if (book.isInteresting) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                        contentDescription = "Interesting",
+                        tint = if (book.isInteresting) Color(0xFFFBBF24) else MyLibColors.TextSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (book.isInteresting) "Interesting" else "Mark Star",
+                        color = if (book.isInteresting) Color(0xFFFBBF24) else MyLibColors.TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                    )
+                }
+                if (!book.isDownloaded && book.source == AudiobookSource.MYLIBRARY_STREAM) {
+                    OutlinedButton(
+                        onClick = { onDownload(); onDismiss() },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Icon(Icons.Rounded.DownloadForOffline, contentDescription = "Download", tint = MyLibColors.SkyAccent, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            // Tags Bookshelves Chips + Custom Tag Add
+            Text("Tag Bookshelves (tap to browse)", color = MyLibColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            if (book.tags.isNotEmpty()) {
+                androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(book.tags, key = { it }) { tag ->
+                        InputChip(
+                            selected = false,
+                            onClick = { onTagClick(tag); onDismiss() },
+                            label = { Text(tag, fontSize = 12.sp) },
+                            trailingIcon = {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Remove $tag",
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable { onRemoveTag(tag) },
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+            if (book.source != AudiobookSource.LOCAL_DOWNLOADS) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newTagInput,
+                        onValueChange = { newTagInput = it },
+                        placeholder = { Text("Add custom tag shelf...") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = {
+                            if (newTagInput.isNotBlank()) {
+                                onAddTag(newTagInput)
+                                newTagInput = ""
+                            }
+                        }),
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            if (newTagInput.isNotBlank()) {
+                                onAddTag(newTagInput)
+                                newTagInput = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Add", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Synopsis
+            if (book.descriptionSnippet.isNotBlank()) {
+                Text("Synopsis", color = MyLibColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = book.descriptionSnippet,
+                    color = MyLibColors.TextPrimary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+            }
+        }
+    }
 }

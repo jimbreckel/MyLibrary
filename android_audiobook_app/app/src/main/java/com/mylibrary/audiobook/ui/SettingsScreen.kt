@@ -43,6 +43,12 @@ fun SettingsScreen(
     var davPass by remember(settings.webDavPassword) { mutableStateOf(settings.webDavPassword) }
     var shakeEnabled by remember(settings.shakeToExtendSleep) { mutableStateOf(settings.shakeToExtendSleep) }
     var shakeMins by remember(settings.shakeExtendMinutes) { mutableIntStateOf(settings.shakeExtendMinutes) }
+    var smartAutoRewind by remember(settings.smartAutoRewind) { mutableStateOf(settings.smartAutoRewind) }
+    var autoBookmarkBeforeJump by remember(settings.autoBookmarkBeforeJump) { mutableStateOf(settings.autoBookmarkBeforeJump) }
+    var volumeBoostDb by remember(settings.volumeBoostDb) { mutableIntStateOf(settings.volumeBoostDb) }
+    var skipSilence by remember(settings.skipSilence) { mutableStateOf(settings.skipSilence) }
+    var btSkipSeeks by remember(settings.bluetoothSkipSeeksInsteadOfChapter) { mutableStateOf(settings.bluetoothSkipSeeksInsteadOfChapter) }
+    var autoSyncReconnect by remember(settings.autoSyncOnReconnect) { mutableStateOf(settings.autoSyncOnReconnect) }
     var autoUpdate by remember(settings.autoCheckUpdates) { mutableStateOf(settings.autoCheckUpdates) }
     var showPassword by remember { mutableStateOf(false) }
 
@@ -60,6 +66,12 @@ fun SettingsScreen(
                 webDavPassword = davPass,
                 shakeToExtendSleep = shakeEnabled,
                 shakeExtendMinutes = shakeMins,
+                smartAutoRewind = smartAutoRewind,
+                autoBookmarkBeforeJump = autoBookmarkBeforeJump,
+                volumeBoostDb = volumeBoostDb,
+                skipSilence = skipSilence,
+                bluetoothSkipSeeksInsteadOfChapter = btSkipSeeks,
+                autoSyncOnReconnect = autoSyncReconnect,
                 autoCheckUpdates = autoUpdate,
             )
         )
@@ -201,7 +213,80 @@ fun SettingsScreen(
             )
         }
 
-        // Section 3: Sleep Timer & Shake-to-Extend
+        // Section 3: Playback, Audio & Driving
+        SectionCard(title = "Playback, Audio & Driving") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Smart auto-rewind on resume", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Rewinds -5s / -15s / -30s based on pause duration", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = smartAutoRewind, onCheckedChange = { smartAutoRewind = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-bookmark before big jumps", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Saves your previous spot into the 10-bookmark list + Undo", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = autoBookmarkBeforeJump, onCheckedChange = { autoBookmarkBeforeJump = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Bluetooth / Car Next & Prev = ±30s/15s", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Prevents steering-wheel or earbud clicks from skipping chapters", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = btSkipSeeks, onCheckedChange = { btSkipSeeks = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-sync bookmarks when back online", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Flushes offline listening progress when Wi-Fi/data reconnects", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = autoSyncReconnect, onCheckedChange = { autoSyncReconnect = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Skip Silence", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Trims long pauses without altering voice pitch", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = skipSilence, onCheckedChange = { skipSilence = it; persistNow() })
+            }
+            Text("Default Volume Boost", color = MyLibColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(0, 3, 6, 9, 12).forEach { db ->
+                    FilterChip(
+                        selected = volumeBoostDb == db,
+                        onClick = { volumeBoostDb = db; persistNow() },
+                        label = { Text(if (db == 0) "Off" else "+${db}dB", fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        // Section 4: Sleep Timer & Shake-to-Extend
         SectionCard(title = "Sleep Timer & Gestures") {
             Row(
                 modifier = Modifier.fillMaxWidth(),

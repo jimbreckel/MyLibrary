@@ -428,10 +428,94 @@ class AmazonBatchSyncAPIView(APIView):
     """
     Batch API endpoint (`/mylibrary/api/sync/amazon/`) for `scanner/sync_amazon.py`
     to sync Purchased on Amazon, Kindle+ (Kindle Unlimited / Prime Reading),
-    Kindle Bookmarks/Highlights, and Audible Audiobooks.
+    Kindle Bookmarks/Highlights, and Audible Audiobooks (excluding podcasts/shows).
     """
     authentication_classes = []
     permission_classes = []
+
+    @staticmethod
+    def _load_excluded_audible_asins():
+        import json as _json
+        from pathlib import Path
+
+        p = Path(settings.BASE_DIR) / "scanner" / ".audible_excluded_asins.json"
+        if not p.exists():
+            return set()
+        try:
+            d = _json.loads(p.read_text(encoding="utf-8"))
+            arr = d.get("unavailable_or_removed_plus_asins") if isinstance(d, dict) else d
+            return {str(a or "").strip().upper() for a in (arr or []) if str(a or "").strip()}
+        except Exception:
+            return set()
+
+    @staticmethod
+    def _classify_audible_asins(asins, title_by_asin=None):
+        """
+        Return `{asin: bool_is_book}` for a collection of Audible ASINs, consulting
+        `scanner/.audible_content_types.json` and Audible's official catalog metadata API
+        (`https://api.audible.com/1.0/catalog/products/{asin}?response_groups=product_attrs`).
+        Excludes Podcasts (`PodcastParent`, `PodcastEpisode`), Shows (`Periodical`/`Show`), etc.
+        """
+        import concurrent.futures
+        import json as _json
+        import os as _os
+        import urllib.request
+        from pathlib import Path
+
+        cache_path = Path(settings.BASE_DIR) / "scanner" / ".audible_content_types.json"
+        cache_data = {}
+        if cache_path.exists():
+            try:
+                cache_data = _json.loads(cache_path.read_text(encoding="utf-8"))
+                if not isinstance(cache_data, dict):
+                    cache_data = {}
+            except Exception:
+                cache_data = {}
+
+        clean_asins = sorted({str(a or "").strip().upper() for a in (asins or []) if str(a or "").strip()})
+        unknown = [a for a in clean_asins if a not in cache_data or cache_data[a].get("content_delivery_type") in ("", "ERR")]
+
+        if unknown:
+            def _fetch_one(asin_code):
+                try:
+                    url = f"https://api.audible.com/1.0/catalog/products/{asin_code}?response_groups=product_attrs"
+                    raw_b = urllib.request.urlopen(url, timeout=6).read().decode("utf-8", "ignore")
+                    prod = (_json.loads(raw_b) or {}).get("product") or {}
+                    return asin_code, {
+                        "content_delivery_type": str(prod.get("content_delivery_type") or ""),
+                        "content_type": str(prod.get("content_type") or ""),
+                    }
+                except Exception:
+                    return asin_code, None
+
+            changed = False
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                for asin_code, info in pool.map(_fetch_one, unknown):
+                    if info and info.get("content_delivery_type"):
+                        cache_data[asin_code] = info
+                        changed = True
+            if changed:
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    cache_path.write_text(_json.dumps(cache_data, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+
+        NON_BOOK_DELIVERY = {"podcastparent", "podcastepisode", "periodical", "episodic", "newspaper", "magazine"}
+        NON_BOOK_CTYPE = {"podcast", "show", "newspaper / magazine"}
+        out = {}
+        for a in clean_asins:
+            info = cache_data.get(a) or {}
+            cdt = str(info.get("content_delivery_type") or "").strip().lower()
+            ct = str(info.get("content_type") or "").strip().lower()
+            if cdt in NON_BOOK_DELIVERY or ct in NON_BOOK_CTYPE:
+                out[a] = False
+            elif cdt in ("singlepartbook", "multipartbook"):
+                out[a] = True
+            else:
+                t_low = str((title_by_asin or {}).get(a) or "").lower()
+                out[a] = "podcast" not in t_low
+        return out
 
     def get(self, request):
         from .opds import get_dynamic_amazon_shelf
@@ -459,6 +543,178 @@ class AmazonBatchSyncAPIView(APIView):
                     })
             resp_data["missing_kindle"] = missing_kindle
             resp_data["missing_audible_count"] = len(missing_audible)
+        if request.GET.get("audible_missing") == "1":
+            import json as _json
+            import os as _os
+            import re as _re
+            from .opds import (
+                _get_amazon_state_file_path,
+                sync_nas_audiobooks_to_bookdb,
+            )
+
+            def _norm_ab_str(s: str, strip_subtitle: bool = False) -> str:
+                txt = str(s or "").strip()
+                if strip_subtitle:
+                    txt = _re.split(r"\s*[:\-–—]\s+", txt, maxsplit=1)[0]
+                txt = _re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", txt)
+                txt = _re.sub(r"[^a-z0-9]+", " ", txt.lower())
+                return _re.sub(r"\s+", " ", txt).strip()
+
+            def _norm_ab_surname(raw_auth: str) -> str:
+                first = _re.split(r"\s*(?:,|;|&|\band\b|:)\s*", str(raw_auth or "").strip(), maxsplit=1)[0]
+                toks = [
+                    t.lower() for t in _re.split(r"[^A-Za-z0-9]+", first)
+                    if len(t) >= 2 and t.lower() not in ("by", "jr", "sr", "ii", "iii", "iv", "dr", "md", "phd")
+                ]
+                return toks[-1] if toks else ""
+
+            try:
+                sync_nas_audiobooks_to_bookdb("/audiobooks", force_refresh=False)
+            except Exception:
+                pass
+
+            state_file = _get_amazon_state_file_path()
+            raw_list = []
+            if state_file.exists():
+                try:
+                    raw_list = _json.loads(state_file.read_text(encoding="utf-8"))
+                except Exception:
+                    raw_list = []
+
+            audible_records = [
+                r for r in raw_list
+                if isinstance(r, dict)
+                and str(r.get("item_type") or "").upper() == "AUDIBLE"
+                and not r.get("is_missing_owned")
+            ]
+            if not audible_records:
+                for cid in amz.get("audible_ids") or []:
+                    rec = (amz.get("by_item_id") or {}).get(str(cid))
+                    if rec:
+                        audible_records.append(rec)
+
+            # Build strict AUDIOBOOK + /audiobooks/<Folder Name> match index (never counts EPUB/PDF BOOK matches)
+            audio_asins = set()
+            audio_titles = set()
+            audio_base_titles = set()
+            audio_title_author = set()
+            folder_pairs = []
+
+            for a in CatalogItem.objects.filter(item_type="AUDIOBOOK").values("title", "authors", "asin"):
+                a_asin = str(a.get("asin") or "").strip().upper()
+                if a_asin:
+                    audio_asins.add(a_asin)
+                nt = _norm_ab_str(a.get("title") or "")
+                bt = _norm_ab_str(a.get("title") or "", strip_subtitle=True)
+                sn = _norm_ab_surname(a.get("authors") or "")
+                if nt:
+                    audio_titles.add(nt)
+                    if sn:
+                        audio_title_author.add((nt, sn))
+                if bt:
+                    audio_base_titles.add(bt)
+                    if sn:
+                        audio_title_author.add((bt, sn))
+
+            for ab_root in ("/audiobooks", "/volume1/common/Media/Audiobooks"):
+                if _os.path.isdir(ab_root):
+                    try:
+                        for entry in _os.listdir(ab_root):
+                            if entry.startswith(".") or entry.startswith("@"):
+                                continue
+                            nf = _norm_ab_str(entry)
+                            if "-" in entry:
+                                t_part, a_part = entry.rsplit("-", 1)
+                                nt_f = _norm_ab_str(t_part)
+                                bt_f = _norm_ab_str(t_part, strip_subtitle=True)
+                                sn_f = _norm_ab_surname(a_part)
+                                folder_pairs.append((nt_f, sn_f))
+                                if nt_f:
+                                    audio_titles.add(nt_f)
+                                    if sn_f:
+                                        audio_title_author.add((nt_f, sn_f))
+                                if bt_f:
+                                    audio_base_titles.add(bt_f)
+                                    if sn_f:
+                                        audio_title_author.add((bt_f, sn_f))
+                            elif len(nf) >= 4:
+                                audio_titles.add(nf)
+                                folder_pairs.append((nf, ""))
+                    except Exception:
+                        pass
+                    break
+
+            purchased_total = 0
+            plus_total = 0
+            excluded_podcasts = 0
+            matched_purchased = []
+            missing_purchased = []
+            seen_aud_keys = set()
+
+            excluded_plus_asins = self._load_excluded_audible_asins()
+            is_book_map = self._classify_audible_asins(
+                [r.get("asin") for r in audible_records if r.get("asin")],
+                {str(r.get("asin") or "").strip().upper(): r.get("title") or "" for r in audible_records if r.get("asin")},
+            )
+
+            for r in audible_records:
+                asin = str(r.get("asin") or "").strip().upper()
+                title = str(r.get("title") or "Untitled").strip()
+                authors = str(r.get("authors") or "Unknown Author").strip()
+                dedup_k = asin or _norm_ab_str(title)
+                if not dedup_k or dedup_k in seen_aud_keys:
+                    continue
+                seen_aud_keys.add(dedup_k)
+
+                if asin and asin in excluded_plus_asins:
+                    continue
+
+                if (asin and not is_book_map.get(asin, True)) or str(r.get("content_type") or "").lower() in ("podcast", "show"):
+                    excluded_podcasts += 1
+                    continue
+
+                is_plus = bool(r.get("is_kindle_plus")) or str(r.get("origin_type") or "").upper() == "AUDIBLE_PLUS"
+                if is_plus:
+                    plus_total += 1
+                    continue
+                purchased_total += 1
+
+                nt = _norm_ab_str(title)
+                bt = _norm_ab_str(title, strip_subtitle=True)
+                sn = _norm_ab_surname(authors)
+
+                in_ab = False
+                if asin and asin in audio_asins:
+                    in_ab = True
+                elif sn and ((nt, sn) in audio_title_author or (bt and len(bt) >= 4 and (bt, sn) in audio_title_author)):
+                    in_ab = True
+                elif not sn and nt and len(nt) >= 5 and nt in audio_titles:
+                    in_ab = True
+                elif nt and len(nt.split()) >= 5 and nt in audio_titles:
+                    in_ab = True
+                elif bt and len(bt) >= 6 and any(ft.startswith(bt) and ((not sn) or fs == sn) for ft, fs in folder_pairs):
+                    in_ab = True
+
+                entry_info = {
+                    "asin": asin,
+                    "title": title,
+                    "authors": authors,
+                    "url": r.get("web_reader_url") or (f"https://www.audible.com/pd/{asin}" if asin else ""),
+                }
+                if in_ab:
+                    matched_purchased.append(entry_info)
+                else:
+                    missing_purchased.append(entry_info)
+
+            resp_data["audible_check"] = {
+                "purchased_total": purchased_total,
+                "audible_plus_total": plus_total,
+                "excluded_podcasts_count": excluded_podcasts,
+                "in_audiobooks_count": len(matched_purchased),
+                "missing_count": len(missing_purchased),
+                "missing_purchased": missing_purchased,
+                "matched_purchased": matched_purchased,
+            }
         return Response(resp_data)
 
     def post(self, request):
@@ -470,9 +726,38 @@ class AmazonBatchSyncAPIView(APIView):
         if not isinstance(items, list):
             return Response({"error": "'items' must be a list."}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Automatically exclude Audible Podcasts / Shows and removed/unavailable Plus loans
+        aud_candidates = [it for it in items if isinstance(it, dict) and str(it.get("item_type") or "").upper() == "AUDIBLE"]
+        excluded_podcasts = 0
+        if aud_candidates:
+            excluded_plus_asins = self._load_excluded_audible_asins()
+            is_book_map = self._classify_audible_asins(
+                [it.get("asin") for it in aud_candidates if it.get("asin")],
+                {str(it.get("asin") or "").strip().upper(): it.get("title") or "" for it in aud_candidates if it.get("asin")},
+            )
+            filtered_items = []
+            podcast_asins = set()
+            for it in items:
+                if isinstance(it, dict) and str(it.get("item_type") or "").upper() == "AUDIBLE":
+                    a_up = str(it.get("asin") or "").strip().upper()
+                    if a_up and a_up in excluded_plus_asins:
+                        podcast_asins.add(a_up)
+                        continue
+                    if (a_up and not is_book_map.get(a_up, True)) or str(it.get("content_type") or "").lower() in ("podcast", "show"):
+                        excluded_podcasts += 1
+                        if a_up:
+                            podcast_asins.add(a_up)
+                        continue
+                filtered_items.append(it)
+            items = filtered_items
+            if podcast_asins:
+                CatalogItem.objects.filter(item_type="AUDIBLE", asin__in=list(podcast_asins), files__isnull=True).delete()
+
         synced_types = body.get("synced_types") or None
         is_final_chunk = bool(body.get("is_final_chunk", False))
         res = save_and_link_amazon_items(items, synced_types=synced_types, is_final_chunk=is_final_chunk)
+        if isinstance(res, dict):
+            res["excluded_podcasts_count"] = excluded_podcasts
         _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
         return Response(res, status=status.HTTP_200_OK)
 

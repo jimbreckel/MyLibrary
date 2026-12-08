@@ -353,14 +353,24 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
     },
     # Completeness, Exclusion & Sort
     {
+        'keyword': 'missing:desc',
+        'aliases': ['missing:description', 'missing:synopsis', 'missing:summary', 'is:nodesc', 'has:desc', 'has:description', '-missing:desc'],
+        'category': 'Completeness & Sort',
+        'insert': 'missing:desc',
+        'is_prefix': False,
+        'example': 'missing:desc',
+        'label': 'No Description Available',
+        'desc': 'Find items with no description / summary ("No description available…"); use has:desc for items with a summary',
+    },
+    {
         'keyword': 'missing:cover',
-        'aliases': ['has:cover', 'missing:isbn', 'has:isbn', 'missing:desc', 'has:desc', 'missing:author', '-missing:author', 'missing:year', 'has:year'],
+        'aliases': ['has:cover', 'missing:isbn', 'has:isbn', 'missing:author', '-missing:author', 'missing:year', 'has:year'],
         'category': 'Completeness & Sort',
         'insert': 'missing:cover',
         'is_prefix': False,
-        'example': 'missing:author or -missing:author missing:year',
+        'example': 'missing:cover or missing:author',
         'label': 'Has / Missing Metadata',
-        'desc': 'Find books with or missing cover, isbn, desc/synopsis, author (-missing:author for known author), or year',
+        'desc': 'Find books with or missing cover, isbn, author (-missing:author for known author), or year',
     },
     {
         'keyword': '-term',
@@ -580,6 +590,28 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
     }
     if not raw:
         return parsed
+
+    # Recognize the literal UI card placeholder ("No description available. Sync or edit this catalog item to add a summary."
+    # or "no description available") and treat it directly as `missing:desc` instead of a literal text match!
+    _no_desc_phrase_re = re.compile(
+        r'["\']?\bno\s+description\s+available(?:\.\s*sync\s+or\s+edit\s+this\s+catalog\s+item\s+to\s+add\s+a\s+summary\.?|\s+for\s+this\s+item\.?|\.)?["\']?',
+        re.IGNORECASE,
+    )
+    _m_nd = _no_desc_phrase_re.search(raw)
+    if _m_nd:
+        matched_nd = _m_nd.group(0).strip()
+        parsed['status_flags'].append(('has_desc', True))
+        parsed['active_badges'].append({
+            'raw': matched_nd,
+            'label': 'No Description Available (missing:desc)',
+            'kind': 'meta',
+        })
+        raw = _no_desc_phrase_re.sub(' ', raw).strip()
+        if not raw:
+            for b in parsed['active_badges']:
+                b.setdefault('token', b.get('raw', ''))
+                b.setdefault('type', b.get('kind', 'meta'))
+            return parsed
 
     tokens = _TOKEN_RE.findall(raw)
     field_alias_map = {
@@ -816,7 +848,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
             if k in ('is', 'has', 'missing'):
                 v_low = v.lower().replace('-', '_')
                 is_neg = bool(negated) ^ (k == 'missing')
-                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'year', 'pubdate', 'pub_date', 'desc', 'description', 'synopsis', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted'):
+                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'year', 'pubdate', 'pub_date', 'desc', 'description', 'synopsis', 'summary', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted'):
                     if v_low in ('year', 'pubdate', 'pub_date'):
                         parsed['status_flags'].append(('has_year', is_neg))
                         parsed['active_badges'].append({'raw': tok, 'label': 'Missing Pub Year' if is_neg else 'Has Pub Year', 'kind': 'date'})
@@ -839,7 +871,7 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                         continue
                     if v_low in ('desc', 'description', 'synopsis', 'summary'):
                         parsed['status_flags'].append(('has_desc', is_neg))
-                        parsed['active_badges'].append({'raw': tok, 'label': 'Missing Synopsis' if is_neg else 'Has Synopsis', 'kind': 'meta'})
+                        parsed['active_badges'].append({'raw': tok, 'label': 'No Description Available' if is_neg else 'Has Description / Synopsis', 'kind': 'meta'})
                         continue
                     if v_low in ('toc', 'contents', 'articles'):
                         parsed['status_flags'].append(('has_toc', is_neg))
@@ -893,6 +925,16 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                     'to_mags': ('tomags', False, 'Moved to toMags'),
                     'quarantined': ('quarantined', False, '☢️ Quarantined (Missing Copy)'),
                     'quarantine': ('quarantined', False, '☢️ Quarantined (Missing Copy)'),
+                    'nodesc': ('has_desc', True, 'No Description Available'),
+                    'no_desc': ('has_desc', True, 'No Description Available'),
+                    'nodescription': ('has_desc', True, 'No Description Available'),
+                    'no_description': ('has_desc', True, 'No Description Available'),
+                    'missing_desc': ('has_desc', True, 'No Description Available'),
+                    'missing_description': ('has_desc', True, 'No Description Available'),
+                    'nosynopsis': ('has_desc', True, 'No Description Available'),
+                    'no_synopsis': ('has_desc', True, 'No Description Available'),
+                    'nosummary': ('has_desc', True, 'No Description Available'),
+                    'no_summary': ('has_desc', True, 'No Description Available'),
                 }
                 if v_low in status_map:
                     canon_st, default_neg, st_label = status_map[v_low]
@@ -1151,6 +1193,7 @@ def get_keyword_autocomplete_suggestions(query_string: str) -> List[Dict[str, st
             ('is:bookmarked', 'All Moon+ or Kindle bookmarked books'),
             ('is:interesting', 'Books marked ⭐ Interesting'),
             ('is:badmeta', 'Books flagged as 🚩 Bad Metadata'),
+            ('is:nodesc', 'Items with no description / summary available'),
             ('is:amazon', 'Books in your Amazon Kindle / Audible library'),
             ('is:kindle', 'Amazon Kindle purchased books'),
             ('is:audible', 'Amazon Audible audiobooks'),
@@ -1163,10 +1206,12 @@ def get_keyword_autocomplete_suggestions(query_string: str) -> List[Dict[str, st
             ('has:author', 'Books with a known author'),
         ],
         'missing:': [
+            ('missing:desc', 'Items with no description / summary available'),
+            ('missing:description', 'Items with no description / summary available'),
             ('missing:cover', 'Books missing cover artwork'),
             ('missing:isbn', 'Books missing an ISBN'),
-            ('missing:desc', 'Books missing a synopsis / description'),
             ('missing:author', 'Books with Unknown Author'),
+            ('missing:year', 'Books missing publication year'),
         ],
         'format:': [
             ('format:epub', 'EPUB eBooks only'),
@@ -1501,6 +1546,7 @@ def perform_search(query_string, filters=None):
             yr_cond = Q(pub_date__isnull=False)
             queryset = queryset.exclude(yr_cond) if negated else queryset.filter(yr_cond)
         elif flag == 'has_desc':
+            # Heap-only NULL / empty-string check avoids de-TOASTing multi-KB description blobs across 1.15M+ rows
             desc_cond = Q(description__isnull=False) & ~Q(description='')
             queryset = queryset.exclude(desc_cond) if negated else queryset.filter(desc_cond)
         elif flag == 'has_toc':

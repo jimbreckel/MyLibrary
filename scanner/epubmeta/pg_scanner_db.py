@@ -527,6 +527,20 @@ CREATE TABLE IF NOT EXISTS ai_usage_daily (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ai_usage_events (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    source VARCHAR(64) NOT NULL,
+    trigger_type VARCHAR(16) NOT NULL DEFAULT 'manual',
+    model VARCHAR(64) NOT NULL DEFAULT '',
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    status VARCHAR(24) NOT NULL DEFAULT 'ok',
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_events_created_at ON ai_usage_events (created_at DESC);
+
 CREATE TABLE IF NOT EXISTS gemini_batch_jobs (
     id BIGSERIAL PRIMARY KEY,
     job_name TEXT UNIQUE NOT NULL,

@@ -2669,6 +2669,590 @@ def _load_scanner_epubmeta_config() -> Dict[str, Any]:
     return merged
 
 
+def _get_ai_config_paths() -> List[Path]:
+    """Return all existing scanner config.json paths so live AI settings stay synced across containers."""
+    base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
+    candidates = [
+        base_dir / 'nas_scanner' / 'config.json',
+        base_dir / 'scanner' / 'config.json',
+        Path('/config/config.json'),
+    ]
+    out: List[Path] = []
+    seen_real: set = set()
+    for p in candidates:
+        try:
+            if p.exists():
+                real_key = str(p.resolve())
+                if real_key not in seen_real:
+                    seen_real.add(real_key)
+                    out.append(p)
+        except Exception:
+            continue
+    return out
+
+
+def get_ai_suspend_state() -> Dict[str, Any]:
+    """Read live global Gemini AI suspension state from config.json (no container restart required)."""
+    for cfg_p in _get_ai_config_paths():
+        try:
+            data = json.loads(cfg_p.read_text(encoding='utf-8-sig', errors='ignore')) or {}
+            ep = data.get('epubmeta') or {}
+            suspended = bool(ep.get('ai_suspended', False))
+            mode = str(ep.get('ai_suspend_mode') or 'all').strip().lower()
+            if mode not in ('all', 'auto_only'):
+                mode = 'all'
+            return {
+                'suspended': suspended,
+                'mode': mode if suspended else 'active',
+                'reason': str(ep.get('ai_suspended_reason') or '').strip(),
+                'suspended_at': str(ep.get('ai_suspended_at') or '').strip(),
+            }
+        except Exception:
+            continue
+    return {'suspended': False, 'mode': 'active', 'reason': '', 'suspended_at': ''}
+
+
+def is_ai_suspended_now(is_manual: bool = False) -> bool:
+    """Return True if Gemini API calls should currently be blocked for this caller type."""
+    st = get_ai_suspend_state()
+    if not st.get('suspended'):
+        return False
+    if st.get('mode') == 'auto_only':
+        return not is_manual
+    return True
+
+
+def _ensure_ai_usage_events_table(cur) -> None:
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ai_usage_events (
+            id BIGSERIAL PRIMARY KEY,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            source VARCHAR(64) NOT NULL,
+            trigger_type VARCHAR(16) NOT NULL DEFAULT 'manual',
+            model VARCHAR(64) NOT NULL DEFAULT '',
+            input_tokens BIGINT NOT NULL DEFAULT 0,
+            output_tokens BIGINT NOT NULL DEFAULT 0,
+            estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            status VARCHAR(24) NOT NULL DEFAULT 'ok',
+            detail TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_usage_events_created_at ON ai_usage_events (created_at DESC)"
+    )
+
+
+def record_ai_usage_event(
+    source: str,
+    trigger_type: str = 'manual',
+    model: str = '',
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cost_usd: float = 0.0,
+    status: str = 'ok',
+    detail: str = '',
+    also_record_daily: bool = False,
+) -> None:
+    """Persist a single Gemini AI call (or control audit event) into PostgreSQL BookDB."""
+    try:
+        from django.db import connection
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        day_str = now_utc.strftime('%Y-%m-%d')
+        now_iso = now_utc.isoformat()
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        c_usd = max(0.0, float(cost_usd or 0.0))
+        with connection.cursor() as cur:
+            _ensure_ai_usage_events_table(cur)
+            cur.execute(
+                """
+                INSERT INTO ai_usage_events (
+                    created_at, source, trigger_type, model,
+                    input_tokens, output_tokens, estimated_cost_usd, status, detail
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    now_utc,
+                    str(source or 'unknown')[:64],
+                    str(trigger_type or 'manual')[:16],
+                    str(model or '')[:64],
+                    in_tok,
+                    out_tok,
+                    c_usd,
+                    str(status or 'ok')[:24],
+                    str(detail or '')[:500],
+                ],
+            )
+            if also_record_daily and status == 'ok':
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ai_usage_daily (
+                        usage_date TEXT PRIMARY KEY,
+                        requests_count BIGINT DEFAULT 0,
+                        input_tokens BIGINT DEFAULT 0,
+                        output_tokens BIGINT DEFAULT 0,
+                        estimated_cost_usd DOUBLE PRECISION DEFAULT 0.0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO ai_usage_daily (
+                        usage_date, requests_count, input_tokens, output_tokens, estimated_cost_usd, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (usage_date) DO UPDATE SET
+                        requests_count = ai_usage_daily.requests_count + EXCLUDED.requests_count,
+                        input_tokens = ai_usage_daily.input_tokens + EXCLUDED.input_tokens,
+                        output_tokens = ai_usage_daily.output_tokens + EXCLUDED.output_tokens,
+                        estimated_cost_usd = ROUND((ai_usage_daily.estimated_cost_usd + EXCLUDED.estimated_cost_usd)::numeric, 6)::double precision,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    [day_str, 1, in_tok, out_tok, c_usd, now_iso],
+                )
+    except Exception:
+        pass
+
+
+def update_ai_control_settings(
+    action: str = '',
+    max_daily_cost_usd: Optional[float] = None,
+    gemini_model: Optional[str] = None,
+    bypass_days: Optional[int] = None,
+    clear_bypass: bool = False,
+    reason: str = '',
+) -> Dict[str, Any]:
+    """
+    Atomically update live Gemini AI controls in nas_scanner/config.json & scanner/config.json.
+    Takes effect immediately across both mylibrary-web and mylibrary_scanner without container restart.
+    """
+    act = str(action or '').strip().lower()
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_iso = now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+    cfg_paths = _get_ai_config_paths()
+    if not cfg_paths:
+        return {'ok': False, 'error': 'No scanner config.json found to update.'}
+
+    allowed_models = ('gemini-3.5-flash-lite', 'gemini-3.5-flash')
+    updated_files: List[str] = []
+    audit_status = 'config_updated'
+    audit_detail = ''
+
+    for cfg_p in cfg_paths:
+        try:
+            raw_data = json.loads(cfg_p.read_text(encoding='utf-8-sig')) or {}
+        except Exception as exc:
+            return {'ok': False, 'error': f'Failed reading {cfg_p.name}: {exc}'}
+        ep = raw_data.setdefault('epubmeta', {})
+        if not isinstance(ep, dict):
+            ep = {}
+            raw_data['epubmeta'] = ep
+
+        if act == 'suspend_all':
+            ep['ai_suspended'] = True
+            ep['ai_suspend_mode'] = 'all'
+            ep['ai_suspended_at'] = now_iso
+            ep['ai_suspended_reason'] = (reason or 'Suspended all Gemini AI via dashboard').strip()[:200]
+            audit_status = 'suspended'
+            audit_detail = f"ALL AI suspended: {ep['ai_suspended_reason']}"
+        elif act == 'suspend_auto':
+            ep['ai_suspended'] = True
+            ep['ai_suspend_mode'] = 'auto_only'
+            ep['ai_suspended_at'] = now_iso
+            ep['ai_suspended_reason'] = (reason or 'Background/auto AI suspended (manual tools kept active)').strip()[:200]
+            audit_status = 'suspended'
+            audit_detail = f"AUTO-ONLY AI suspended: {ep['ai_suspended_reason']}"
+        elif act == 'resume':
+            ep['ai_suspended'] = False
+            ep['ai_suspend_mode'] = 'all'
+            ep['ai_suspended_at'] = ''
+            ep['ai_suspended_reason'] = ''
+            audit_status = 'resumed'
+            audit_detail = 'Gemini AI resumed (all automatic & manual calls enabled)'
+        elif act == 'update_config':
+            changes: List[str] = []
+            if max_daily_cost_usd is not None:
+                val = max(0.0, round(float(max_daily_cost_usd), 2))
+                ep['max_daily_cost_usd'] = val
+                changes.append(f'daily_cap=${val:.2f}')
+            if gemini_model is not None:
+                m_clean = str(gemini_model).strip()
+                if m_clean in allowed_models:
+                    ep['gemini_model'] = m_clean
+                    changes.append(f'model={m_clean}')
+            if clear_bypass:
+                ep['daily_cost_bypass_until'] = ''
+                ep['daily_cost_bypass_until_full_conversion'] = False
+                changes.append('quota_cap_enforced')
+            elif bypass_days is not None and int(bypass_days) > 0:
+                until_dt = now_utc + datetime.timedelta(days=min(int(bypass_days), 90))
+                ep['daily_cost_bypass_until'] = until_dt.strftime('%Y-%m-%dT23:59:59Z')
+                changes.append(f"cap_paused_until={ep['daily_cost_bypass_until']}")
+            audit_detail = ', '.join(changes) if changes else 'No settings changed'
+        else:
+            return {'ok': False, 'error': f'Unknown action: {act}'}
+
+        # Write in-place (preserving inode) so Docker single-file bind mounts like
+        # ./nas_scanner/config.json:/config/config.json see changes immediately without restart.
+        serialized = json.dumps(raw_data, indent=4, ensure_ascii=False) + '\n'
+        with open(cfg_p, 'w', encoding='utf-8') as wf:
+            wf.write(serialized)
+            wf.flush()
+            try:
+                os.fsync(wf.fileno())
+            except Exception:
+                pass
+        updated_files.append(str(cfg_p))
+
+    if act == 'resume':
+        try:
+            if os.path.exists('/tmp/mylibrary_provider_cooldowns.json'):
+                os.unlink('/tmp/mylibrary_provider_cooldowns.json')
+        except Exception:
+            pass
+
+    record_ai_usage_event(
+        source='ai_control',
+        trigger_type='manual',
+        model='',
+        status=audit_status,
+        detail=audit_detail,
+        also_record_daily=False,
+    )
+    payload = get_ai_usage_dashboard_data(days=30)
+    payload['ok'] = True
+    payload['message'] = audit_detail or 'AI settings updated.'
+    payload['updated_files'] = len(updated_files)
+    return payload
+
+
+def get_ai_usage_dashboard_data(days: int = 30) -> Dict[str, Any]:
+    """Build complete live telemetry, spend history, batch queue, and control state for /mylibrary/ai-usage/."""
+    from django.db import connection
+
+    days = max(7, min(int(days or 30), 90))
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    today_str = now_utc.strftime('%Y-%m-%d')
+    start_7d = (now_utc - datetime.timedelta(days=6)).strftime('%Y-%m-%d')
+    start_30d = (now_utc - datetime.timedelta(days=days - 1)).strftime('%Y-%m-%d')
+
+    suspend_state = get_ai_suspend_state()
+    ep_cfg = _load_scanner_epubmeta_config()
+
+    raw_model = str(ep_cfg.get('gemini_model') or os.environ.get('GEMINI_MODEL') or 'gemini-3.5-flash-lite').strip()
+    if raw_model == 'gemini-2.5-flash-lite':
+        raw_model = 'gemini-3.5-flash-lite'
+    elif raw_model in ('gemini-2.5-flash', 'gemini-3.8-flash'):
+        raw_model = 'gemini-3.5-flash'
+
+    max_daily_cost = float(ep_cfg.get('max_daily_cost_usd') if ep_cfg.get('max_daily_cost_usd') is not None else 3.0)
+    bypass_until_raw = str(ep_cfg.get('daily_cost_bypass_until') or os.environ.get('GEMINI_BYPASS_UNTIL') or '').strip()
+    bypass_full_conv = bool(ep_cfg.get('daily_cost_bypass_until_full_conversion', False))
+    bypass_active = False
+    if bypass_until_raw:
+        try:
+            b_dt = datetime.datetime.fromisoformat(bypass_until_raw.replace('Z', '+00:00'))
+            if b_dt.tzinfo is None:
+                b_dt = b_dt.replace(tzinfo=datetime.timezone.utc)
+            bypass_active = now_utc < b_dt.astimezone(datetime.timezone.utc)
+        except Exception:
+            bypass_active = False
+    if bypass_full_conv:
+        bypass_active = True
+
+    api_key = str(ep_cfg.get('gemini_api_key') or os.environ.get('GEMINI_API_KEY') or '').strip()
+    key_masked = (f'{api_key[:6]}...{api_key[-4:]}' if len(api_key) >= 12 else ('configured' if api_key else 'missing'))
+
+    daily_map: Dict[str, Dict[str, Any]] = {}
+    all_time = {'requests': 0, 'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0.0}
+    batch_jobs: List[Dict[str, Any]] = []
+    batch_counts = {'queued': 0, 'submitted': 0, 'completed': 0, 'failed': 0}
+    recent_events: List[Dict[str, Any]] = []
+
+    try:
+        with connection.cursor() as cur:
+            _ensure_ai_usage_events_table(cur)
+
+            # 1. Daily rollups from ai_usage_daily
+            cur.execute(
+                """
+                SELECT usage_date, requests_count, input_tokens, output_tokens, estimated_cost_usd, updated_at
+                FROM ai_usage_daily
+                ORDER BY usage_date ASC
+                """
+            )
+            for row in cur.fetchall():
+                u_date = str(row[0] or '')
+                reqs = int(row[1] or 0)
+                in_t = int(row[2] or 0)
+                out_t = int(row[3] or 0)
+                cost = float(row[4] or 0.0)
+                all_time['requests'] += reqs
+                all_time['input_tokens'] += in_t
+                all_time['output_tokens'] += out_t
+                all_time['cost_usd'] += cost
+                daily_map[u_date] = {
+                    'date': u_date,
+                    'requests': reqs,
+                    'input_tokens': in_t,
+                    'output_tokens': out_t,
+                    'cost_usd': round(cost, 6),
+                    'updated_at': str(row[5] or ''),
+                }
+
+            # 2. Gemini Batch Jobs & queued item counts
+            try:
+                cur.execute(
+                    """
+                    SELECT job_name, model, status, items_count, estimated_input_tokens,
+                           estimated_cost_usd, created_at, updated_at
+                    FROM gemini_batch_jobs
+                    ORDER BY created_at DESC
+                    LIMIT 25
+                    """
+                )
+                for r in cur.fetchall():
+                    batch_jobs.append({
+                        'job_name': str(r[0] or ''),
+                        'model': str(r[1] or ''),
+                        'status': str(r[2] or ''),
+                        'items_count': int(r[3] or 0),
+                        'estimated_input_tokens': int(r[4] or 0),
+                        'estimated_cost_usd': round(float(r[5] or 0.0), 6),
+                        'created_at': str(r[6] or ''),
+                        'updated_at': str(r[7] or ''),
+                    })
+            except Exception:
+                pass
+
+            try:
+                cur.execute("SELECT status, COUNT(*) FROM gemini_batch_items GROUP BY status")
+                for st_name, cnt in cur.fetchall():
+                    k = str(st_name or '').strip().lower()
+                    if k in batch_counts:
+                        batch_counts[k] = int(cnt or 0)
+                    elif 'queue' in k or 'pend' in k:
+                        batch_counts['queued'] += int(cnt or 0)
+            except Exception:
+                pass
+
+            # 3. Recent AI usage / control events
+            cur.execute(
+                """
+                SELECT id, created_at, source, trigger_type, model,
+                       input_tokens, output_tokens, estimated_cost_usd, status, detail
+                FROM ai_usage_events
+                ORDER BY created_at DESC
+                LIMIT 60
+                """
+            )
+            for r in cur.fetchall():
+                ts_str = r[1].astimezone(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC') if hasattr(r[1], 'astimezone') else str(r[1] or '')
+                recent_events.append({
+                    'id': int(r[0]),
+                    'created_at': ts_str,
+                    'source': str(r[2] or ''),
+                    'trigger_type': str(r[3] or ''),
+                    'model': str(r[4] or ''),
+                    'input_tokens': int(r[5] or 0),
+                    'output_tokens': int(r[6] or 0),
+                    'cost_usd': round(float(r[7] or 0.0), 6),
+                    'status': str(r[8] or ''),
+                    'detail': str(r[9] or ''),
+                })
+    except Exception:
+        pass
+
+    # Build continuous daily series for the last `days` calendar days
+    daily_series: List[Dict[str, Any]] = []
+    agg_7d = {'requests': 0, 'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0.0}
+    agg_30d = {'requests': 0, 'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0.0}
+    for offset in range(days - 1, -1, -1):
+        d_str = (now_utc - datetime.timedelta(days=offset)).strftime('%Y-%m-%d')
+        entry = daily_map.get(d_str) or {
+            'date': d_str,
+            'requests': 0,
+            'input_tokens': 0,
+            'output_tokens': 0,
+            'cost_usd': 0.0,
+            'updated_at': '',
+        }
+        daily_series.append(entry)
+        agg_30d['requests'] += entry['requests']
+        agg_30d['input_tokens'] += entry['input_tokens']
+        agg_30d['output_tokens'] += entry['output_tokens']
+        agg_30d['cost_usd'] += entry['cost_usd']
+        if d_str >= start_7d:
+            agg_7d['requests'] += entry['requests']
+            agg_7d['input_tokens'] += entry['input_tokens']
+            agg_7d['output_tokens'] += entry['output_tokens']
+            agg_7d['cost_usd'] += entry['cost_usd']
+
+    today_stats = daily_map.get(today_str) or {
+        'date': today_str,
+        'requests': 0,
+        'input_tokens': 0,
+        'output_tokens': 0,
+        'cost_usd': 0.0,
+    }
+    agg_7d['cost_usd'] = round(agg_7d['cost_usd'], 6)
+    agg_30d['cost_usd'] = round(agg_30d['cost_usd'], 6)
+    all_time['cost_usd'] = round(all_time['cost_usd'], 6)
+
+    cap_pct = round((today_stats['cost_usd'] / max_daily_cost) * 100.0, 1) if max_daily_cost > 0 else 0.0
+    active_batch_jobs = sum(
+        1 for j in batch_jobs
+        if str(j.get('status') or '').upper() in ('JOB_STATE_PENDING', 'JOB_STATE_RUNNING', 'JOB_STATE_QUEUED', 'SUBMITTED', 'RUNNING', 'PENDING')
+    )
+
+    auto_allowed = not is_ai_suspended_now(is_manual=False)
+    manual_allowed = not is_ai_suspended_now(is_manual=True)
+
+    touchpoints = [
+        {
+            'id': 'scanner_front_matter',
+            'name': 'Book Metadata & ISBN Extraction (Front-Matter)',
+            'component': 'Scanner (epubmeta)',
+            'trigger': 'Automatic',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Extracts title, author, ISBN, and synopsis when deterministic catalog lookups fail.',
+            'active': auto_allowed and bool(ep_cfg.get('enabled', True)),
+        },
+        {
+            'id': 'scanner_vision',
+            'name': 'PDF / Cover Image Vision Extraction',
+            'component': 'Scanner (epubmeta)',
+            'trigger': 'Automatic',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Inspects rendered cover/title-page images for scanned or image-only PDFs.',
+            'active': auto_allowed and bool(ep_cfg.get('enabled', True)),
+        },
+        {
+            'id': 'scanner_batch',
+            'name': 'Asynchronous Batch Enrichment (50% Off)',
+            'component': 'Scanner (epubmeta)',
+            'trigger': 'Automatic',
+            'model': f'{raw_model} (Batch API)',
+            'description': 'Queues and submits batches of unresolved books to Gemini Batch API at half price.',
+            'active': auto_allowed and bool(ep_cfg.get('ai_batch_mode', True)),
+        },
+        {
+            'id': 'scanner_periodical_meta',
+            'name': 'Periodical Filename & Issue Parsing',
+            'component': 'Scanner (orgperiodicals)',
+            'trigger': 'Automatic',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Identifies magazine title, issue number, volume, and date for ambiguous filenames.',
+            'active': auto_allowed,
+        },
+        {
+            'id': 'web_auto_loop',
+            'name': 'Unenriched Queue Auto-Loop',
+            'component': 'Web Dashboard',
+            'trigger': 'Semi-Auto (Browser Toggle)',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Runs enrichment batches while the Auto-Loop toggle is enabled in a browser tab.',
+            'active': manual_allowed,
+        },
+        {
+            'id': 'web_on_demand_enrich',
+            'name': 'Single-Book Enrich / Re-Enrich',
+            'component': 'Web API (/api/enrich/)',
+            'trigger': 'On-Demand',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Triggered when clicking Enrich on a book card; calls Gemini only if ISBN catalogs miss.',
+            'active': manual_allowed,
+        },
+        {
+            'id': 'web_ai_description',
+            'name': 'AI Description Generator',
+            'component': 'Web API (/api/ai-description/)',
+            'trigger': 'On-Demand',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Reads book front-matter & chapters to generate a grounded 2-4 sentence synopsis.',
+            'active': manual_allowed,
+        },
+        {
+            'id': 'web_ai_title_author',
+            'name': 'AI Title & Author Repair',
+            'component': 'Web API (/api/ai-title-author/)',
+            'trigger': 'On-Demand',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Repairs raw filenames, DTP slugs, or Unknown Author using cover images and front matter.',
+            'active': manual_allowed,
+        },
+        {
+            'id': 'web_cover_design_spec',
+            'name': 'AI Cover Design Spec (Layout & Palette)',
+            'component': 'Web API (/api/cover-generate/)',
+            'trigger': 'On-Demand',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Generates bespoke typography, key concepts, palette, and illustration prompt for missing covers.',
+            'active': manual_allowed,
+        },
+        {
+            'id': 'web_cover_image',
+            'name': 'AI Cover Artwork Generation',
+            'component': 'Web API (/api/cover-generate/)',
+            'trigger': 'On-Demand',
+            'model': 'gemini-3.1-flash-lite-image (fallback: gemini-3.1-flash-image)',
+            'description': 'Generates full-bleed 2:3 book cover artwork when clicking Generate AI Cover.',
+            'active': manual_allowed,
+        },
+        {
+            'id': 'web_periodical_toc',
+            'name': 'Periodical Table of Contents Extraction',
+            'component': 'Web API (TOC Extract)',
+            'trigger': 'On-Demand',
+            'model': f'{raw_model} (fallback: gemini-3.5-flash)',
+            'description': 'Extracts article listings and issue summaries from magazine TOC pages.',
+            'active': manual_allowed,
+        },
+        {
+            'id': 'web_mag_toc_batch',
+            'name': 'Magazine TOC Batch Backfill',
+            'component': 'Web Background Job',
+            'trigger': 'On-Demand',
+            'model': f'{raw_model} (Batch API)',
+            'description': 'Batch-processes missing magazine TOCs in 20-issue chunks when triggered manually.',
+            'active': manual_allowed,
+        },
+    ]
+
+    return {
+        'generated_at': now_utc.strftime('%Y-%m-%d %H:%M:%S UTC'),
+        'status': suspend_state,
+        'config': {
+            'gemini_model': raw_model,
+            'max_daily_cost_usd': max_daily_cost,
+            'ai_batch_mode': bool(ep_cfg.get('ai_batch_mode', True)),
+            'epubmeta_enabled': bool(ep_cfg.get('enabled', True)),
+            'bypass_active': bypass_active,
+            'bypass_until': bypass_until_raw,
+            'bypass_until_full_conversion': bypass_full_conv,
+            'has_api_key': bool(api_key),
+            'key_masked': key_masked,
+            'available_models': ['gemini-3.5-flash-lite', 'gemini-3.5-flash'],
+        },
+        'summary': {
+            'today': today_stats,
+            'last_7d': agg_7d,
+            'last_30d': agg_30d,
+            'all_time': all_time,
+            'today_cap_pct': cap_pct,
+            'batch_counts': batch_counts,
+            'batch_active_jobs': active_batch_jobs,
+            'days_window': days,
+        },
+        'daily_series': daily_series,
+        'batch_jobs': batch_jobs,
+        'recent_events': recent_events,
+        'touchpoints': touchpoints,
+    }
+
+
 _GENERIC_TITLE_STOPWORDS = {
     'the', 'and', 'for', 'with', 'from', 'into', 'your', 'that', 'this', 'what', 'when', 'where',
     'book', 'ebook', 'pdf', 'epub', 'mobi', 'azw', 'azw3', 'retail', 'nodrm', 'scan', 'ocr',
@@ -10855,6 +11439,8 @@ def _design_cover_spec_with_ai_or_heuristics(
 
     # Call Gemini AI (`gemini-3.5-flash-lite`) for bespoke content-driven title, concepts, illustration prompt, palette & vector illustration
     try:
+        if is_ai_suspended_now(is_manual=True):
+            return spec
         epubmeta_cfg = _load_scanner_epubmeta_config()
         gemini_key = epubmeta_cfg.get('gemini_api_key') or os.environ.get('GEMINI_API_KEY') or ''
         if gemini_key:
@@ -10904,7 +11490,7 @@ def _design_cover_spec_with_ai_or_heuristics(
                 '  ]\n'
                 "}"
             )
-            for cand_model in (gemini_model, 'gemini-3.5-flash-lite', 'gemini-3.8-flash'):
+            for cand_model in (gemini_model, 'gemini-3.5-flash-lite', 'gemini-3.5-flash'):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent?key={gemini_key}"
                 resp = requests.post(
                     url,
@@ -10915,9 +11501,29 @@ def _design_cover_spec_with_ai_or_heuristics(
                     timeout=8.0,
                 )
                 if resp.status_code == 200:
+                    resp_j = resp.json()
                     cand_text = (
-                        ((resp.json().get('candidates') or [{}])[0].get('content') or {}).get('parts') or [{}]
+                        ((resp_j.get('candidates') or [{}])[0].get('content') or {}).get('parts') or [{}]
                     )[0].get('text') or ''
+                    try:
+                        um = resp_j.get('usageMetadata') or {}
+                        in_tok = int(um.get('promptTokenCount') or max(len(prompt) // 3, 400))
+                        out_tok = int(um.get('candidatesTokenCount') or 220)
+                        _in_r, _out_r = (0.10, 0.40) if 'lite' in cand_model.lower() else (0.30, 2.50)
+                        c_est = (in_tok / 1_000_000.0) * _in_r + (out_tok / 1_000_000.0) * _out_r
+                        record_ai_usage_event(
+                            source='cover_design_spec',
+                            trigger_type='manual',
+                            model=cand_model,
+                            input_tokens=in_tok,
+                            output_tokens=out_tok,
+                            cost_usd=c_est,
+                            status='ok',
+                            detail=f'Cover spec v{version_num}: {title[:100]}',
+                            also_record_daily=True,
+                        )
+                    except Exception:
+                        pass
                     m_json = re.search(r'\{.*\}', cand_text, re.S)
                     if m_json:
                         ai_data = json.loads(m_json.group(0))
@@ -10983,6 +11589,8 @@ def _generate_ai_cover_image_with_gemini(
     from PIL import Image
 
     try:
+        if is_ai_suspended_now(is_manual=True):
+            return None
         epubmeta_cfg = _load_scanner_epubmeta_config()
         gemini_key = epubmeta_cfg.get('gemini_api_key') or os.environ.get('GEMINI_API_KEY') or ''
         if not gemini_key:
@@ -11055,6 +11663,20 @@ def _generate_ai_cover_image_with_gemini(
                     buf = io.BytesIO()
                     im.save(buf, format='JPEG', quality=90, optimize=True)
                     b64_str = base64.b64encode(buf.getvalue()).decode('ascii')
+                    try:
+                        record_ai_usage_event(
+                            source='cover_image_gen',
+                            trigger_type='manual',
+                            model=img_model,
+                            input_tokens=max(len(img_prompt) // 3, 350),
+                            output_tokens=1290,
+                            cost_usd=0.039,
+                            status='ok',
+                            detail=f'Cover image v{version_num}: {clean_title[:100]}',
+                            also_record_daily=True,
+                        )
+                    except Exception:
+                        pass
                     return f'data:image/jpeg;base64,{b64_str}'
     except Exception:
         pass
@@ -11787,6 +12409,13 @@ def generate_ai_description_from_content(
             sys.path.insert(0, cand_dir)
 
     epubmeta_cfg = _load_scanner_epubmeta_config()
+    if is_ai_suspended_now(is_manual=bool(bypass_daily_budget)):
+        st_susp = get_ai_suspend_state()
+        return {
+            'ok': False,
+            'suspended': True,
+            'error': f"Gemini AI is currently suspended ({st_susp.get('mode')}). Resume AI on the AI Usage page.",
+        }
     gemini_key = epubmeta_cfg.get('gemini_api_key') or os.environ.get('GEMINI_API_KEY') or ''
     if not gemini_key:
         return {
@@ -12167,6 +12796,17 @@ def generate_ai_description_from_content(
                                     _in_rate, _out_rate = (0.10, 0.40) if 'lite' in cand_m.lower() else (0.30, 2.50)
                                     cost_est = (in_tok / 1_000_000.0) * _in_rate + (out_tok / 1_000_000.0) * _out_rate
                                     tracker.record_ai_usage(input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost_est)
+                                    record_ai_usage_event(
+                                        source='ai_title_author' if focus_title_author else 'ai_description',
+                                        trigger_type='manual' if bypass_daily_budget else 'auto',
+                                        model=cand_m,
+                                        input_tokens=in_tok,
+                                        output_tokens=out_tok,
+                                        cost_usd=cost_est,
+                                        status='ok',
+                                        detail=f'{phys_path.name[:120]}',
+                                        also_record_daily=False,
+                                    )
                                 except Exception:
                                     pass
                             break
@@ -16163,7 +16803,7 @@ def extract_periodical_toc_for_item(
         toc_entries = list(heuristic_entries)
         extract_method = 'proceedings_toc_parser'
 
-    if use_ai and not has_rich_heuristic_toc and (front_text or toc_images or outline_entries or heuristic_entries):
+    if use_ai and not has_rich_heuristic_toc and not is_ai_suspended_now(is_manual=True) and (front_text or toc_images or outline_entries or heuristic_entries):
         try:
             import sys
             base_dir = Path(getattr(settings, 'BASE_DIR', '.'))
@@ -16187,9 +16827,10 @@ def extract_periodical_toc_for_item(
                 model=gemini_model,
                 state_tracker=tracker,
                 max_daily_cost_usd=max_cost,
+                bypass_daily_budget=True,
             )
             # Clear any stale cooldown file left by the old $0.35 cap when today's spend is well below max_cost
-            if getattr(ai_ext, 'quota_exhausted', False) or not ai_ext.is_available:
+            if not GeminiBookExtractor.is_ai_suspended(is_manual=True) and (getattr(ai_ext, 'quota_exhausted', False) or not ai_ext.is_available):
                 try:
                     import epubmeta.isbn.ai_extractor as _ai_mod
                     usage_now = tracker.get_daily_ai_usage() if hasattr(tracker, 'get_daily_ai_usage') else {}
@@ -16647,6 +17288,12 @@ def run_magazine_toc_batch(
     from epubmeta.state import StateTracker
     from google.genai import types
 
+    if is_ai_suspended_now(is_manual=True):
+        state['running'] = False
+        state['current_item'] = 'Paused: Gemini AI is suspended.'
+        _save_mag_toc_batch_state(state)
+        return state
+
     epubmeta_cfg = _load_scanner_epubmeta_config()
     gemini_key = epubmeta_cfg.get('gemini_api_key') or os.environ.get('GEMINI_API_KEY')
     gemini_model = epubmeta_cfg.get('gemini_model') or os.environ.get('GEMINI_MODEL') or 'gemini-3.5-flash-lite'
@@ -16659,8 +17306,9 @@ def run_magazine_toc_batch(
         state_tracker=tracker,
         max_daily_cost_usd=max_cost,
         batch_mode=True,  # 50% Batch API pricing
+        bypass_daily_budget=True,
     )
-    if getattr(ai_ext, 'quota_exhausted', False) or not ai_ext.is_available:
+    if not GeminiBookExtractor.is_ai_suspended(is_manual=True) and (getattr(ai_ext, 'quota_exhausted', False) or not ai_ext.is_available):
         try:
             import epubmeta.isbn.ai_extractor as _ai_mod
             usage_now = tracker.get_daily_ai_usage() if hasattr(tracker, 'get_daily_ai_usage') else {}
@@ -16678,6 +17326,10 @@ def run_magazine_toc_batch(
         if _MAG_TOC_BATCH_STOP_FILE.exists():
             state['stop_requested'] = True
             state['current_item'] = 'Stopped by user.'
+            break
+        if is_ai_suspended_now(is_manual=True):
+            state['stop_requested'] = True
+            state['current_item'] = 'Paused: Gemini AI was suspended.'
             break
 
         chunk_uuids = candidate_ids[c_start:c_start + chunk_size]
@@ -25668,10 +26320,18 @@ def parse_m4b_atoms_and_cover(filepath: str, include_cover: bool = False) -> Dic
         res['duration_sec'] = float(raw.get('duration_sec') or 0.0)
         res['track_title'] = str(raw.get('©nam') or '').strip()
         album = str(raw.get('©alb') or '').strip()
+        extra_adbl_desc = ''
+        if '|adbl|' in album:
+            adbl_parts = album.split('|adbl|', 1)
+            if len(adbl_parts) == 2 and adbl_parts[1].strip():
+                extra_adbl_desc = adbl_parts[1].strip()
+            album = ''
+        elif re.search(r'https?://|\.(?:mp4|m4b|mp3|aa|aax|aaxc)\b', album, flags=re.I):
+            album = ''
         album_clean = re.sub(r'\s*\((?:Unabridged|Abridged|Audiobook)\)\s*$', '', album, flags=re.I).strip()
         res['book_title'] = album_clean or album
         res['authors'] = str(raw.get('©ART') or raw.get('aART') or '').strip()
-        res['description'] = str(raw.get('ldes') or raw.get('©cmt') or raw.get('desc') or '').strip()
+        res['description'] = str(raw.get('ldes') or raw.get('©cmt') or raw.get('desc') or extra_adbl_desc or '').strip()
         day_s = str(raw.get('©day') or '').strip()
         m_yr = re.search(r'\b(19\d\d|20[0-3]\d)\b', day_s)
         res['pub_year'] = int(m_yr.group(1)) if m_yr else None
@@ -25705,12 +26365,30 @@ def _parse_audiobook_folder_name(folder_name: str) -> Tuple[str, str, str]:
 
     # Check for trailing " - editor" / " - translator"
     clean_name = re.sub(r'\s+-\s+(?:editor|translator|narrator|author)\b', '', clean_name, flags=re.I)
-    parts = [p.strip() for p in clean_name.split('-') if p.strip()]
-    if len(parts) >= 2:
-        last_p = parts[-1]
-        # Verify last part looks like author name(s) and not a subtitle/book number
-        if not re.search(r'\b(?:Book\s+\d+|Part\s+\d+|Vol(?:ume)?\s+\d+|Edition|Novel|Guide|History|Introduction)\b', last_p, re.I):
-            title_part = ': '.join(parts[:-1]).strip()
+    if '-' in clean_name:
+        head_part, last_p = [x.strip() for x in clean_name.rsplit('-', 1)]
+        if head_part and last_p and not re.search(
+            r'\b(?:Book\s+\d+|Part\s+\d+|Vol(?:ume)?\s+\d+|Edition|Novel|Guide|History|Introduction)\b',
+            last_p,
+            re.I,
+        ):
+            # Only convert remaining hyphens into ': ' when they separate major Title-Subtitle/Series clauses,
+            # NOT inside short hyphenated compound words like 'Wake-Up', 'Self-Learning', 'Space-Time', '1-5'
+            sub_clauses = re.split(r'(?<!\bWake)(?<!\bSelf)(?<!\bNon)(?<!\bPre)(?<!\bPost)(?<!\bCo)(?<!\bRe)(?<!\bMulti)(?<!\bCross)(?<!\d)-(?!\d)(?=\s*[A-Z(])', head_part)
+            if len(sub_clauses) >= 2 and all(len(c.strip().split()) >= 2 or idx == 0 for idx, c in enumerate(sub_clauses)):
+                # Double-check first token wasn't a single short hyphenated word like 'Dog-Human' or 'Future-Proof'
+                rebuilt = [sub_clauses[0].strip()]
+                for sc in sub_clauses[1:]:
+                    sc_s = sc.strip()
+                    prev_last_word = rebuilt[-1].split()[-1] if rebuilt[-1].split() else ''
+                    sc_first_word = sc_s.split()[0] if sc_s.split() else ''
+                    if len(prev_last_word) <= 6 and len(sc_first_word) <= 8 and len(rebuilt[-1].split()) == 1 and len(sc_s.split()) <= 2:
+                        rebuilt[-1] = f"{rebuilt[-1]}-{sc_s}"
+                    else:
+                        rebuilt.append(sc_s)
+                title_part = ': '.join(rebuilt).strip()
+            else:
+                title_part = head_part
             return title_part or clean_name, last_p, asin_or_isbn
     return clean_name, 'Unknown Author', asin_or_isbn
 
@@ -25857,7 +26535,25 @@ def inspect_audiobook_directory(
         })
         cum_sec += ch_dur
 
-    final_title = (book_title or fb_title or folder_name).strip()
+    ch_prefix_title = ''
+    if audio_files:
+        m_pref = re.match(r'^(.+?)\s+-\s+\d{2,4}\s+-\s+', audio_files[0].stem)
+        if m_pref:
+            ch_prefix_title = m_pref.group(1).replace('_', ': ').strip()
+    # Detect if M4B ©alb stored the Series Name instead of the Book Title (e.g. folder 'Mustard Seed-Yellow Crocus, Book 2-Laila Ibrahim' where ©alb='Yellow Crocus')
+    if book_title and '-' in folder_name:
+        raw_clauses = [c.strip() for c in folder_name.rsplit('-', 1)[0].split('-') if c.strip()]
+        if len(raw_clauses) >= 2:
+            first_cl = raw_clauses[0].replace('_', ': ').strip()
+            later_joined = ' '.join(raw_clauses[1:]).lower()
+            if (
+                first_cl
+                and _norm_lookup_str(book_title) != _norm_lookup_str(first_cl)
+                and _norm_lookup_str(book_title) in _norm_lookup_str(later_joined)
+                and re.search(r'\b(?:book|vol|part)\s*\d+\b', later_joined, re.I)
+            ):
+                book_title = first_cl
+    final_title = (book_title or ch_prefix_title or fb_title or folder_name).strip()
     final_authors = format_normalized_authors_str(authors or fb_authors) or (authors or fb_authors or 'Unknown Author')
     norm_dir = str(phys_dir).replace('\\', '/')
     if norm_dir.startswith('/volume1/common/Media/Audiobooks/'):
@@ -26397,10 +27093,31 @@ def sync_nas_audiobooks_to_bookdb(audiobooks_root: str = '/audiobooks', force_re
         return {'ok': False, 'error': f'Audiobooks root not found: {audiobooks_root}'}
 
     _ensure_periodical_toc_table()
-    existing_locs = {
-        fl.file_path: fl
-        for fl in FileLocation.objects.select_related('catalog_item').filter(file_path__startswith='/audiobooks/')
-    }
+    existing_locs: Dict[str, Any] = {}
+    dup_locs_to_prune = []
+    for fl in FileLocation.objects.select_related('catalog_item').filter(file_path__startswith='/audiobooks/').order_by('id'):
+        if fl.file_path not in existing_locs:
+            existing_locs[fl.file_path] = fl
+        else:
+            prev_fl = existing_locs[fl.file_path]
+            prev_it = prev_fl.catalog_item
+            cur_it = fl.catalog_item
+            # Keep whichever CatalogItem has cleaner metadata (non-Unknown author & cover)
+            prev_good = bool(prev_it and prev_it.cover_thumbnail and (prev_it.authors or '') not in ('', 'Unknown', 'Unknown Author'))
+            cur_good = bool(cur_it and cur_it.cover_thumbnail and (cur_it.authors or '') not in ('', 'Unknown', 'Unknown Author'))
+            if cur_good and not prev_good:
+                dup_locs_to_prune.append(prev_fl)
+                existing_locs[fl.file_path] = fl
+            else:
+                dup_locs_to_prune.append(fl)
+    for dfl in dup_locs_to_prune:
+        try:
+            dcid = dfl.catalog_item_id
+            dfl.delete()
+            if dcid and not FileLocation.objects.filter(catalog_item_id=dcid).exists():
+                CatalogItem.objects.filter(id=dcid, item_type='AUDIOBOOK').delete()
+        except Exception:
+            pass
 
     dirs = sorted([d for d in os.listdir(str(root_p)) if os.path.isdir(os.path.join(str(root_p), d))])
     created_cnt = 0
@@ -26411,9 +27128,22 @@ def sync_nas_audiobooks_to_bookdb(audiobooks_root: str = '/audiobooks', force_re
     for d_name in dirs:
         norm_dir_path = f"/audiobooks/{d_name}"
         fl_existing = existing_locs.get(norm_dir_path)
-        if fl_existing and not force_refresh and fl_existing.catalog_item and fl_existing.catalog_item.cover_thumbnail:
-            skipped_cnt += 1
-            continue
+        if fl_existing and not force_refresh and fl_existing.catalog_item:
+            ex_it = fl_existing.catalog_item
+            ex_t = (ex_it.title or '').strip()
+            ex_a = (ex_it.authors or '').strip()
+            needs_repair = (
+                not ex_it.cover_thumbnail
+                or ex_it.item_type != 'AUDIOBOOK'
+                or ex_a.lower() in ('', 'unknown', 'unknown author')
+                or ex_t == d_name
+                or '|adbl|' in ex_t.lower()
+                or 'http://' in ex_t.lower()
+                or 'https://' in ex_t.lower()
+            )
+            if not needs_repair:
+                skipped_cnt += 1
+                continue
 
         info = inspect_audiobook_directory(
             os.path.join(str(root_p), d_name),
@@ -26736,34 +27466,49 @@ def reconcile_ku_borrowed_with_mylibrary() -> Dict[str, Any]:
     audio_by_base: Dict[str, List[Tuple[str, set, str]]] = {}
 
     audio_file_item_ids: set = set()
+    audio_folders_by_cid: Dict[str, List[str]] = {}
     try:
-        for pk in (
+        for pk, fname, fpath in (
             FileLocation.objects.filter(file_path__startswith='/audiobooks/')
-            .values_list('catalog_item_id', flat=True)
-            .distinct()
+            .values_list('catalog_item_id', 'file_name', 'file_path')
         ):
-            audio_file_item_ids.add(str(pk))
+            cid_s = str(pk)
+            audio_file_item_ids.add(cid_s)
+            folder_lbl = (fname or os.path.basename(fpath or '')).strip()
+            if folder_lbl:
+                audio_folders_by_cid.setdefault(cid_s, []).append(folder_lbl)
     except Exception:
         pass
+
+    def _index_audio_candidate(cid: str, cand_title: str, cand_authors: str, cand_codes: Tuple[Any, ...] = ()) -> None:
+        t_norm = _norm_lookup_str(cand_title or '')
+        a_surnames = _ku_author_surnames(cand_authors or '')
+        entry = (cid, a_surnames, cand_title or '')
+        for code in cand_codes:
+            c_up = str(code or '').strip().upper()
+            if c_up and len(c_up) == 10 and c_up.startswith('B') and c_up not in audio_by_asin:
+                audio_by_asin[c_up] = cid
+        if t_norm and len(t_norm) >= 3:
+            audio_by_norm.setdefault(t_norm, []).append(entry)
+        for alt_t in _ku_alt_norm_titles(cand_title or ''):
+            if len(alt_t) >= 3:
+                audio_by_base.setdefault(alt_t, []).append(entry)
 
     audio_qs = CatalogItem.objects.filter(
         Q(item_type__in=['AUDIOBOOK', 'AUDIBLE']) | Q(id__in=list(audio_file_item_ids))
     ).values_list('id', 'title', 'authors', 'asin', 'isbn')
     for pk, title, authors, asin, isbn in audio_qs:
         cid = str(pk)
-        t_norm = _norm_lookup_str(title or '')
-        t_base = _ku_base_norm_title(title or '')
-        a_surnames = _ku_author_surnames(authors or '')
-        entry = (cid, a_surnames, title or '')
-        for code in (asin, isbn):
-            c_up = str(code or '').strip().upper()
-            if c_up and len(c_up) == 10 and c_up.startswith('B') and c_up not in audio_by_asin:
-                audio_by_asin[c_up] = cid
-        if t_norm and len(t_norm) >= 3:
-            audio_by_norm.setdefault(t_norm, []).append(entry)
-        for alt_t in _ku_alt_norm_titles(title or ''):
-            if len(alt_t) >= 3:
-                audio_by_base.setdefault(alt_t, []).append(entry)
+        _index_audio_candidate(cid, title or '', authors or '', (asin, isbn))
+        # Also index parsed /audiobooks/<Folder Name> title + author so corrupted M4B tags or raw folder names still match 100%!
+        for folder_lbl in audio_folders_by_cid.get(cid, []):
+            fb_t, fb_a, fb_code = _parse_audiobook_folder_name(folder_lbl)
+            merged_auth = fb_a if (fb_a and fb_a != 'Unknown Author') else (authors or '')
+            _index_audio_candidate(cid, fb_t, merged_auth, (fb_code,))
+            if '-' in folder_lbl:
+                raw_head = re.sub(r':\s+s\b', "'s", folder_lbl.rsplit('-', 1)[0].replace('_', ': ')).strip()
+                if raw_head and raw_head != fb_t:
+                    _index_audio_candidate(cid, raw_head, merged_auth, ())
 
     # 2. Index ONLY matching Books via fast indexed PostgreSQL queries (never scan 1M+ rows in Python!)
     book_by_asin: Dict[str, str] = {}
@@ -27271,6 +28016,367 @@ def format_ku_history_semicolon_csv(items: List[Dict[str, Any]]) -> str:
             'Yes' if it.get('in_mylibrary_audiobook') else 'No',
         ]))
     return '\n'.join(lines) + '\n'
+
+
+# ---------------------------------------------------------------------------
+# Audiobook Catalog Server Engine: Tag Bookshelves, Custom Tags & Synopsis Helpers
+# ---------------------------------------------------------------------------
+_AUDIOBOOK_TAGS_TABLE_READY = False
+_AUDIOBOOK_CATALOG_CACHE: Dict[str, Any] = {'expires_at': 0.0, 'data': None}
+
+_AUDIOBOOK_TOPIC_RULES: List[Tuple[str, re.Pattern]] = [
+    ('AI & Machine Learning', re.compile(r'\b(artificial intelligence|machine learning|deep learning|llm|chatgpt|claude|openai|grok|neural net|generative ai|prompt engineering|ai tips|data science)\b', re.I)),
+    ('Programming & Tech', re.compile(r'\b(programming|software|developer|python|java|javascript|rust|golang|devops|kubernetes|docker|cloud|cybersecurity|hacker|algorithm|data engineer|database|sql|linux|computer|tech)\b', re.I)),
+    ('Science Fiction', re.compile(r'\b(sci-fi|science fiction|space opera|starship|galaxy|alien|mars|time travel|cyberpunk|dystopian|post-apocalyptic|interstellar|colony|robot|android|alternate history|multiverse|quantum leap)\b', re.I)),
+    ('Fantasy', re.compile(r'\b(fantasy|dragon|magic|wizard|sorcerer|kingdom|realm|elf|elves|sword|quest|epic fantasy|litrpg|dungeon|mage|demon|vampire|werewolf|mythology|fae)\b', re.I)),
+    ('Mystery & Thriller', re.compile(r'\b(mystery|thriller|detective|murder|crime|suspense|espionage|spy|assassin|conspiracy|fbi|cia|investigator|cold case|whodunit|serial killer|missing person)\b', re.I)),
+    ('History', re.compile(r'\b(history|historical|civil war|world war|wwii|ww2|roman empire|ancient|medieval|century|revolution|empire|dynasty|battlefield|colonial|renaissance|vikings|cold war)\b', re.I)),
+    ('Science & Space', re.compile(r'\b(physics|astronomy|cosmos|universe|biology|evolution|neuroscience|chemistry|genetics|geology|climate|astronaut|nasa|black hole|quantum|mathematics|scientific|planet)\b', re.I)),
+    ('Business & Finance', re.compile(r'\b(business|leadership|management|startup|entrepreneur|investing|finance|wealth|economics|economy|marketing|strategy|negotiation|wall street|capitalism|stock market|career)\b', re.I)),
+    ('Self-Help & Productivity', re.compile(r'\b(habit|productivity|mindfulness|self-help|self-improvement|success|discipline|focus|confidence|leadership|communication|decision|thinking|minimalism|stoicism|atomic|goal)\b', re.I)),
+    ('Psychology & Philosophy', re.compile(r'\b(psychology|philosophy|cognitive|brain|behavior|behaviour|emotion|trauma|therapy|consciousness|ethics|stoic|epistemology|mental|mindset|biases)\b', re.I)),
+    ('Biography & Memoir', re.compile(r'\b(biography|memoir|autobiography|life of|my story|personal story|portrait of|diaries|letters of|growing up|recollections)\b', re.I)),
+    ('Politics & Current Affairs', re.compile(r'\b(politics|political|democracy|president|election|government|geopolitics|foreign policy|constitution|supreme court|congress|diplomacy|society|journalism)\b', re.I)),
+    ('Health & Medicine', re.compile(r'\b(health|medicine|medical|nutrition|gut|sleep|longevity|fitness|disease|doctor|wellness|diet|anatomy|immune|aging|cancer)\b', re.I)),
+    ('True Crime & Law', re.compile(r'\b(true crime|forensic|trial|courtroom|prison|mafia|cartel|heist|scam|fraud|murderer|law enforcement|justice system)\b', re.I)),
+    ('Humor & Trivia', re.compile(r'\b(humor|comedy|funny|hilarious|satire|trivia|weird facts|disturbing facts|fascinating|jokes|parody|absurd|dumb birds)\b', re.I)),
+    ('Languages & Reference', re.compile(r'\b(chinese|spanish|french|german|japanese|italian|vocabulary|grammar|language learning|words in context|dictionary|beginner.s guide|complete guide|handbook)\b', re.I)),
+]
+
+
+def _ensure_audiobook_tags_table() -> None:
+    global _AUDIOBOOK_TAGS_TABLE_READY
+    if _AUDIOBOOK_TAGS_TABLE_READY:
+        return
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalog_audiobook_tags (
+                    catalog_item_id VARCHAR(64) NOT NULL,
+                    tag VARCHAR(80) NOT NULL,
+                    source VARCHAR(16) NOT NULL DEFAULT 'user',
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (catalog_item_id, tag)
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_audiobook_tags_tag ON catalog_audiobook_tags (tag)")
+        _AUDIOBOOK_TAGS_TABLE_READY = True
+    except Exception:
+        pass
+
+
+def invalidate_audiobook_catalog_cache() -> None:
+    _AUDIOBOOK_CATALOG_CACHE['expires_at'] = 0.0
+
+
+def _strip_audiobook_desc_header(desc: str) -> str:
+    raw = str(desc or '').strip()
+    if not raw:
+        return ''
+    # Remove leading "🎧 Audiobook — ..." metadata line and trailing "Table of Contents:" block
+    lines = raw.splitlines()
+    if lines and ('🎧' in lines[0] or lines[0].lower().startswith('audiobook —')):
+        lines = lines[1:]
+    cleaned = '\n'.join(lines).strip()
+    toc_idx = cleaned.find('Table of Contents:')
+    if toc_idx > 0:
+        cleaned = cleaned[:toc_idx].strip()
+    return re.sub(r'\s+', ' ', cleaned).strip()
+
+
+def derive_audiobook_tags(title: str, description: str, publisher: str = '', custom_tags: Optional[List[str]] = None) -> List[str]:
+    """Combine user-assigned tags with clean deterministic genre/topic shelves for an audiobook."""
+    out: List[str] = []
+    seen: set = set()
+
+    def _add(t: str) -> None:
+        clean = str(t or '').strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            out.append(clean)
+
+    for ct in (custom_tags or []):
+        _add(ct)
+
+    if publisher and 'audible originals' in publisher.lower():
+        _add('Audible Originals')
+
+    haystack = f"{title or ''} {_strip_audiobook_desc_header(description)[:900]}"
+    for tag_name, pattern in _AUDIOBOOK_TOPIC_RULES:
+        if pattern.search(haystack):
+            _add(tag_name)
+            if len(out) >= 5:
+                break
+
+    if not out or (len(out) == 1 and out[0] == 'Audible Originals'):
+        _add('Fiction & Literature')
+
+    return out[:6]
+
+
+def get_all_audiobook_custom_tags_map() -> Dict[str, List[str]]:
+    _ensure_audiobook_tags_table()
+    result: Dict[str, List[str]] = {}
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute("SELECT catalog_item_id, tag FROM catalog_audiobook_tags ORDER BY created_at DESC")
+            for cid, tag in cur.fetchall():
+                result.setdefault(str(cid), []).append(str(tag))
+    except Exception:
+        pass
+    return result
+
+
+def set_audiobook_custom_tag(item_id: Any, tag: str, remove: bool = False) -> Dict[str, Any]:
+    _ensure_audiobook_tags_table()
+    cid = str(item_id or '').strip()
+    clean_tag = re.sub(r'\s+', ' ', str(tag or '')).strip()[:80]
+    if not cid or not clean_tag:
+        return {'ok': False, 'error': 'item_id and tag are required'}
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            if remove:
+                cur.execute(
+                    "DELETE FROM catalog_audiobook_tags WHERE catalog_item_id = %s AND LOWER(tag) = LOWER(%s)",
+                    [cid, clean_tag],
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO catalog_audiobook_tags (catalog_item_id, tag, source)
+                    VALUES (%s, %s, 'user')
+                    ON CONFLICT (catalog_item_id, tag) DO NOTHING
+                    """,
+                    [cid, clean_tag],
+                )
+        invalidate_audiobook_catalog_cache()
+        item = resolve_catalog_item_by_id_or_fallback(cid)
+        custom_map = get_all_audiobook_custom_tags_map()
+        tags_now = derive_audiobook_tags(
+            item.title if item else '',
+            item.description if item else '',
+            item.publisher if item else '',
+            custom_map.get(cid, []),
+        )
+        return {'ok': True, 'item_id': cid, 'tags': tags_now}
+    except Exception as err:
+        return {'ok': False, 'error': str(err)}
+
+
+def get_audiobook_catalog_index(force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    Fast, cached (~120s) audiobook catalog index with deferred cover_thumbnail so
+    Search, Interesting, New Additions, and Tag Bookshelves return in milliseconds!
+    """
+    now_m = time.monotonic()
+    if not force_refresh and _AUDIOBOOK_CATALOG_CACHE['data'] is not None and now_m < _AUDIOBOOK_CATALOG_CACHE['expires_at']:
+        return _AUDIOBOOK_CATALOG_CACHE['data']
+
+    qs = (
+        CatalogItem.objects.filter(item_type='AUDIOBOOK')
+        .defer('cover_thumbnail')
+        .prefetch_related('files')
+        .order_by('title')
+    )
+    items_all = list(qs[:5000])
+    bm_map = get_all_audiobook_bookmarks_map()
+    custom_tags_map = get_all_audiobook_custom_tags_map()
+    interesting_ids_list = get_interesting_item_ids()
+    interesting_rank = {iid: idx for idx, iid in enumerate(interesting_ids_list)}
+
+    tag_counts: Dict[str, int] = {}
+    author_counts: Dict[str, int] = {}
+    publisher_counts: Dict[str, int] = {}
+    rows: List[Dict[str, Any]] = []
+
+    now_ts = time.time()
+    cutoff_7d = now_ts - 7 * 86400
+    cutoff_30d = now_ts - 30 * 86400
+    new_7d_count = 0
+    new_30d_count = 0
+    interesting_count = 0
+
+    for it in items_all:
+        cid = str(it.id)
+        f_list = list(it.files.all())
+        fp = ''
+        added_dt = None
+        for fl in f_list:
+            if str(fl.file_path or '').startswith('/audiobooks/') and not fp:
+                fp = str(fl.file_path)
+            cand_dt = fl.last_added_at or fl.file_modified_at or fl.file_created_at
+            if cand_dt and (added_dt is None or cand_dt > added_dt):
+                added_dt = cand_dt
+        if not fp and f_list:
+            fp = str(f_list[0].file_path or '')
+        if added_dt is None:
+            added_dt = it.created_at
+
+        added_epoch = added_dt.timestamp() if added_dt else 0.0
+        added_date = added_dt.strftime('%Y-%m-%d') if added_dt else ''
+        if added_epoch >= cutoff_7d:
+            new_7d_count += 1
+        if added_epoch >= cutoff_30d:
+            new_30d_count += 1
+
+        wkey = compute_audiobook_webdav_key(title=it.title or '', file_path=fp, item_id=it.id)
+        bm = bm_map.get(cid) or bm_map.get(f"key:{wkey}") or {}
+        is_int = cid in interesting_rank
+        if is_int:
+            interesting_count += 1
+
+        desc_clean = _strip_audiobook_desc_header(it.description or '')
+        tags = derive_audiobook_tags(it.title or '', it.description or '', it.publisher or '', custom_tags_map.get(cid))
+        for tg in tags:
+            tag_counts[tg] = tag_counts.get(tg, 0) + 1
+
+        auth_str = (it.authors or '').strip()
+        if auth_str and auth_str.lower() not in ('unknown', 'unknown author'):
+            for single_a in [a.strip() for a in auth_str.split(',') if a.strip()][:2]:
+                if len(single_a) >= 3:
+                    author_counts[single_a] = author_counts.get(single_a, 0) + 1
+
+        pub_str = (it.publisher or '').strip()
+        if pub_str and pub_str.lower() not in ('audible / audiobook', 'unknown'):
+            publisher_counts[pub_str] = publisher_counts.get(pub_str, 0) + 1
+
+        rows.append({
+            'item_id': cid,
+            'title': it.title or '',
+            'authors': auth_str,
+            'publisher': pub_str,
+            'asin': it.asin or '',
+            'isbn': it.isbn or '',
+            'pub_year': it.pub_date.year if it.pub_date else None,
+            'cover_url': f"/mylibrary/opds/cover/{cid}.jpg",
+            'dir_path': fp,
+            'webdav_key': wkey,
+            'bookmark_state': bm,
+            'progress_pct': float(bm.get('progress_pct') or 0.0),
+            'updated_epoch': float(bm.get('updated_epoch') or 0.0),
+            'created_epoch': it.created_at.timestamp() if it.created_at else 0.0,
+            'added_epoch': added_epoch,
+            'added_date': added_date,
+            'is_interesting': is_int,
+            'interesting_rank': interesting_rank.get(cid, 999999),
+            'tags': tags,
+            'description_snippet': desc_clean[:280],
+            '_search_blob': f"{it.title or ''} {auth_str} {pub_str} {it.asin or ''} {it.isbn or ''} {' '.join(tags)} {desc_clean[:500]}".lower(),
+        })
+
+    tag_shelves = [
+        {'name': k, 'count': v}
+        for k, v in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    ]
+    top_authors = [
+        {'name': k, 'count': v}
+        for k, v in sorted(author_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))[:30]
+    ]
+    top_publishers = [
+        {'name': k, 'count': v}
+        for k, v in sorted(publisher_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))[:20]
+    ]
+
+    payload = {
+        'rows': rows,
+        'shelves': {
+            'total_audiobooks': len(rows),
+            'interesting_count': interesting_count,
+            'new_7d_count': new_7d_count,
+            'new_30d_count': new_30d_count,
+            'tag_shelves': tag_shelves,
+            'top_authors': top_authors,
+            'top_publishers': top_publishers,
+        },
+    }
+    _AUDIOBOOK_CATALOG_CACHE['data'] = payload
+    _AUDIOBOOK_CATALOG_CACHE['expires_at'] = now_m + 120.0
+    return payload
+
+
+def filter_audiobook_rows_by_query(rows: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+    """
+    Catalog-server search parser for audiobooks supporting:
+      - Plain multi-word AND terms across title, authors, publisher, tags, ASIN/ISBN, and synopsis
+      - Quoted phrases: "time travel"
+      - Field prefixes: title:/t:, author:/a:, pub:/publisher:, tag:/subject:, desc:/synopsis:, asin:, isbn:, year:
+      - Negation: -term or -tag:Fantasy
+    """
+    q_raw = str(query or '').strip()
+    if not q_raw:
+        return list(rows)
+
+    tokens = re.findall(r'-?(?:[a-zA-Z]+:)?(?:"[^"]+"|\S+)', q_raw)
+    if not tokens:
+        return list(rows)
+
+    parsed: List[Tuple[bool, str, str]] = []
+    for tok in tokens:
+        neg = tok.startswith('-')
+        body = tok[1:] if neg else tok
+        field = 'all'
+        if ':' in body and not body.startswith('"'):
+            cand_f, rest = body.split(':', 1)
+            fl = cand_f.lower()
+            if fl in ('title', 't'):
+                field, body = 'title', rest
+            elif fl in ('author', 'a'):
+                field, body = 'author', rest
+            elif fl in ('pub', 'publisher'):
+                field, body = 'publisher', rest
+            elif fl in ('tag', 'tags', 'subject', 'genre', 'shelf'):
+                field, body = 'tag', rest
+            elif fl in ('desc', 'description', 'synopsis', 'summary'):
+                field, body = 'desc', rest
+            elif fl in ('asin', 'isbn', 'year'):
+                field, body = fl, rest
+        val = body.strip().strip('"').strip().lower()
+        if val:
+            parsed.append((neg, field, val))
+
+    if not parsed:
+        return list(rows)
+
+    matched: List[Dict[str, Any]] = []
+    for row in rows:
+        ok = True
+        for neg, field, val in parsed:
+            if field == 'title':
+                hit = val in row['title'].lower()
+            elif field == 'author':
+                hit = val in row['authors'].lower()
+            elif field == 'publisher':
+                hit = val in row['publisher'].lower()
+            elif field == 'tag':
+                hit = any(val in tg.lower() for tg in row['tags'])
+            elif field == 'desc':
+                hit = val in row['description_snippet'].lower()
+            elif field == 'asin':
+                hit = val in row['asin'].lower()
+            elif field == 'isbn':
+                hit = val in row['isbn'].lower()
+            elif field == 'year':
+                hit = str(row.get('pub_year') or '') == val
+            else:
+                hit = val in row['_search_blob']
+
+            if neg:
+                if hit:
+                    ok = False
+                    break
+            else:
+                if not hit:
+                    ok = False
+                    break
+        if ok:
+            matched.append(row)
+    return matched
+
 
 
 
