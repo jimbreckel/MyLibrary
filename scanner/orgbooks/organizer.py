@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 BOOK_EXTENSIONS = {
-    '.epub', '.pdf', '.mobi', '.azw3', '.cbz', '.cbr',
+    '.epub', '.pdf', '.mobi', '.azw', '.azw3', '.prc', '.pdb', '.cbz', '.cbr',
     '.djvu', '.fb2', '.txt', '.rtf', '.chm', '.doc', '.docx',
 }
 
@@ -233,6 +233,37 @@ def extract_book_metadata_for_routing(file_path: Path) -> Dict[str, Any]:
                 pix = page.get_pixmap(dpi=130)
                 cover_data_uri = _make_jpeg_data_uri(pix.tobytes('jpeg'))
             doc.close()
+        except Exception:
+            pass
+
+    elif ext in ('.mobi', '.azw', '.azw3', '.prc', '.pdb'):
+        try:
+            from epubmeta.readers.mobi import MobiReader
+            mreader = MobiReader(file_path)
+            mmeta = mreader.read_metadata()
+            if mmeta.title:
+                emb_title = _clean_str(mmeta.title)
+            if mmeta.authors:
+                emb_authors = [_clean_str(a) for a in mmeta.authors if _clean_str(a)]
+            if mmeta.subjects:
+                for raw_s in mmeta.subjects:
+                    for part in re.split(r'[;,/]+', str(raw_s or '')):
+                        c_s = _clean_str(part)
+                        if c_s and c_s not in emb_subjects:
+                            emb_subjects.append(c_s)
+            if mmeta.publisher:
+                emb_publisher = _clean_str(mmeta.publisher)
+            if mmeta.published_date:
+                emb_pub_date = _parse_date_str(str(mmeta.published_date))
+            if mmeta.isbn13 or mmeta.isbn10:
+                emb_isbn = _clean_str(mmeta.isbn13 or mmeta.isbn10)
+            if mmeta.asin:
+                emb_asin = _clean_str(mmeta.asin).upper()
+            if mmeta.description:
+                emb_desc = re.sub(r'<[^>]+>', ' ', str(mmeta.description)).strip()
+            cov_bytes = mreader.extract_cover_bytes()
+            if cov_bytes:
+                cover_data_uri = _make_jpeg_data_uri(cov_bytes)
         except Exception:
             pass
 

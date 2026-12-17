@@ -735,7 +735,7 @@ class StateTracker:
         return migrated_proc, migrated_cache
 
     def get_daily_ai_usage(self, usage_date: Optional[str] = None) -> Dict[str, Any]:
-        """Return today's cumulative Gemini AI usage and estimated USD cost from SQLite."""
+        """Return today's cumulative Gemini AI usage and estimated USD cost (splitting automated vs manual)."""
         day_str = usage_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         try:
             with self._get_connection() as conn:
@@ -744,7 +744,16 @@ class StateTracker:
                     (day_str,),
                 ).fetchone()
                 if row:
-                    return dict(row)
+                    d = dict(row)
+                    tot_cost = float(d.get("estimated_cost_usd") or 0.0)
+                    man_cost = float(d.get("manual_cost_usd") or 0.0)
+                    tot_reqs = int(d.get("requests_count") or 0)
+                    man_reqs = int(d.get("manual_requests") or 0)
+                    d["manual_cost_usd"] = man_cost
+                    d["manual_requests"] = man_reqs
+                    d["auto_cost_usd"] = round(max(0.0, tot_cost - man_cost), 6)
+                    d["auto_requests"] = max(0, tot_reqs - man_reqs)
+                    return d
         except Exception as e:
             logger.debug("Error reading ai_usage_daily: %s", e)
         return {
@@ -753,6 +762,10 @@ class StateTracker:
             "input_tokens": 0,
             "output_tokens": 0,
             "estimated_cost_usd": 0.0,
+            "manual_requests": 0,
+            "manual_cost_usd": 0.0,
+            "auto_requests": 0,
+            "auto_cost_usd": 0.0,
         }
 
     def record_ai_usage(
@@ -762,29 +775,62 @@ class StateTracker:
         cost_usd: float,
         usage_date: Optional[str] = None,
         requests_increment: int = 1,
+        is_manual: bool = False,
     ) -> Dict[str, Any]:
-        """Atomically record a Gemini AI request's token usage and estimated USD cost for today."""
+        """Atomically record a Gemini AI request's token usage and estimated USD cost (separating manual from automated cap)."""
         day_str = usage_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         now_iso = datetime.now(timezone.utc).isoformat()
         inc = max(1, int(requests_increment))
+        man_inc = inc if is_manual else 0
+        man_cost = float(cost_usd) if is_manual else 0.0
         try:
             with self._get_connection() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO ai_usage_daily (
-                        usage_date, requests_count, input_tokens, output_tokens, estimated_cost_usd, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(usage_date) DO UPDATE SET
-                        requests_count = ai_usage_daily.requests_count + excluded.requests_count,
-                        input_tokens = ai_usage_daily.input_tokens + excluded.input_tokens,
-                        output_tokens = ai_usage_daily.output_tokens + excluded.output_tokens,
-                        estimated_cost_usd = ROUND(ai_usage_daily.estimated_cost_usd + excluded.estimated_cost_usd, 6),
-                        updated_at = excluded.updated_at
-                    """,
-                    (day_str, inc, int(input_tokens), int(output_tokens), float(cost_usd), now_iso),
-                )
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO ai_usage_daily (
+                            usage_date, requests_count, input_tokens, output_tokens,
+                            estimated_cost_usd, manual_requests, manual_cost_usd, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(usage_date) DO UPDATE SET
+                            requests_count = ai_usage_daily.requests_count + excluded.requests_count,
+                            input_tokens = ai_usage_daily.input_tokens + excluded.input_tokens,
+                            output_tokens = ai_usage_daily.output_tokens + excluded.output_tokens,
+                            estimated_cost_usd = ROUND(ai_usage_daily.estimated_cost_usd + excluded.estimated_cost_usd, 6),
+                            manual_requests = COALESCE(ai_usage_daily.manual_requests, 0) + excluded.manual_requests,
+                            manual_cost_usd = ROUND(COALESCE(ai_usage_daily.manual_cost_usd, 0.0) + excluded.manual_cost_usd, 6),
+                            updated_at = excluded.updated_at
+                        """,
+                        (day_str, inc, int(input_tokens), int(output_tokens), float(cost_usd), man_inc, man_cost, now_iso),
+                    )
+                except Exception:
+                    for col_sql in (
+                        "ALTER TABLE ai_usage_daily ADD COLUMN manual_requests INTEGER DEFAULT 0",
+                        "ALTER TABLE ai_usage_daily ADD COLUMN manual_cost_usd REAL DEFAULT 0.0",
+                    ):
+                        try:
+                            conn.execute(col_sql)
+                        except Exception:
+                            pass
+                    conn.execute(
+                        """
+                        INSERT INTO ai_usage_daily (
+                            usage_date, requests_count, input_tokens, output_tokens,
+                            estimated_cost_usd, manual_requests, manual_cost_usd, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(usage_date) DO UPDATE SET
+                            requests_count = ai_usage_daily.requests_count + excluded.requests_count,
+                            input_tokens = ai_usage_daily.input_tokens + excluded.input_tokens,
+                            output_tokens = ai_usage_daily.output_tokens + excluded.output_tokens,
+                            estimated_cost_usd = ROUND(ai_usage_daily.estimated_cost_usd + excluded.estimated_cost_usd, 6),
+                            manual_requests = COALESCE(ai_usage_daily.manual_requests, 0) + excluded.manual_requests,
+                            manual_cost_usd = ROUND(COALESCE(ai_usage_daily.manual_cost_usd, 0.0) + excluded.manual_cost_usd, 6),
+                            updated_at = excluded.updated_at
+                        """,
+                        (day_str, inc, int(input_tokens), int(output_tokens), float(cost_usd), man_inc, man_cost, now_iso),
+                    )
         except Exception as e:
-            logger.warning("Failed to record AI usage in SQLite: %s", e)
+            logger.warning("Failed to record AI usage: %s", e)
         return self.get_daily_ai_usage(day_str)
 
     def queue_ai_batch_item(

@@ -1,0 +1,171 @@
+<!-- Unified App-Wide Help, Search, CLI, REST API & MCP Modal -->
+<div id="app-help-modal"
+    class="app-help-modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="app-help-modal-title"
+    onclick="if(event.target === this) window.closeAppHelpModal();"
+    style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.82); backdrop-filter:blur(6px); z-index:10050; align-items:center; justify-content:center; padding:1.25rem;">
+    <div
+        style="background:#0f172a; border:1px solid rgba(255,255,255,0.16); border-radius:14px; max-width:980px; max-height:90vh; overflow-y:auto; width:100%; padding:1.5rem; color:#f8fafc; box-shadow:0 24px 60px rgba(0,0,0,0.72);">
+        <div
+            style="display:flex; justify-content:space-between; align-items:center; gap:1rem; border-bottom:1px solid rgba(255,255,255,0.1); padding-bottom:0.85rem; margin-bottom:1rem; flex-wrap:wrap;">
+            <div>
+                <h2 id="app-help-modal-title" style="margin:0; font-size:1.18rem; color:#f8fafc;">
+                    <i class="fa-solid fa-circle-question" style="color:#f472b6;"></i>
+                    MyLibrary Reference — Search, Dashboards, Chrome Extension, CLI, API &amp; MCP
+                </h2>
+                <div style="font-size:0.78rem; color:#94a3b8; margin-top:0.2rem;">
+                    Single-source PostgreSQL (<code>BookDB</code>) catalog &amp; enrichment pipeline • Press <kbd style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:4px; padding:0.05rem 0.35rem; font-size:0.72rem;">Esc</kbd> to close
+                </div>
+            </div>
+            <button type="button" id="app-help-modal-close-btn" onclick="window.closeAppHelpModal();"
+                aria-label="Close help modal"
+                style="background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.35); border-radius:8px; padding:0.4rem 0.8rem; cursor:pointer; font-weight:600;">
+                <i class="fa-solid fa-xmark"></i> Close
+            </button>
+        </div>
+
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:0.85rem; font-size:0.83rem; line-height:1.55;">
+            <!-- 1. Dashboards, Shelves & Architecture -->
+            <div
+                style="grid-column:1 / -1; background:rgba(30,41,59,0.68); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:0.85rem 1rem;">
+                <strong style="color:#38bdf8; text-transform:uppercase; font-size:0.73rem; letter-spacing:0.04em; display:block; margin-bottom:0.35rem;">
+                    1. Dashboards, Virtual Bookshelves &amp; PostgreSQL Architecture
+                </strong>
+                • <strong>5 Unified Dashboards:</strong>
+                <a href="{% url 'catalog:dashboard' %}" style="color:#7dd3fc;">Catalog Search</a> (<code>/mylibrary/</code>) •
+                <a href="{% url 'catalog:duplicates_dashboard' %}" style="color:#7dd3fc;">Enriched Duplicates</a> (<code>/mylibrary/duplicates/</code>) •
+                <a href="{% url 'catalog:unenriched_status' %}" style="color:#7dd3fc;">Unenriched Waterfall &amp; ETA</a> (<code>/mylibrary/unenrichedstatus/</code>) •
+                <a href="{% url 'catalog:status_dashboard' %}" style="color:#7dd3fc;">Pipeline Status</a> (<code>/mylibrary/status/</code>) •
+                <a href="{% url 'catalog:ai_usage_dashboard' %}" style="color:#7dd3fc;">Gemini AI Usage &amp; Cap</a> (<code>/mylibrary/ai-usage/</code>) •
+                <a href="{% url 'catalog:backup_activity_dashboard' %}" style="color:#7dd3fc;">NAS Backup Activity</a> (<code>/mylibrary/backups/</code>).<br>
+                • <strong>Virtual Bookshelves:</strong> Browse <em>Interesting Books</em>, <em>Bad Metadata</em>, <em>Bookmarked &amp; Reading</em> (<code>100% Read</code>, <code>Unread &lt;100%</code>, <code>Reading 1–99%</code>), <em>Highlights &amp; Notes (.an)</em>, <em>Enriched Books</em>, <em>Missing / Text Cover</em>, <em>Needs Enriching</em>, <em>In Review</em> &amp; <em>No Match</em> (with <strong>⇄ Check &amp; Fix Switched</strong> and <strong>✨ Batch AI Expand &amp; Synopsis</strong>), <em>Quarantined</em>, <em>Audiobooks</em>, <em>Removed Protection (nodrm)</em>, <em>Packt Books</em>, <em>Moved to toMags</em>, <em>Recently Published (1 Yr)</em>, and <em>Amazon / Kindle+ / Audible</em> shelves.<br>
+                • <strong>Table of Contents Extraction (<code>catalog_periodical_toc</code>):</strong> Trigger via <strong>📑 TOC</strong> on cards, <strong>Extract Table of Contents</strong> in <strong>View Details</strong> (all item types), <strong>AI Extract TOC</strong> before enriching, or bulk <strong>📑 Batch AI Extract TOCs</strong> (+ <strong>∞ Auto-Loop</strong>).<br>
+                • <strong>OPDS 1.2 &amp; Calibre Server (<code>/mylibrary/opds/?v=2</code>):</strong> Point <strong>Moon+ Reader</strong> at <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> (or <code>/opds/packt/</code>). Unenriched downloads auto-enrich on the fly and migrate Moon+ WebDAV <code>.po</code> / <code>.an</code> bookmarks.
+            </div>
+
+            <!-- 2. Search Keywords & Operators -->
+            <div
+                style="grid-column:1 / -1; background:rgba(30,41,59,0.68); border:1px solid rgba(56,189,248,0.22); border-radius:10px; padding:0.85rem 1rem;">
+                <strong style="color:#7dd3fc; text-transform:uppercase; font-size:0.73rem; letter-spacing:0.04em; display:block; margin-bottom:0.35rem;">
+                    2. Structured Search Keywords &amp; Operators
+                </strong>
+                • <strong>Fields:</strong> <code>author:</code>, <code>title:</code>, <code>toc:</code> / <code>paper:</code> (searches extracted TOC articles, stories, conference papers &amp; contributor authors), <code>cat:</code>, <code>tag:</code>, <code>pub:</code>, <code>isbn:</code>, <code>series:</code>, <code>file:</code>, <code>path:</code>, <code>format:epub</code>, <code>type:BOOK|MAGAZINE|KINDLE|AUDIOBOOK</code>, <code>word:</code> / <code>"word"</code> (whole word title/author), <code>fletter:A</code> (1st filename char: <code>A-Z</code>, <code>0-9</code>, <code>#</code>), <code>tletter:A</code> (1st title char).<br>
+                • <strong>Years &amp; Ranges:</strong> <code>year:2025</code>, <code>@2026@</code>, <code>1990..2000</code> (ascending) or <code>2000..1990</code> (descending).<br>
+                • <strong>Flags &amp; Presence:</strong> <code>is:enriched</code>, <code>is:unenriched</code>, <code>is:interesting</code>, <code>is:badmeta</code>, <code>is:review</code>, <code>is:quarantined</code>, <code>is:kindleplus</code>, <code>is:tomags</code>, <code>is:annotated</code>, <code>has:author|year|toc|desc|asin|drm|bookmark</code>, <code>missing:desc|cover|author|year|toc|asin|drm</code>, <code>-exclude</code>, <code>+enrich</code>, <code>sort:newest|updated|title_desc|author_desc</code>.
+            </div>
+
+            <!-- 3. Chrome Extension & Shortcuts -->
+            <div
+                style="background:rgba(30,41,59,0.68); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:0.85rem 1rem;">
+                <strong style="color:#38bdf8; text-transform:uppercase; font-size:0.73rem; letter-spacing:0.04em; display:block; margin-bottom:0.35rem;">
+                    3. Chrome Extension (<code>chrome_wishlist_extension/</code>)
+                </strong>
+                • Load unpacked from <code>chrome://extensions/</code> &rarr; <strong>Developer mode</strong> &rarr; <code>U:\MyLibrary\chrome_wishlist_extension</code>.<br>
+                • Checks Amazon Wishlists &amp; book sites (Amazon, B&amp;N, Springer, Goodreads, O'Reilly, No Starch + custom sites) with edition/year verification, <strong>✕ False Positive</strong>, <strong>🏷️ ON SALE</strong> filter, Anna's Archive mirror switcher, and CSV export.
+            </div>
+
+            <!-- 4. Keyboard Shortcuts -->
+            <div
+                style="background:rgba(30,41,59,0.68); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:0.85rem 1rem;">
+                <strong style="color:#fbbf24; text-transform:uppercase; font-size:0.73rem; letter-spacing:0.04em; display:block; margin-bottom:0.35rem;">
+                    4. Keyboard Shortcuts
+                </strong>
+                • <kbd style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:4px; padding:0.1rem 0.4rem;">/</kbd> Focus search bar (on Catalog Search)<br>
+                • <kbd style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:4px; padding:0.1rem 0.4rem;">↑</kbd> / <kbd style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:4px; padding:0.1rem 0.4rem;">↓</kbd> / <kbd style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:4px; padding:0.1rem 0.4rem;">Enter</kbd> Navigate &amp; apply live search autocomplete<br>
+                • <kbd style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:4px; padding:0.1rem 0.4rem;">Esc</kbd> Close open modal, lightbox, or suggestions menu
+            </div>
+
+            <!-- 5. CLI & Sync Scripts -->
+            <div
+                style="grid-column:1 / -1; background:rgba(30,41,59,0.68); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:0.85rem 1rem;">
+                <strong style="color:#38bdf8; text-transform:uppercase; font-size:0.73rem; letter-spacing:0.04em; display:block; margin-bottom:0.35rem;">
+                    5. CLI (<code>mylibrary_cli.py</code>), Amazon Sync &amp; Calibre/Moon+ Sync
+                </strong>
+                <pre
+                    style="background:rgba(2,6,23,0.78); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.7rem; font-size:0.74rem; color:#38bdf8; overflow-x:auto; margin:0.2rem 0 0 0;">python mylibrary_cli.py status                                        # Live pipeline, BookDB &amp; TOC DB KPIs
+python mylibrary_cli.py ai-usage                                      # Gemini API 24h cap, 7d spend &amp; model breakdown
+python mylibrary_cli.py unenriched-status                             # 3-step Waterfall + 1h/6h/24h Velocity &amp; ETA
+python mylibrary_cli.py duplicates --mode exact --page 1              # exact | suffix | dir_fit | bookmarked | all
+python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --sort newest --limit 10
+python mylibrary_cli.py enrichments --status NEEDS_REVIEW --limit 20  # Includes PENDING_AI_BATCH, QUARANTINED, etc.
+python mylibrary_cli.py ai-expand &lt;UUID_or_path&gt; --mode all
+python mylibrary_cli.py batch-ai-expand --limit 100 --scope all --wait
+python mylibrary_cli.py toc &lt;UUID&gt; --extract
+python mylibrary_cli.py update-book &lt;UUID&gt; --pub-date 2024-05-01
+python scanner/sync_amazon.py                                         # Chrome sync: Kindle, Kindle+, Bookmarks &amp; Audible
+python calibre_moon_sync.py moon-only --apply                         # Also pass1 / pass2</pre>
+            </div>
+
+            <!-- 6. MCP Server -->
+            <div
+                style="background:rgba(30,41,59,0.68); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:0.85rem 1rem;">
+                <strong style="color:#4ade80; text-transform:uppercase; font-size:0.73rem; letter-spacing:0.04em; display:block; margin-bottom:0.35rem;">
+                    6. MCP Server (<code>mylibrary_mcp.py</code> — 21 Tools &amp; 3 Resources)
+                </strong>
+                <div style="font-size:0.75rem; color:#cbd5e1; margin-bottom:0.35rem;">
+                    Includes <code>mylibrary_search</code>, <code>mylibrary_ai_usage</code>, <code>mylibrary_duplicates</code>, <code>mylibrary_resolve_duplicate</code>, <code>mylibrary_enrich</code>, <code>mylibrary_ai_expand</code>, <code>mylibrary_toc</code>, and <code>mylibrary_wishlist_check</code>.
+                </div>
+                <pre
+                    style="background:rgba(2,6,23,0.78); border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:0.55rem; font-size:0.71rem; color:#4ade80; overflow-x:auto; margin:0;">{
+  "mcpServers": {
+    "mylibrary": {
+      "command": "python",
+      "args": ["c:\\Users\\jpbr230\\Repo_Pers\\notgithub\\MyLibrary\\mylibrary_mcp.py"],
+      "env": {
+        "MYLIBRARY_URL": "http://192.168.1.43:8080/mylibrary",
+        "MYLIBRARY_PATH_PREFIX": "U:\\Media"
+      }
+    }
+  }
+}</pre>
+            </div>
+
+            <!-- 7. Key REST & OPDS API Endpoints -->
+            <div
+                style="background:rgba(30,41,59,0.68); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:0.85rem 1rem; font-family:monospace; font-size:0.73rem;">
+                <strong style="color:#f472b6; text-transform:uppercase; font-size:0.73rem; letter-spacing:0.04em; display:block; margin-bottom:0.35rem; font-family:sans-serif;">
+                    7. Key OPDS &amp; REST API Endpoints
+                </strong>
+                GET  /mylibrary/api/catalog/?q=&amp;sort=&amp;folder=<br>
+                POST /mylibrary/api/enrich/ (Enrich, TOC &amp; Batch AI)<br>
+                POST /mylibrary/api/ai-description/ (AI Synopsis + TOC)<br>
+                POST /mylibrary/api/ai-title-author/ (AI Title &amp; Author)<br>
+                POST /mylibrary/api/wishlist/check/ (Wishlist/Book Check)<br>
+                POST /mylibrary/api/interesting/ &amp; /api/bad-metadata/<br>
+                GET|POST /mylibrary/api/cover-search/ &amp; /api/cover-generate/<br>
+                GET|POST /mylibrary/api/book-preview/ (Peek &amp; AI Vision)<br>
+                GET|POST /mylibrary/api/duplicates/ (Duplicates API)<br>
+                GET|POST /mylibrary/api/ai-usage/ (Quota &amp; Model Config)<br>
+                GET  /mylibrary/api/unenriched-status/ (Waterfall &amp; ETA)<br>
+                GET  /mylibrary/api/status/ &amp; /mylibrary/opds/?v=2
+            </div>
+        </div>
+    </div>
+</div>
+<script>
+    (function () {
+        let _lastFocusedBeforeHelp = null;
+        window.openAppHelpModal = function () {
+            const modal = document.getElementById('app-help-modal');
+            if (!modal) return;
+            _lastFocusedBeforeHelp = document.activeElement;
+            modal.style.display = 'flex';
+            modal.classList.add('open');
+            const closeBtn = document.getElementById('app-help-modal-close-btn');
+            if (closeBtn) closeBtn.focus();
+        };
+        window.closeAppHelpModal = function () {
+            const modal = document.getElementById('app-help-modal');
+            if (!modal) return;
+            modal.style.display = 'none';
+            modal.classList.remove('open');
+            if (_lastFocusedBeforeHelp && typeof _lastFocusedBeforeHelp.focus === 'function') {
+                _lastFocusedBeforeHelp.focus();
+            }
+        };
+        window.openIndexHelpModal = window.openAppHelpModal;
+        window.closeIndexHelpModal = window.closeAppHelpModal;
+    })();
+</script>

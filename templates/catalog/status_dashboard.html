@@ -63,6 +63,31 @@
         border-color: transparent;
         box-shadow: 0 2px 10px rgba(139, 92, 246, 0.4);
     }
+    .type-filter-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.75rem 1.15rem;
+        margin-bottom: 1.15rem;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(139, 92, 246, 0.28);
+        border-radius: 14px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+    }
+    .type-filter-count {
+        background: rgba(15, 23, 42, 0.55);
+        border-radius: 999px;
+        padding: 0.08rem 0.48rem;
+        font-size: 0.72rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        color: #e2e8f0;
+    }
+    .filter-pill-btn.active .type-filter-count {
+        background: rgba(255, 255, 255, 0.22);
+        color: #fff;
+    }
     .explorer-search-wrap {
         display: flex;
         align-items: center;
@@ -293,8 +318,8 @@
 {% block content %}
 <!-- Header & Navigation -->
 <header class="dashboard-header">
-    <div class="logo-section">
-        <h1><i class="fa-solid fa-gauge-high"></i> MyLibrary Pipeline</h1>
+    <div class="logo-section" id="brand-logo-trigger" style="user-select:none; cursor:pointer;">
+        <h1><i class="fa-solid fa-gauge-high"{% if vx_unlocked %} style="color:#f43f5e; filter:drop-shadow(0 0 6px rgba(244,63,94,0.45));"{% endif %}></i> MyLibrary Pipeline{% if vx_unlocked %}<span style="color:#f43f5e; font-size:0.55em; vertical-align:super; margin-left:3px;">&bull;</span>{% endif %}</h1>
         <span>Unified Conversion (epubmeta) &amp; Catalog Import Status Dashboard</span>
     </div>
 
@@ -329,9 +354,9 @@
             <span>Refresh Now</span>
         </button>
 
-        <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn" title="Open Unenriched Books Waterfall Breakdown">
-            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
-            <span>Unenriched Status</span>
+        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Catalog Search">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>Catalog Search</span>
         </a>
 
         <a href="{% url 'catalog:duplicates_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Enriched Duplicates Manager">
@@ -339,20 +364,37 @@
             <span>Duplicates</span>
         </a>
 
+        <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn" title="Open Unenriched Books Waterfall Breakdown">
+            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
+            <span>Unenriched Status</span>
+        </a>
+
+        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn nav-active-pill" aria-current="page" title="Pipeline Status Dashboard (Current Page)">
+            <i class="fa-solid fa-chart-line"></i>
+            <span>Status Dashboard</span>
+        </a>
+
         <a href="{% url 'catalog:ai_usage_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Gemini AI Usage, Costs &amp; Suspend Controls">
             <i class="fa-solid fa-microchip" style="color:#4ade80;"></i>
             <span>AI Usage</span>
         </a>
 
-        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Catalog Search">
-            <i class="fa-solid fa-magnifying-glass"></i>
-            <span>Catalog Search</span>
+        <a href="{% url 'catalog:backup_activity_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open NAS Backup Activity, Snapshots &amp; Run Controls">
+            <i class="fa-solid fa-shield-halved" style="color:#38bdf8;"></i>
+            <span>Backups</span>
         </a>
 
-        <button type="button" class="stat-badge action-badge" onclick="openAppHelpModal();" title="Open Help, CLI, REST API & MCP Server Reference">
+        <button type="button" class="stat-badge action-badge" onclick="window.openAppHelpModal();" title="Open Help, CLI, REST API &amp; MCP Server Reference">
             <i class="fa-solid fa-circle-question" style="color:#f472b6;"></i>
             <span>Help &amp; CLI/MCP</span>
         </button>
+
+        {% if user.is_authenticated %}
+        <a href="{% url 'catalog:logout' %}" class="stat-badge nav-dashboard-btn" title="Sign out ({{ user.username }})">
+            <i class="fa-solid fa-right-from-bracket" style="color:#94a3b8;"></i>
+            <span>Logout</span>
+        </a>
+        {% endif %}
     </div>
 </header>
 
@@ -381,6 +423,20 @@
                         (<strong id="next-scan-countdown-label" style="color: #4ade80;">—</strong>)
                     {% endif %}
                 </span>
+                {% if dashboard.backup and dashboard.backup.configured %}
+                <a href="{% url 'catalog:backup_activity_dashboard' %}" class="library-pill" id="backup-status-pill" style="text-decoration:none; {% if dashboard.backup.is_running %}background:rgba(168,85,247,0.18); border:1px solid rgba(192,132,252,0.5); color:#e9d5ff;{% elif dashboard.backup.ok %}background:rgba(16,185,129,0.14); border:1px solid rgba(52,211,153,0.42); color:#6ee7b7;{% else %}background:rgba(245,158,11,0.16); border:1px solid rgba(251,191,36,0.45); color:#fde68a;{% endif %}" title="Click to open NAS Backup Activity ({{ dashboard.backup.message }})">
+                    <i class="fa-solid {% if dashboard.backup.is_running %}fa-spinner fa-spin{% else %}fa-shield-halved{% endif %}"></i>
+                    <span id="backup-pill-text">
+                        {% if dashboard.backup.is_running %}
+                            Backup Running
+                        {% elif dashboard.backup.ok %}
+                            Backup Verified ({{ dashboard.backup.size_human }} &middot; {{ dashboard.backup.daily_count }}/{{ dashboard.backup.daily_target }}D &middot; {{ dashboard.backup.weekly_count }}/{{ dashboard.backup.weekly_target }}W)
+                        {% else %}
+                            Backup: {{ dashboard.backup.message }}
+                        {% endif %}
+                    </span>
+                </a>
+                {% endif %}
             </div>
             <div class="activity-current-line" id="live-activity-line">
                 {{ dashboard.scanner.current_activity }}
@@ -423,13 +479,58 @@
     </div>
 </section>
 
+<!-- Status Dashboard Type Filter Bar -->
+<section class="type-filter-bar" id="status-type-filter-bar" aria-label="Filter status panel by catalog type">
+    <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.5rem;">
+        <span style="font-size:0.78rem; font-weight:700; color:#a5b4fc; text-transform:uppercase; letter-spacing:0.04em; margin-right:0.25rem;">
+            <i class="fa-solid fa-filter"></i> Filter by Type:
+        </span>
+        <div class="status-filter-pills" id="status-type-pills">
+            <button type="button" class="filter-pill-btn active" data-type="ALL" onclick="setStatusTypeFilter('ALL')">
+                <i class="fa-solid fa-layer-group"></i> All Types
+                <span class="type-filter-count" id="tf-cnt-ALL">{{ dashboard.catalog.total_items|intcomma }}</span>
+            </button>
+            <button type="button" class="filter-pill-btn" data-type="BOOK" onclick="setStatusTypeFilter('BOOK')">
+                <i class="fa-solid fa-book"></i> Books
+                <span class="type-filter-count" id="tf-cnt-BOOK">{{ dashboard.catalog.books_count|intcomma }}</span>
+            </button>
+            <button type="button" class="filter-pill-btn" data-type="MAGAZINE" onclick="setStatusTypeFilter('MAGAZINE')">
+                <i class="fa-solid fa-newspaper"></i> Periodicals / Magazines
+                <span class="type-filter-count" id="tf-cnt-MAGAZINE">{{ dashboard.catalog.magazines_count|intcomma }}</span>
+            </button>
+            {% if dashboard.vx_unlocked and dashboard.catalog.archive_x_count %}
+            <button type="button" class="filter-pill-btn" data-type="ARCHIVE_X" onclick="setStatusTypeFilter('ARCHIVE_X')">
+                <i class="fa-solid fa-box-archive"></i> Archive-X
+                <span class="type-filter-count" id="tf-cnt-ARCHIVE_X">{{ dashboard.catalog.archive_x_count|intcomma }}</span>
+            </button>
+            {% endif %}
+            <button type="button" class="filter-pill-btn" data-type="KINDLE" onclick="setStatusTypeFilter('KINDLE')">
+                <i class="fa-solid fa-tablet-screen-button"></i> Kindle
+                <span class="type-filter-count" id="tf-cnt-KINDLE">{{ dashboard.catalog.kindle_count|intcomma }}</span>
+            </button>
+            <button type="button" class="filter-pill-btn" data-type="AUDIBLE" onclick="setStatusTypeFilter('AUDIBLE')">
+                <i class="fa-solid fa-headphones"></i> Audible &amp; Audiobooks
+                <span class="type-filter-count" id="tf-cnt-AUDIBLE">{{ dashboard.catalog.audible_count|add:dashboard.catalog.audiobook_count|intcomma }}</span>
+            </button>
+        </div>
+    </div>
+    <div id="status-type-active-wrap" style="display:none; align-items:center; gap:0.5rem;">
+        <span class="library-pill" id="status-type-active-badge" style="background:rgba(139,92,246,0.2); border:1px solid rgba(139,92,246,0.5); color:#ddd6fe;">
+            Scoped: <strong id="status-type-active-lbl">All Types</strong>
+        </span>
+        <button type="button" class="btn-mini-action" onclick="setStatusTypeFilter('ALL')">
+            <i class="fa-solid fa-xmark"></i> Show All Types
+        </button>
+    </div>
+</section>
+
 <!-- Top KPI Cards Grid -->
 <section class="kpi-grid">
     <!-- Card 1: Catalog Items -->
     <div class="kpi-card">
         <div class="kpi-card-top">
             <div>
-                <span class="kpi-label">Catalog Items (BookDB)</span>
+                <span class="kpi-label" id="kpi-items-scope-label">Catalog Items (BookDB)</span>
                 <h2 class="kpi-value" id="kpi-total-items">{{ dashboard.catalog.total_items|intcomma }}</h2>
             </div>
             <div class="kpi-icon purple">
@@ -443,7 +544,7 @@
             <span style="color:#fda4af;"><i class="fa-solid fa-box-archive"></i> Archive-X: <strong id="kpi-sub-archivex">{{ dashboard.catalog.archive_x_count|intcomma }}</strong></span>
             {% endif %}
             <span><i class="fa-solid fa-tablet-screen-button"></i> Kindle: <strong id="kpi-sub-kindle">{{ dashboard.catalog.kindle_count|intcomma }}</strong></span>
-            <span><i class="fa-solid fa-headphones"></i> Audio: <strong id="kpi-sub-audio">{{ dashboard.catalog.audible_count|intcomma }}</strong></span>
+            <span><i class="fa-solid fa-headphones"></i> Audio: <strong id="kpi-sub-audio">{{ dashboard.catalog.audible_count|add:dashboard.catalog.audiobook_count|intcomma }}</strong></span>
         </div>
     </div>
 
@@ -451,7 +552,7 @@
     <div class="kpi-card">
         <div class="kpi-card-top">
             <div>
-                <span class="kpi-label">Physical Files Imported</span>
+                <span class="kpi-label" id="kpi-files-scope-label">Physical Files Imported</span>
                 <h2 class="kpi-value" id="kpi-total-files">{{ dashboard.catalog.total_files|intcomma }}</h2>
             </div>
             <div class="kpi-icon cyan">
@@ -525,7 +626,7 @@
         <div style="border-top: 1px solid rgba(255,255,255,0.08); margin-top: 0.45rem; padding-top: 0.45rem; font-size: 0.76rem; color: #cbd5e1; display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem;">
             <a href="{% url 'catalog:unenriched_status' %}" onclick="event.stopPropagation();" style="color:#38bdf8; text-decoration:none;" title="Remaining incomplete books across all formats ({{ dashboard.conversion.remaining_epubs_to_enrich|default:0|intcomma }} EPUBs) — click for Waterfall Breakdown"><i class="fa-solid fa-hourglass-half"></i> Remaining to Enrich: <strong id="kpi-rem-enrich">{{ dashboard.conversion.remaining_to_enrich|intcomma }}</strong>{% if dashboard.conversion.remaining_epubs_to_enrich %} <small style="color:#c084fc;">(<span id="kpi-rem-epubs">{{ dashboard.conversion.remaining_epubs_to_enrich|intcomma }}</span> EPUB)</small>{% endif %}</a>
             <span style="color:#f472b6;" title="Books inspected and queued in PENDING_AI_BATCH awaiting Gemini Batch completion"><i class="fa-solid fa-wand-magic-sparkles"></i> Pending AI: <strong id="kpi-pending-ai">{{ dashboard.conversion.pending_ai_batch_count|default:0|intcomma }}</strong></span>
-            <span style="color:#a78bfa;" title="External catalog/AI lookups used in the current scan cycle out of max_files cap"><i class="fa-solid fa-Bolt"></i> Cycle Batch: <strong id="kpi-cycle-net">{{ dashboard.conversion.cycle_net_used|intcomma }} / {{ dashboard.conversion.cycle_net_cap|intcomma }}</strong> (<span id="kpi-cycle-left">{{ dashboard.conversion.cycle_net_remaining|intcomma }}</span> left)</span>
+            <span style="color:#a78bfa;" title="External catalog/AI lookups used in the current scan cycle out of max_files cap"><i class="fa-solid fa-bolt"></i> Cycle Batch: <strong id="kpi-cycle-net">{{ dashboard.conversion.cycle_net_used|intcomma }} / {{ dashboard.conversion.cycle_net_cap|intcomma }}</strong> (<span id="kpi-cycle-left">{{ dashboard.conversion.cycle_net_remaining|intcomma }}</span> left)</span>
             <span style="color:#94a3b8;" title="Books skipped because BookDB already has complete ISBN/Year + description + author"><i class="fa-solid fa-circle-check"></i> Pre-Complete in BookDB: <strong id="kpi-complete-bookdb">{{ dashboard.conversion.skipped_complete_bookdb|intcomma }}</strong></span>
         </div>
     </div>
@@ -534,18 +635,18 @@
     <div class="kpi-card">
         <div class="kpi-card-top">
             <div>
-                <span class="kpi-label">Rich Metadata Coverage</span>
-                <h2 class="kpi-value">{{ dashboard.catalog.complete_metadata_pct }}%</h2>
+                <span class="kpi-label" id="kpi-rich-scope-label">Rich Metadata Coverage</span>
+                <h2 class="kpi-value"><span id="kpi-rich-cov-pct">{{ dashboard.catalog.complete_metadata_pct }}</span>%</h2>
             </div>
             <div class="kpi-icon amber">
                 <i class="fa-solid fa-award"></i>
             </div>
         </div>
         <div class="kpi-submetrics">
-            <span><i class="fa-solid fa-barcode"></i> ISBN: <strong>{{ dashboard.catalog.with_isbn|intcomma }}</strong> ({{ dashboard.catalog.with_isbn_pct }}%)</span>
-            <span><i class="fa-solid fa-image"></i> Cover: <strong>{{ dashboard.catalog.with_cover|intcomma }}</strong> ({{ dashboard.catalog.with_cover_pct }}%)</span>
-            <a href="/mylibrary/?shelf=missing_cover" style="color:#fbbf24; text-decoration:none;" title="Browse Missing / Text / Generic Covers"><i class="fa-solid fa-wand-magic-sparkles"></i> Needs Cover: <strong id="kpi-feat-missing-covers">{{ dashboard.features.missing_covers_count|default:0|intcomma }}</strong></a>
-            <a href="/mylibrary/?shelf=removed_protection" style="color:#4ade80; text-decoration:none;" title="Browse Removed DRM Protection (nodrm)"><i class="fa-solid fa-unlock"></i> Removed DRM: <strong id="kpi-feat-nodrm">{{ dashboard.features.removed_protection_count|default:0|intcomma }}</strong></a>
+            <span><i class="fa-solid fa-barcode"></i> ISBN/ID: <strong id="kpi-rich-isbn">{{ dashboard.catalog.with_isbn|intcomma }}</strong> (<span id="kpi-rich-isbn-pct">{{ dashboard.catalog.with_isbn_pct }}</span>%)</span>
+            <span><i class="fa-solid fa-image"></i> Cover: <strong id="kpi-rich-cover">{{ dashboard.catalog.with_cover|intcomma }}</strong> (<span id="kpi-rich-cover-pct">{{ dashboard.catalog.with_cover_pct }}</span>%)</span>
+            <a href="{% url 'catalog:dashboard' %}?shelf=missing_cover" style="color:#fbbf24; text-decoration:none;" title="Browse Missing / Text / Generic Covers"><i class="fa-solid fa-wand-magic-sparkles"></i> Needs Cover: <strong id="kpi-feat-missing-covers">{{ dashboard.features.missing_covers_count|default:0|intcomma }}</strong></a>
+            <a href="{% url 'catalog:dashboard' %}?shelf=removed_protection" style="color:#4ade80; text-decoration:none;" title="Browse Removed DRM Protection (nodrm)"><i class="fa-solid fa-unlock"></i> Removed DRM: <strong id="kpi-feat-nodrm">{{ dashboard.features.removed_protection_count|default:0|intcomma }}</strong></a>
         </div>
     </div>
 
@@ -562,16 +663,16 @@
         </div>
         <div class="kpi-submetrics">
             <span style="color:#38bdf8;" title="Total periodicals and conference/collection books with extracted Table of Contents"><i class="fa-solid fa-book-open"></i> Items w/ TOC: <strong id="kpi-toc-items">{{ dashboard.features.toc_total_items|default:0|intcomma }}</strong> (<span id="kpi-toc-authors">{{ dashboard.features.toc_distinct_authors|default:0|intcomma }}</span> authors)</span>
-            <a href="/mylibrary/?folder=Periodicals" style="color:#7dd3fc; text-decoration:none;" title="Magazines &amp; Periodicals with extracted Table of Contents"><i class="fa-solid fa-newspaper"></i> Mags w/ TOC: <strong id="kpi-toc-mags">{{ dashboard.features.toc_mag_items|default:0|intcomma }}</strong> (<span id="kpi-toc-mag-entries">{{ dashboard.features.toc_mag_entries|default:0|intcomma }}</span> articles)</a>
-            <a href="/mylibrary/?type=BOOK&q=International+Conference" style="color:#c084fc; text-decoration:none;" title="Conference Proceedings &amp; Paper Collection Books with extracted Table of Contents"><i class="fa-solid fa-graduation-cap"></i> Books/Conf w/ TOC: <strong id="kpi-toc-books">{{ dashboard.features.toc_book_items|default:0|intcomma }}</strong> (<span id="kpi-toc-book-entries">{{ dashboard.features.toc_book_entries|default:0|intcomma }}</span> papers)</a>
+            <a href="{% url 'catalog:dashboard' %}?folder=Periodicals&amp;q=has:toc" style="color:#7dd3fc; text-decoration:none;" title="Magazines &amp; Periodicals with extracted Table of Contents"><i class="fa-solid fa-newspaper"></i> Mags w/ TOC: <strong id="kpi-toc-mags">{{ dashboard.features.toc_mag_items|default:0|intcomma }}</strong> (<span id="kpi-toc-mag-entries">{{ dashboard.features.toc_mag_entries|default:0|intcomma }}</span> articles)</a>
+            <a href="{% url 'catalog:dashboard' %}?type=BOOK&amp;q=has:toc" style="color:#c084fc; text-decoration:none;" title="Conference Proceedings &amp; Books with extracted Table of Contents"><i class="fa-solid fa-graduation-cap"></i> Books/Conf w/ TOC: <strong id="kpi-toc-books">{{ dashboard.features.toc_book_items|default:0|intcomma }}</strong> (<span id="kpi-toc-book-entries">{{ dashboard.features.toc_book_entries|default:0|intcomma }}</span> papers)</a>
             {% if dashboard.vx_unlocked and dashboard.features.toc_vx_items %}
-            <a href="/mylibrary/?folder=Archive-X" style="color:#fda4af; text-decoration:none;"><i class="fa-solid fa-box-archive"></i> Archive-X TOC: <strong id="kpi-toc-vx">{{ dashboard.features.toc_vx_items|default:0|intcomma }}</strong> (<span id="kpi-toc-vx-entries">{{ dashboard.features.toc_vx_entries|default:0|intcomma }}</span> articles)</a>
+            <a href="{% url 'catalog:dashboard' %}?folder=Archive-X&amp;q=has:toc" style="color:#fda4af; text-decoration:none;"><i class="fa-solid fa-box-archive"></i> Archive-X TOC: <strong id="kpi-toc-vx">{{ dashboard.features.toc_vx_items|default:0|intcomma }}</strong> (<span id="kpi-toc-vx-entries">{{ dashboard.features.toc_vx_entries|default:0|intcomma }}</span> articles)</a>
             {% endif %}
             <span style="color:#94a3b8; width:100%; font-size:0.74rem; padding-top:2px;">
-                <a href="/mylibrary/?shelf=interesting" style="color:#fde047; text-decoration:none;"><i class="fa-solid fa-star"></i> Interesting: <strong id="kpi-feat-interesting">{{ dashboard.features.interesting_count|default:0|intcomma }}</strong></a> &middot;
-                <a href="/mylibrary/?shelf=bookmarked" style="color:#f472b6; text-decoration:none;"><i class="fa-solid fa-bookmark"></i> Reading: <strong id="kpi-feat-bookmarked">{{ dashboard.features.bookmarked_count|default:0|intcomma }}</strong></a> &middot;
-                <a href="/mylibrary/?shelf=highlights" style="color:#38bdf8; text-decoration:none;"><i class="fa-solid fa-highlighter"></i> Notes: <strong id="kpi-feat-highlights">{{ dashboard.features.highlights_count|default:0|intcomma }}</strong></a> &middot;
-                <a href="/mylibrary/?shelf=packt" style="color:#fb923c; text-decoration:none;"><i class="fa-solid fa-laptop-code"></i> Packt: <strong id="kpi-feat-packt">{{ dashboard.features.packt_books_count|default:0|intcomma }}</strong></a>
+                <a href="{% url 'catalog:dashboard' %}?shelf=interesting" style="color:#fde047; text-decoration:none;"><i class="fa-solid fa-star"></i> Interesting: <strong id="kpi-feat-interesting">{{ dashboard.features.interesting_count|default:0|intcomma }}</strong></a> &middot;
+                <a href="{% url 'catalog:dashboard' %}?shelf=bookmarked" style="color:#f472b6; text-decoration:none;"><i class="fa-solid fa-bookmark"></i> Reading: <strong id="kpi-feat-bookmarked">{{ dashboard.features.bookmarked_count|default:0|intcomma }}</strong></a> &middot;
+                <a href="{% url 'catalog:dashboard' %}?shelf=annotations" style="color:#38bdf8; text-decoration:none;"><i class="fa-solid fa-highlighter"></i> Notes: <strong id="kpi-feat-highlights">{{ dashboard.features.highlights_count|default:0|intcomma }}</strong></a> &middot;
+                <a href="{% url 'catalog:dashboard' %}?shelf=packt" style="color:#fb923c; text-decoration:none;"><i class="fa-solid fa-laptop-code"></i> Packt: <strong id="kpi-feat-packt">{{ dashboard.features.packt_books_count|default:0|intcomma }}</strong></a>
             </span>
         </div>
     </div>
@@ -639,6 +740,18 @@
                         <div style="font-size:0.68rem; color:#94a3b8; margin-top:3px; line-height:1.25;">
                             <span style="color:#4ade80;">{{ row.epubmeta_enriched_items|intcomma }}</span> epubmeta + <span style="color:#2dd4bf;">{{ row.pre_complete_items|intcomma }}</span> complete{% if row.pending_ai_items %} &middot; <span style="color:#f472b6;">{{ row.pending_ai_items|intcomma }}</span> AI queue{% endif %}
                         </div>
+                        {% elif row.item_type == 'MAGAZINE' or row.item_type == 'ARCHIVE_X' %}
+                        <div style="font-size:0.68rem; color:#94a3b8; margin-top:3px; line-height:1.25; display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                            <a href="{{ row.recent_enriched_url }}" style="color:#38bdf8; text-decoration:none; font-weight:600;" title="Browse most recently enriched {{ row.label }} (newest first)">
+                                +<span id="tbd-enr-24h-{{ row.item_type }}">{{ row.recent_24h_enriched|default:0|intcomma }}</span> last 24h
+                            </a>
+                            <span id="tbd-eta-{{ row.item_type }}" style="color:#94a3b8;">{% if row.eta_days %}&middot; ~{{ row.eta_days }}d ETA{% endif %}</span>
+                            {% if row.item_type == 'MAGAZINE' %}
+                            <span class="clickable-submetric" onclick="openHistoryChartModal('MAGAZINE');" style="color:#22d3ee; cursor:pointer;" title="View Magazine Enrichments hourly/daily graph over time">
+                                &middot; <i class="fa-solid fa-chart-line"></i> Chart
+                            </span>
+                            {% endif %}
+                        </div>
                         {% endif %}
                     </td>
                     <td>
@@ -666,21 +779,21 @@
                             <span class="text-muted" id="tbd-toc-items-{{ row.item_type }}">0</span>
                         {% endif %}
                     </td>
-                    <td class="td-mono" style="text-align:right;">
+                    <td class="td-mono" style="text-align:right;" id="tbd-rev-cell-{{ row.item_type }}">
                         {% if row.in_review > 0 %}
-                            <a href="/mylibrary/?type={{ row.item_type }}&enrich_status=in_review" style="color:#fbbf24; font-weight:700; text-decoration:none;" id="tbd-rev-{{ row.item_type }}">{{ row.in_review|intcomma }}</a>
+                            <a href="{{ row.in_review_url }}" style="color:#fbbf24; font-weight:700; text-decoration:none;" id="tbd-rev-{{ row.item_type }}">{{ row.in_review|intcomma }}</a>
                         {% else %}
                             <span class="text-muted" id="tbd-rev-{{ row.item_type }}">0</span>
                         {% endif %}
                     </td>
-                    <td class="td-mono" style="text-align:right;">
+                    <td class="td-mono" style="text-align:right;" id="tbd-nomatch-cell-{{ row.item_type }}">
                         {% if row.no_match > 0 %}
-                            <a href="/mylibrary/?type={{ row.item_type }}&enrich_status=no_match" style="color:#94a3b8; text-decoration:none;" id="tbd-nomatch-{{ row.item_type }}">{{ row.no_match|intcomma }}</a>
+                            <a href="{{ row.no_match_url }}" style="color:#94a3b8; text-decoration:none;" id="tbd-nomatch-{{ row.item_type }}">{{ row.no_match|intcomma }}</a>
                         {% else %}
                             <span class="text-muted" id="tbd-nomatch-{{ row.item_type }}">0</span>
                         {% endif %}
                     </td>
-                    <td class="td-mono" style="text-align:right;">
+                    <td class="td-mono" style="text-align:right;" id="tbd-rem-cell-{{ row.item_type }}">
                         {% if row.remaining_to_enrich > 0 %}
                             <a href="{{ row.remaining_url }}" style="color:#38bdf8; font-weight:700; text-decoration:none;" id="tbd-rem-{{ row.item_type }}">{{ row.remaining_to_enrich|intcomma }}</a>
                             {% if row.item_type == 'BOOK' and row.waterfall_url %}
@@ -693,6 +806,14 @@
                         {% endif %}
                     </td>
                     <td style="text-align:right; white-space:nowrap;">
+                        <button type="button" class="btn-mini-action" style="margin-right:4px;" onclick="setStatusTypeFilter(currentStatusType === '{{ row.item_type }}' ? 'ALL' : '{{ row.item_type }}')" title="Filter Status Dashboard to {{ row.label }}">
+                            <i class="fa-solid fa-filter"></i> Filter
+                        </button>
+                        {% if row.recent_enriched_url %}
+                        <a href="{{ row.recent_enriched_url }}" class="btn-mini-action" style="text-decoration:none; margin-right:4px; color:#38bdf8; border-color:rgba(56,189,248,0.4);" title="Browse recently enriched {{ row.label }} (newest updated first)">
+                            <i class="fa-solid fa-clock-rotate-left"></i> Recent
+                        </a>
+                        {% endif %}
                         <a href="{{ row.catalog_url }}" class="btn-mini-action" style="text-decoration:none;" title="Open {{ row.label }} in Catalog Search">
                             <i class="fa-solid fa-magnifying-glass"></i> View
                         </a>
@@ -823,66 +944,66 @@
         <div class="dash-panel-header">
             <div>
                 <h3><i class="fa-solid fa-chart-pie cyan"></i> Catalog Metadata Completeness &amp; Formats</h3>
-                <p>Field-level metadata health across {{ dashboard.catalog.total_items|intcomma }} catalog items</p>
+                <p id="meta-panel-subtitle">Field-level metadata health across {{ dashboard.catalog.total_items|intcomma }} catalog items</p>
             </div>
-            <span class="panel-pill">{{ dashboard.catalog.total_files|intcomma }} Files</span>
+            <span class="panel-pill"><span id="meta-panel-files-cnt">{{ dashboard.catalog.total_files|intcomma }}</span> Files</span>
         </div>
 
         <div class="progress-bars-list">
             <div class="progress-item">
                 <div class="progress-label-row">
-                    <span><i class="fa-solid fa-user-pen purple"></i> Known Author Identified</span>
-                    <span><strong>{{ dashboard.catalog.known_author|intcomma }}</strong> / {{ dashboard.catalog.total_items|intcomma }} ({{ dashboard.catalog.known_author_pct }}%)</span>
+                    <span id="meta-author-label"><i class="fa-solid fa-user-pen purple"></i> Known Author Identified</span>
+                    <span><strong id="meta-author-cnt">{{ dashboard.catalog.known_author|intcomma }}</strong> / <span id="meta-author-tot">{{ dashboard.catalog.total_items|intcomma }}</span> (<span id="meta-author-pct">{{ dashboard.catalog.known_author_pct }}</span>%)</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill fill-purple" style="width: {{ dashboard.catalog.known_author_pct }}%;"></div>
+                    <div class="progress-fill fill-purple" id="meta-author-bar" style="width: {{ dashboard.catalog.known_author_pct }}%;"></div>
                 </div>
             </div>
 
             <div class="progress-item">
                 <div class="progress-label-row">
                     <span><i class="fa-solid fa-align-left cyan"></i> Synopsis / Description Present</span>
-                    <span><strong>{{ dashboard.catalog.with_description|intcomma }}</strong> / {{ dashboard.catalog.total_items|intcomma }} ({{ dashboard.catalog.with_description_pct }}%)</span>
+                    <span><strong id="meta-desc-cnt">{{ dashboard.catalog.with_description|intcomma }}</strong> / <span id="meta-desc-tot">{{ dashboard.catalog.total_items|intcomma }}</span> (<span id="meta-desc-pct">{{ dashboard.catalog.with_description_pct }}</span>%)</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill fill-cyan" style="width: {{ dashboard.catalog.with_description_pct }}%;"></div>
+                    <div class="progress-fill fill-cyan" id="meta-desc-bar" style="width: {{ dashboard.catalog.with_description_pct }}%;"></div>
                 </div>
             </div>
 
-            <div class="progress-item">
+            <div class="progress-item" id="meta-pub-item">
                 <div class="progress-label-row">
                     <span><i class="fa-solid fa-building-columns pink"></i> Publisher Recorded</span>
-                    <span><strong>{{ dashboard.catalog.with_publisher|intcomma }}</strong> / {{ dashboard.catalog.total_items|intcomma }} ({{ dashboard.catalog.with_publisher_pct }}%)</span>
+                    <span><strong id="meta-pub-cnt">{{ dashboard.catalog.with_publisher|intcomma }}</strong> / <span id="meta-pub-tot">{{ dashboard.catalog.total_items|intcomma }}</span> (<span id="meta-pub-pct">{{ dashboard.catalog.with_publisher_pct }}</span>%)</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill fill-pink" style="width: {{ dashboard.catalog.with_publisher_pct }}%;"></div>
+                    <div class="progress-fill fill-pink" id="meta-pub-bar" style="width: {{ dashboard.catalog.with_publisher_pct }}%;"></div>
                 </div>
             </div>
 
             <div class="progress-item">
                 <div class="progress-label-row">
-                    <span><i class="fa-solid fa-barcode green"></i> ISBN Identifier Verified</span>
-                    <span><strong>{{ dashboard.catalog.with_isbn|intcomma }}</strong> / {{ dashboard.catalog.total_items|intcomma }} ({{ dashboard.catalog.with_isbn_pct }}%)</span>
+                    <span><i class="fa-solid fa-barcode green"></i> ISBN / ASIN Identifier Verified</span>
+                    <span><strong id="meta-isbn-cnt">{{ dashboard.catalog.with_isbn|intcomma }}</strong> / <span id="meta-isbn-tot">{{ dashboard.catalog.total_items|intcomma }}</span> (<span id="meta-isbn-pct">{{ dashboard.catalog.with_isbn_pct }}</span>%)</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill fill-green" style="width: {{ dashboard.catalog.with_isbn_pct }}%;"></div>
+                    <div class="progress-fill fill-green" id="meta-isbn-bar" style="width: {{ dashboard.catalog.with_isbn_pct }}%;"></div>
                 </div>
             </div>
 
             <div class="progress-item">
                 <div class="progress-label-row">
                     <span><i class="fa-solid fa-image amber"></i> Cover Thumbnail / Artwork</span>
-                    <span><strong>{{ dashboard.catalog.with_cover|intcomma }}</strong> / {{ dashboard.catalog.total_items|intcomma }} ({{ dashboard.catalog.with_cover_pct }}%)</span>
+                    <span><strong id="meta-cov-cnt">{{ dashboard.catalog.with_cover|intcomma }}</strong> / <span id="meta-cov-tot">{{ dashboard.catalog.total_items|intcomma }}</span> (<span id="meta-cov-pct">{{ dashboard.catalog.with_cover_pct }}</span>%)</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill fill-amber" style="width: {{ dashboard.catalog.with_cover_pct }}%;"></div>
+                    <div class="progress-fill fill-amber" id="meta-cov-bar" style="width: {{ dashboard.catalog.with_cover_pct }}%;"></div>
                 </div>
             </div>
         </div>
 
         <!-- Format Distribution -->
         <div class="sub-section-divider">
-            <h4><i class="fa-solid fa-file-RegFile pink"></i> Physical Format Breakdown</h4>
+            <h4><i class="fa-solid fa-file-lines pink"></i> Physical Format Breakdown</h4>
             <div class="pill-distribution-list">
                 {% for fmt in dashboard.catalog.formats %}
                     <div class="dist-pill">
@@ -902,10 +1023,10 @@
     <div class="dash-panel-header tabs-header">
         <div class="dash-tabs">
             <button type="button" class="dash-tab active" id="tab-btn-conversions" onclick="switchDashboardTab('tab-conversions', this)">
-                <i class="fa-solid fa-wand-magic-sparkles"></i> epubmeta Enrichments &amp; Quarantine Explorer (<span id="explorer-total-count">{{ dashboard.conversion.total_processed|intcomma }}</span>)
+                <i class="fa-solid fa-wand-magic-sparkles"></i> <span id="explorer-tab-title">epubmeta Enrichments &amp; Quarantine Explorer</span> (<span id="explorer-total-count">{{ dashboard.conversion.total_processed|intcomma }}</span>)
             </button>
             <button type="button" class="dash-tab" id="tab-btn-imports" onclick="switchDashboardTab('tab-imports', this)">
-                <i class="fa-solid fa-cloud-arrow-down"></i> Recent Scanner Imports ({{ dashboard.catalog.recent_imports|length|intcomma }})
+                <i class="fa-solid fa-cloud-arrow-down"></i> Recent Scanner Imports (<span id="imports-tab-count">{{ dashboard.catalog.recent_imports|length|intcomma }}</span>)
             </button>
             <button type="button" class="dash-tab" id="tab-btn-attention" onclick="filterConversionsByStatus('ATTENTION')">
                 <i class="fa-solid fa-triangle-exclamation"></i> Review &amp; Quarantine Only ({{ dashboard.conversion.status_counts.NEEDS_REVIEW|add:dashboard.conversion.status_counts.QUARANTINED|add:dashboard.conversion.status_counts.FAILED|intcomma }})
@@ -925,6 +1046,9 @@
                 </button>
                 <button type="button" class="filter-pill-btn" data-status="NEEDS_REVIEW" onclick="filterConversionsByStatus('NEEDS_REVIEW', false)">
                     <span class="status-dot seg-review"></span> Needs Review (<span id="pill-cnt-review">{{ dashboard.conversion.status_counts.NEEDS_REVIEW|intcomma }}</span>)
+                </button>
+                <button type="button" class="filter-pill-btn" data-status="PENDING_AI_BATCH" onclick="filterConversionsByStatus('PENDING_AI_BATCH', false)">
+                    <i class="fa-solid fa-wand-magic-sparkles" style="font-size:0.7rem; color:#f472b6;"></i> Pending AI Batch (<span id="pill-cnt-pending-ai">{{ dashboard.conversion.status_counts.PENDING_AI_BATCH|default:0|intcomma }}</span>)
                 </button>
                 <button type="button" class="filter-pill-btn" data-status="QUARANTINED" onclick="filterConversionsByStatus('QUARANTINED', false)">
                     <span class="status-dot seg-quarantined"></span> Quarantined (<span id="pill-cnt-quarantine">{{ dashboard.conversion.status_counts.QUARANTINED|intcomma }}</span>)
@@ -1080,9 +1204,9 @@
                         <th>Health</th>
                     </tr>
                 </thead>
-                <tbody>
+                <tbody id="recent-imports-tbody">
                     {% for imp in dashboard.catalog.recent_imports %}
-                    <tr>
+                    <tr data-import-type="{{ imp.display_type|default:imp.item_type }}">
                         <td class="td-mono">{{ imp.scanned_at }}</td>
                         <td>
                             <a href="{% url 'catalog:dashboard' %}?q={{ imp.title|urlencode }}" style="color:#f8fafc; text-decoration:none;">
@@ -1121,6 +1245,9 @@
                         <td colspan="6" class="empty-table-msg">No recent file imports found.</td>
                     </tr>
                     {% endfor %}
+                    <tr id="imports-filter-empty-row" style="display:none;">
+                        <td colspan="6" class="empty-table-msg">No recent imports in the latest batch match the active type filter.</td>
+                    </tr>
                 </tbody>
             </table>
         </div>
@@ -1312,6 +1439,7 @@
                 <button type="button" class="filter-pill-btn" data-series="QUARANTINED" onclick="setChartSeries('QUARANTINED')"><span class="status-dot seg-quarantined"></span> Quarantine</button>
                 <button type="button" class="filter-pill-btn" data-series="CACHE" onclick="setChartSeries('CACHE')"><i class="fa-solid fa-brain" style="font-size:0.7rem; color:#f472b6;"></i> Metadata Cache</button>
                 <button type="button" class="filter-pill-btn" data-series="TRACKED" onclick="setChartSeries('TRACKED')"><i class="fa-solid fa-database" style="font-size:0.7rem; color:#38bdf8;"></i> Tracked Files</button>
+                <button type="button" class="filter-pill-btn" data-series="MAGAZINE" onclick="setChartSeries('MAGAZINE')"><i class="fa-solid fa-newspaper" style="font-size:0.7rem; color:#22d3ee;"></i> Magazines</button>
                 <button type="button" class="filter-pill-btn" data-series="COMPARE" onclick="setChartSeries('COMPARE')"><i class="fa-solid fa-layer-group" style="font-size:0.7rem; color:#38bdf8;"></i> Compare All</button>
             </div>
 
@@ -1361,91 +1489,6 @@
     </div>
 </section>
 
-<!-- Help, CLI, REST API & MCP Reference Modal -->
-<div class="conv-modal-backdrop" id="app-help-modal" onclick="if(event.target === this) closeAppHelpModal();">
-    <div class="conv-modal-card" style="max-width: 960px;">
-        <div class="conv-modal-header">
-            <div>
-                <span class="status-pill status-success"><i class="fa-solid fa-book-open"></i> QUICK REFERENCE</span>
-                <h3 style="margin-top:0.5rem; font-size:1.15rem;">MyLibrary Help — Dashboard, Chrome Extension, CLI, REST API &amp; MCP Server</h3>
-            </div>
-            <button type="button" class="btn-mini-action" onclick="closeAppHelpModal()"><i class="fa-solid fa-xmark"></i> Close</button>
-        </div>
-
-        <div class="conv-modal-grid">
-            <div class="conv-modal-field full">
-                <label><i class="fa-solid fa-gauge-high"></i> 1. Status Dashboard, Table of Contents (TOC DB), Enriched Duplicates &amp; OPDS Server</label>
-                <div style="font-size:0.82rem; line-height:1.55; color:#cbd5e1;">
-                    • <strong>Time-Series Charts, TOC Metrics &amp; Mix-and-Match Review:</strong> Click any number on the <strong>epubmeta Enrichments</strong>, <strong>Tracked File States (BookDB)</strong>, or <strong>Local Metadata Cache</strong> cards to view hourly/daily growth charts. The <strong>Table of Contents (TOC DB)</strong> card and table column show live counts of extracted articles, stories, conference papers, and contributor authors across periodicals and conference proceedings.<br>
-                    • <strong>Table of Contents Extraction &amp; Search (<code>toc:</code>):</strong> Search extracted Table of Contents articles, stories, conference papers, and contributor authors with <code>toc:"Connie Willis"</code> or <code>toc:Ontology</code> (or plain <code>author:</code> queries). Extract TOCs via <strong>📑 TOC</strong> on cards, <strong>Extract Table of Contents</strong> in <strong>View Details</strong> (available for all item types), <strong>AI Extract TOC</strong> on enrichment, or <strong>📑 Batch AI Extract TOCs</strong> (with <strong>∞ Auto-Loop</strong>).<br>
-                    • <strong>Unenriched Books Waterfall &amp; Estimate to Completion (<code>/mylibrary/unenrichedstatus/</code>):</strong> Breaks down all remaining <em>Needs Enriching</em> books into 3 mutually-exclusive action queues — <strong>Step 1: Unknown Author</strong> (<code>missing:author</code>), <strong>Step 2: Known Author + Year</strong> (<code>has:author @9999..0000@</code>), and <strong>Step 3: Known Author + No Year by 1st Filename Char</strong> (<code>has:author missing:year fletter:A</code>) — with live <strong>Estimate to Completion &amp; Net Book Velocity</strong> (<code>1h Live</code>, <code>6h Sustained</code>, <code>24h Avg</code> pace toggles + per-step/letter <code>Est. Time</code>) and 1:1 reconciled counts across Complete, Needs Enriching, Gemini AI Batch Queue (<code>PENDING_AI_BATCH</code>), In Review, and No Match.<br>
-                    • <strong>Web Catalog, Batch Review Tools &amp; Duplicates Manager (<code>/mylibrary/</code> &amp; <code>/mylibrary/duplicates/</code>):</strong> Search with structured operators (<code>author:</code>, <code>title:</code>, <code>toc:</code>, <code>cat:</code>, <code>tag:</code>, <code>isbn:</code>, <code>fletter:</code>, <code>format:</code>, <code>1990..2000</code> (1990 first) / <code>2000..1990</code> (2000 first) / <code>year:</code> / <code>@2026@</code>, <code>is:enriched</code>, <code>is:interesting</code>, <code>missing:cover</code>, <code>missing:author</code> / <code>has:author</code> / <code>-missing:author</code>, <code>missing:year</code>), enrich books on demand (<strong>✨ Enrich Now</strong> / <strong>✨ Enrich Page</strong> + <strong>∞ Auto-Loop</strong>), run <strong>⇄ Check &amp; Fix Switched</strong> or <strong>✨ Batch AI Expand &amp; Synopsis</strong> on In Review / No Match items (manual AI calls bypass the <code>$3.00/day</code> automated cap while logging usage, and reconcile shelf counts live in <code>3.5ms</code>), auto-heal partial top-banner or textless background PDF covers on the fly, and clean up duplicate enriched files safely.<br>
-                    • <strong>OPDS 1.2 &amp; Calibre Content Server (<code>/mylibrary/opds/?v=2</code>):</strong> Add <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> in <strong>Moon+ Reader</strong>. Downloading any unenriched book automatically enriches it on the fly before streaming <code>&lt;Title&gt; - &lt;Author&gt;.epub</code> and migrating Moon+ WebDAV `.po`/`.an` bookmarks.
-                </div>
-            </div>
-
-            <div class="conv-modal-field full">
-                <label><i class="fa-brands fa-chrome"></i> 2. Chrome Extension — Book Sites, Amazon Wishlists &amp; Anna's Archive (<code>chrome_wishlist_extension/</code>)</label>
-                <div style="font-size:0.82rem; line-height:1.55; color:#cbd5e1;">
-                    • <strong>Load Unpacked Extension:</strong> In Chrome, open <code>chrome://extensions/</code> &rarr; enable <strong>Developer mode</strong> &rarr; <strong>Load unpacked</strong> &rarr; select <code>U:\MyLibrary\chrome_wishlist_extension</code>.<br>
-                    • <strong>Amazon Wishlists &amp; Book Product Pages (Amazon, Barnes &amp; Noble, Springer Link, Goodreads, O'Reilly, No Starch + Custom Sites):</strong> Displays a live <strong>✅ In MyLibrary / ❌ Not in MyLibrary</strong> indicator (with edition &amp; publication-year verification and a <strong>✕ False Positive</strong> button), plus <strong>Open in Anna's Archive (ISBN)</strong>, <strong>Search in Anna's Archive (Title)</strong>, <strong>🔍 Check Anna's Live (ISBN + Title)</strong>, and optional <strong>Open in Z-Library</strong>. Switch Anna's Archive domains (<code>.pk</code>, <code>.gl</code>, <code>.li</code>, <code>.se</code>, <code>.org</code>) or add custom book sites in 1 click from the extension popup.
-                </div>
-            </div>
-
-            <div class="conv-modal-field full">
-                <label><i class="fa-solid fa-terminal"></i> 3. CLI (<code>mylibrary_cli.py</code>) &amp; Two-Pass Calibre/Moon+ Sync (<code>calibre_moon_sync.py</code>)</label>
-                <pre style="background:rgba(2,6,23,0.75); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.75rem; font-size:0.75rem; color:#38bdf8; overflow-x:auto; margin:0.25rem 0 0 0;"># CLI status, waterfall ETA, search, AI expand, TOC &amp; review
-python mylibrary_cli.py status
-python mylibrary_cli.py unenriched-status
-python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --enrich-status enriched --limit 10
-python mylibrary_cli.py ai-expand &lt;UUID_or_path&gt; --mode all
-python mylibrary_cli.py batch-ai-expand --limit 100 --scope all --wait
-python mylibrary_cli.py enrichments --status NEEDS_REVIEW --limit 20
-
-# Moon+ Reader WebDAV bookmark migration &amp; Two-Pass Calibre Sync
-python calibre_moon_sync.py moon-only --apply   # Update Moon+ WebDAV .po &amp; .an files directly
-python calibre_moon_sync.py pass1 --apply       # Pass 1: Snapshot Moon+ bookmarks &amp; tag books in Calibre
-python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books &amp; write updated Moon+ bookmarks</pre>
-            </div>
-
-            <div class="conv-modal-field">
-                <label><i class="fa-solid fa-plug"></i> 4. MCP Server (<code>mylibrary_mcp.py</code> — 19 Tools &amp; 3 Resources)</label>
-                <pre style="background:rgba(2,6,23,0.75); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.65rem; font-size:0.72rem; color:#4ade80; overflow-x:auto; margin:0.25rem 0 0 0;">{
-  "mcpServers": {
-    "mylibrary": {
-      "command": "python",
-      "args": [
-        "c:\\Users\\jpbr230\\Repo_Pers\\notgithub\\MyLibrary\\mylibrary_mcp.py"
-      ],
-      "env": {
-        "MYLIBRARY_URL": "http://192.168.1.43:8080/mylibrary",
-        "MYLIBRARY_PATH_PREFIX": "U:\\Media"
-      }
-    }
-  }
-}</pre>
-            </div>
-
-            <div class="conv-modal-field">
-                <label><i class="fa-solid fa-code"></i> 5. OPDS &amp; REST API Endpoints</label>
-                <div style="font-size:0.74rem; line-height:1.55; color:#cbd5e1; font-family:monospace;">
-                    POST /mylibrary/api/enrich/ (Enrich, TOC &amp; Batch AI)<br>
-                    POST /mylibrary/api/ai-description/ (AI Synopsis + TOC)<br>
-                    POST /mylibrary/api/ai-title-author/ (AI Title &amp; Author)<br>
-                    POST /mylibrary/api/wishlist/check/ (Wishlist/Book Check)<br>
-                    POST /mylibrary/api/interesting/ (☆ Interesting)<br>
-                    POST /mylibrary/api/bad-metadata/ (⚑ Bad Meta)<br>
-                    GET|POST /mylibrary/api/cover-search/ &amp; /api/cover-generate/<br>
-                    GET|POST /mylibrary/api/book-preview/ (Peek &amp; AI Vision)<br>
-                    GET|POST /mylibrary/api/duplicates/ (Duplicates API)<br>
-                    GET  /mylibrary/opds/?v=2 (OPDS 1.2 Root)<br>
-                    GET  /mylibrary/api/unenriched-status/ (Waterfall &amp; ETA)<br>
-                    GET  /mylibrary/api/status/ &amp; /api/catalog/?enrich_status=
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
 {% endblock %}
 
 {% block extra_js %}
@@ -1455,10 +1498,262 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
     const statusHistoryApiUrl = "{% url 'catalog:api_status_history' %}";
     const catalogDashboardUrl = "{% url 'catalog:dashboard' %}";
     const PATH_PREFIX_STORAGE_KEY = 'mylibrary_nas_path_prefix';
+    let currentStatusType = 'ALL';
     let currentExplorerStatus = 'ALL';
     let currentExplorerOffset = 0;
     const explorerPageSize = 50;
     let currentModalItem = null;
+
+    let latestStatusSnapshot = {
+        catalog: {
+            total_items: {{ dashboard.catalog.total_items|default:0 }},
+            total_files: {{ dashboard.catalog.total_files|default:0 }},
+            books_count: {{ dashboard.catalog.books_count|default:0 }},
+            magazines_count: {{ dashboard.catalog.magazines_count|default:0 }},
+            {% if dashboard.vx_unlocked %}archive_x_count: {{ dashboard.catalog.archive_x_count|default:0 }},{% endif %}
+            kindle_count: {{ dashboard.catalog.kindle_count|default:0 }},
+            audible_count: {{ dashboard.catalog.audible_count|default:0 }},
+            audiobook_count: {{ dashboard.catalog.audiobook_count|default:0 }},
+            with_isbn: {{ dashboard.catalog.with_isbn|default:0 }},
+            with_isbn_pct: {{ dashboard.catalog.with_isbn_pct|default:0 }},
+            with_description: {{ dashboard.catalog.with_description|default:0 }},
+            with_description_pct: {{ dashboard.catalog.with_description_pct|default:0 }},
+            with_publisher: {{ dashboard.catalog.with_publisher|default:0 }},
+            with_publisher_pct: {{ dashboard.catalog.with_publisher_pct|default:0 }},
+            with_cover: {{ dashboard.catalog.with_cover|default:0 }},
+            with_cover_pct: {{ dashboard.catalog.with_cover_pct|default:0 }},
+            known_author: {{ dashboard.catalog.known_author|default:0 }},
+            known_author_pct: {{ dashboard.catalog.known_author_pct|default:0 }},
+            complete_metadata_pct: {{ dashboard.catalog.complete_metadata_pct|default:0 }}
+        },
+        features: {
+            toc_total_entries: {{ dashboard.features.toc_total_entries|default:0 }},
+            toc_total_items: {{ dashboard.features.toc_total_items|default:0 }}
+        },
+        conversion: {
+            total_processed: {{ dashboard.conversion.total_processed|default:0 }},
+            remaining_to_enrich: {{ dashboard.conversion.remaining_to_enrich|default:0 }}
+        },
+        enrichment_by_type: [
+            {% for row in dashboard.enrichment_by_type %}{
+                item_type: "{{ row.item_type|escapejs }}",
+                label: "{{ row.label|escapejs }}",
+                total_items: {{ row.total_items|default:0 }},
+                total_files: {{ row.total_files|default:0 }},
+                enriched_items: {{ row.enriched_items|default:0 }},
+                enriched_pct: {{ row.enriched_pct|default:0 }},
+                complete_metadata: {{ row.complete_metadata|default:0 }},
+                complete_pct: {{ row.complete_pct|default:0 }},
+                with_cover: {{ row.with_cover|default:0 }},
+                with_cover_pct: {{ row.with_cover_pct|default:0 }},
+                with_id: {{ row.with_id|default:0 }},
+                with_id_pct: {{ row.with_id_pct|default:0 }},
+                with_description: {{ row.with_description|default:0 }},
+                with_description_pct: {{ row.with_description_pct|default:0 }},
+                toc_items: {{ row.toc_items|default:0 }},
+                toc_entries: {{ row.toc_entries|default:0 }},
+                in_review: {{ row.in_review|default:0 }},
+                no_match: {{ row.no_match|default:0 }},
+                remaining_to_enrich: {{ row.remaining_to_enrich|default:0 }}
+            }{% if not forloop.last %},{% endif %}{% endfor %}
+        ]
+    };
+
+    function applyStatusTypeMetrics() {
+        const snap = latestStatusSnapshot || {};
+        const cat = snap.catalog || {};
+        const feat = snap.features || {};
+        const conv = snap.conversion || {};
+        const rows = Array.isArray(snap.enrichment_by_type) ? snap.enrichment_by_type : [];
+        const fmtN = v => Number(v || 0).toLocaleString('en-US');
+        const setElTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+        const setBarW = (id, pct) => { const el = document.getElementById(id); if (el) el.style.width = `${Math.max(0, Math.min(100, Number(pct || 0)))}%`; };
+
+        // Update Type Filter pill counts
+        setElTxt('tf-cnt-ALL', fmtN(cat.total_items));
+        setElTxt('tf-cnt-BOOK', fmtN(cat.books_count));
+        setElTxt('tf-cnt-MAGAZINE', fmtN(cat.magazines_count));
+        {% if dashboard.vx_unlocked %}if (cat.archive_x_count !== undefined) setElTxt('tf-cnt-ARCHIVE_X', fmtN(cat.archive_x_count));{% endif %}
+        setElTxt('tf-cnt-KINDLE', fmtN(cat.kindle_count));
+        setElTxt('tf-cnt-AUDIBLE', fmtN((cat.audible_count || 0) + (cat.audiobook_count || 0)));
+
+        // Highlight active pill
+        document.querySelectorAll('#status-type-pills .filter-pill-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.getAttribute('data-type') === currentStatusType);
+        });
+
+        const selectedRow = currentStatusType === 'ALL'
+            ? null
+            : rows.find(r => r.item_type === currentStatusType) || null;
+
+        const activeWrap = document.getElementById('status-type-active-wrap');
+        const activeLbl = document.getElementById('status-type-active-lbl');
+        if (activeWrap) {
+            if (selectedRow) {
+                activeWrap.style.display = 'inline-flex';
+                if (activeLbl) activeLbl.textContent = selectedRow.label;
+            } else {
+                activeWrap.style.display = 'none';
+            }
+        }
+
+        // Filter Enrichment Breakdown table rows
+        document.querySelectorAll('#enrichment-by-type-tbody tr[data-item-type]').forEach(tr => {
+            const rType = tr.getAttribute('data-item-type');
+            if (!selectedRow || rType === currentStatusType) {
+                tr.style.display = '';
+                tr.style.background = selectedRow ? 'rgba(139, 92, 246, 0.10)' : '';
+            } else {
+                tr.style.display = 'none';
+                tr.style.background = '';
+            }
+        });
+
+        // Filter Recent Scanner Imports table rows
+        const impRows = document.querySelectorAll('#recent-imports-tbody tr[data-import-type]');
+        let visibleImpCount = 0;
+        impRows.forEach(tr => {
+            const iType = tr.getAttribute('data-import-type');
+            const show = (!selectedRow || iType === currentStatusType);
+            tr.style.display = show ? '' : 'none';
+            if (show) visibleImpCount += 1;
+        });
+        const impEmptyRow = document.getElementById('imports-filter-empty-row');
+        if (impEmptyRow) {
+            impEmptyRow.style.display = (selectedRow && impRows.length > 0 && visibleImpCount === 0) ? '' : 'none';
+        }
+        setElTxt('imports-tab-count', fmtN(selectedRow ? visibleImpCount : impRows.length));
+
+        // Scope KPI Cards, Breakdown Summary Pills, Metadata Completeness Panel, and Explorer Header
+        if (!selectedRow) {
+            setElTxt('kpi-items-scope-label', 'Catalog Items (BookDB)');
+            setElTxt('kpi-total-items', fmtN(cat.total_items));
+            setElTxt('kpi-files-scope-label', 'Physical Files Imported');
+            setElTxt('kpi-total-files', fmtN(cat.total_files));
+            setElTxt('kpi-rich-scope-label', 'Rich Metadata Coverage');
+            setElTxt('kpi-rich-cov-pct', cat.complete_metadata_pct);
+            setElTxt('kpi-rich-isbn', fmtN(cat.with_isbn));
+            setElTxt('kpi-rich-isbn-pct', cat.with_isbn_pct);
+            setElTxt('kpi-rich-cover', fmtN(cat.with_cover));
+            setElTxt('kpi-rich-cover-pct', cat.with_cover_pct);
+            setElTxt('kpi-toc-entries', fmtN(feat.toc_total_entries));
+            setElTxt('kpi-toc-items', fmtN(feat.toc_total_items));
+
+            setElTxt('type-bd-total-items', fmtN(cat.total_items));
+            setElTxt('type-bd-total-files', fmtN(cat.total_files));
+            setElTxt('type-bd-toc-items', fmtN(feat.toc_total_items));
+            setElTxt('type-bd-toc-entries', fmtN(feat.toc_total_entries));
+
+            setElTxt('meta-panel-subtitle', `Field-level metadata health across ${fmtN(cat.total_items)} catalog items`);
+            setElTxt('meta-panel-files-cnt', fmtN(cat.total_files));
+            const authLbl = document.getElementById('meta-author-label');
+            if (authLbl) authLbl.innerHTML = '<i class="fa-solid fa-user-pen purple"></i> Known Author Identified';
+            setElTxt('meta-author-cnt', fmtN(cat.known_author));
+            setElTxt('meta-author-tot', fmtN(cat.total_items));
+            setElTxt('meta-author-pct', cat.known_author_pct);
+            setBarW('meta-author-bar', cat.known_author_pct);
+
+            setElTxt('meta-desc-cnt', fmtN(cat.with_description));
+            setElTxt('meta-desc-tot', fmtN(cat.total_items));
+            setElTxt('meta-desc-pct', cat.with_description_pct);
+            setBarW('meta-desc-bar', cat.with_description_pct);
+
+            const pubItem = document.getElementById('meta-pub-item');
+            if (pubItem) pubItem.style.display = '';
+            setElTxt('meta-pub-cnt', fmtN(cat.with_publisher));
+            setElTxt('meta-pub-tot', fmtN(cat.total_items));
+            setElTxt('meta-pub-pct', cat.with_publisher_pct);
+            setBarW('meta-pub-bar', cat.with_publisher_pct);
+
+            setElTxt('meta-isbn-cnt', fmtN(cat.with_isbn));
+            setElTxt('meta-isbn-tot', fmtN(cat.total_items));
+            setElTxt('meta-isbn-pct', cat.with_isbn_pct);
+            setBarW('meta-isbn-bar', cat.with_isbn_pct);
+
+            setElTxt('meta-cov-cnt', fmtN(cat.with_cover));
+            setElTxt('meta-cov-tot', fmtN(cat.total_items));
+            setElTxt('meta-cov-pct', cat.with_cover_pct);
+            setBarW('meta-cov-bar', cat.with_cover_pct);
+
+            setElTxt('explorer-tab-title', 'epubmeta Enrichments & Quarantine Explorer');
+            setElTxt('explorer-total-count', fmtN(conv.total_processed));
+            setElTxt('kpi-total-processed', fmtN(conv.total_processed));
+            setElTxt('panel-processed-cnt', fmtN(conv.total_processed));
+            setElTxt('kpi-rem-enrich', fmtN(conv.remaining_to_enrich));
+            setElTxt('panel-rem-enrich-cnt', fmtN(conv.remaining_to_enrich));
+        } else {
+            setElTxt('kpi-items-scope-label', `Catalog Items (${selectedRow.label})`);
+            setElTxt('kpi-total-items', fmtN(selectedRow.total_items));
+            setElTxt('kpi-files-scope-label', `Physical Files (${selectedRow.label})`);
+            setElTxt('kpi-total-files', fmtN(selectedRow.total_files));
+            setElTxt('kpi-rich-scope-label', `Enriched / Complete (${selectedRow.label})`);
+            setElTxt('kpi-rich-cov-pct', selectedRow.enriched_pct);
+            setElTxt('kpi-rich-isbn', fmtN(selectedRow.with_id));
+            setElTxt('kpi-rich-isbn-pct', selectedRow.with_id_pct);
+            setElTxt('kpi-rich-cover', fmtN(selectedRow.with_cover));
+            setElTxt('kpi-rich-cover-pct', selectedRow.with_cover_pct);
+            setElTxt('kpi-toc-entries', fmtN(selectedRow.toc_entries));
+            setElTxt('kpi-toc-items', fmtN(selectedRow.toc_items));
+
+            setElTxt('type-bd-total-items', fmtN(selectedRow.total_items));
+            setElTxt('type-bd-total-files', fmtN(selectedRow.total_files));
+            setElTxt('type-bd-toc-items', fmtN(selectedRow.toc_items));
+            setElTxt('type-bd-toc-entries', fmtN(selectedRow.toc_entries));
+
+            setElTxt('meta-panel-subtitle', `Field-level metadata health across ${fmtN(selectedRow.total_items)} ${selectedRow.label} items`);
+            setElTxt('meta-panel-files-cnt', fmtN(selectedRow.total_files));
+            const authLbl = document.getElementById('meta-author-label');
+            if (authLbl) authLbl.innerHTML = '<i class="fa-solid fa-check-double purple"></i> Enriched / Verified';
+            setElTxt('meta-author-cnt', fmtN(selectedRow.enriched_items));
+            setElTxt('meta-author-tot', fmtN(selectedRow.total_items));
+            setElTxt('meta-author-pct', selectedRow.enriched_pct);
+            setBarW('meta-author-bar', selectedRow.enriched_pct);
+
+            setElTxt('meta-desc-cnt', fmtN(selectedRow.with_description));
+            setElTxt('meta-desc-tot', fmtN(selectedRow.total_items));
+            setElTxt('meta-desc-pct', selectedRow.with_description_pct);
+            setBarW('meta-desc-bar', selectedRow.with_description_pct);
+
+            const pubItem = document.getElementById('meta-pub-item');
+            if (pubItem) pubItem.style.display = 'none';
+
+            setElTxt('meta-isbn-cnt', fmtN(selectedRow.with_id));
+            setElTxt('meta-isbn-tot', fmtN(selectedRow.total_items));
+            setElTxt('meta-isbn-pct', selectedRow.with_id_pct);
+            setBarW('meta-isbn-bar', selectedRow.with_id_pct);
+
+            setElTxt('meta-cov-cnt', fmtN(selectedRow.with_cover));
+            setElTxt('meta-cov-tot', fmtN(selectedRow.total_items));
+            setElTxt('meta-cov-pct', selectedRow.with_cover_pct);
+            setBarW('meta-cov-bar', selectedRow.with_cover_pct);
+
+            setElTxt('explorer-tab-title', `${selectedRow.label} Explorer`);
+            setElTxt('explorer-total-count', fmtN(currentStatusType === 'BOOK' ? conv.total_processed : selectedRow.total_items));
+            setElTxt('kpi-total-processed', fmtN(currentStatusType === 'BOOK' ? conv.total_processed : selectedRow.enriched_items));
+            setElTxt('panel-processed-cnt', fmtN(currentStatusType === 'BOOK' ? conv.total_processed : selectedRow.enriched_items));
+            setElTxt('kpi-rem-enrich', fmtN(selectedRow.remaining_to_enrich));
+            setElTxt('panel-rem-enrich-cnt', fmtN(selectedRow.remaining_to_enrich));
+        }
+    }
+
+    function setStatusTypeFilter(typeKey, updateUrl = true) {
+        const cleanType = (typeKey || 'ALL').toUpperCase();
+        const validBtn = document.querySelector(`#status-type-pills .filter-pill-btn[data-type="${cleanType}"]`);
+        currentStatusType = validBtn ? cleanType : 'ALL';
+
+        if (updateUrl && window.history && window.history.replaceState) {
+            const url = new URL(window.location.href);
+            if (currentStatusType === 'ALL') {
+                url.searchParams.delete('type');
+            } else {
+                url.searchParams.set('type', currentStatusType);
+            }
+            window.history.replaceState({}, '', url.toString());
+        }
+
+        applyStatusTypeMetrics();
+        loadExplorerItems(0);
+    }
 
     // History Chart State
     let historyChartInstance = null;
@@ -1475,7 +1770,8 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
         QUARANTINED: { label: 'Quarantined', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.2)' },
         FAILED: { label: 'Failed', color: '#f97316', bg: 'rgba(249, 115, 22, 0.2)' },
         CACHE: { label: 'Local Metadata Cache', color: '#ec4899', bg: 'rgba(236, 72, 153, 0.2)' },
-        TRACKED: { label: 'Tracked File States (BookDB)', color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.2)' }
+        TRACKED: { label: 'Tracked File States (BookDB)', color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.2)' },
+        MAGAZINE: { label: 'Periodicals / Magazines (Covers & TOC)', color: '#06b6d4', bg: 'rgba(6, 182, 212, 0.2)' }
     };
 
     async function openHistoryChartModal(seriesKey = 'ALL') {
@@ -1488,16 +1784,6 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
 
     function closeHistoryChartModal() {
         const modal = document.getElementById('history-chart-modal');
-        if (modal) modal.classList.remove('open');
-    }
-
-    function openAppHelpModal() {
-        const modal = document.getElementById('app-help-modal');
-        if (modal) modal.classList.add('open');
-    }
-
-    function closeAppHelpModal() {
-        const modal = document.getElementById('app-help-modal');
         if (modal) modal.classList.remove('open');
     }
 
@@ -1619,6 +1905,10 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
     }
 
     function browseCurrentChartSeriesInTable() {
+        if (currentChartSeries === 'MAGAZINE') {
+            window.location.href = '/mylibrary/?folder=Periodicals&sort=updated_desc';
+            return;
+        }
         const targetStatus = (currentChartSeries === 'COMPARE' || currentChartSeries === 'CACHE' || currentChartSeries === 'TRACKED') ? 'ALL' : currentChartSeries;
         closeHistoryChartModal();
         filterConversionsByStatus(targetStatus, true);
@@ -1867,6 +2157,7 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
         try {
             const params = new URLSearchParams({
                 status: currentExplorerStatus,
+                type: currentStatusType,
                 q: q,
                 limit: explorerPageSize,
                 offset: currentExplorerOffset
@@ -1894,14 +2185,16 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
         if (pageInfo) {
             const start = total > 0 ? data.offset + 1 : 0;
             const end = Math.min(data.offset + items.length, total);
-            pageInfo.textContent = `Showing ${start.toLocaleString('en-US')}–${end.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} matching records (Filter: ${data.status})`;
+            const typeTag = (data.type && data.type !== 'ALL') ? `Type: ${data.type} · ` : '';
+            pageInfo.textContent = `Showing ${start.toLocaleString('en-US')}–${end.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} matching records (${typeTag}Status: ${data.status})`;
         }
         if (prevBtn) prevBtn.disabled = data.offset <= 0;
         if (nextBtn) nextBtn.disabled = (data.offset + items.length) >= total;
 
         if (!tbody) return;
         if (!items.length) {
-            tbody.innerHTML = `<tr><td colspan="7" class="empty-table-msg">No records found for status <strong>${escHtml(data.status)}</strong>.</td></tr>`;
+            const typeMsg = (data.type && data.type !== 'ALL') ? ` in <strong>${escHtml(data.type)}</strong>` : '';
+            tbody.innerHTML = `<tr><td colspan="7" class="empty-table-msg">No records found for status <strong>${escHtml(data.status)}</strong>${typeMsg}.</td></tr>`;
             return;
         }
 
@@ -2127,7 +2420,7 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
         const rawLink = document.getElementById('modal-raw-stream-link');
         if (rawLink) {
             if (item.file_path) {
-                rawLink.href = `/mylibrary/api/book-preview/raw/?file_path=${encodeURIComponent(item.file_path)}`;
+                rawLink.href = `${catalogDashboardUrl.replace(/\/$/, '')}/api/book-preview/raw/?file_path=${encodeURIComponent(item.file_path)}`;
                 rawLink.style.display = 'inline-flex';
             } else {
                 rawLink.style.display = 'none';
@@ -2953,6 +3246,14 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
 
         tickNextScanCountdown();
 
+        // Initialize Type Filter from URL ?type=... if present
+        try {
+            const initType = (new URLSearchParams(window.location.search).get('type') || '').trim().toUpperCase();
+            if (initType && initType !== 'ALL' && document.querySelector(`#status-type-pills .filter-pill-btn[data-type="${initType}"]`)) {
+                setStatusTypeFilter(initType, false);
+            }
+        } catch (_e) {}
+
         if (toggleBtn) {
             toggleBtn.addEventListener('click', () => {
                 autoRefresh = !autoRefresh;
@@ -3059,7 +3360,7 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                     setNum('kpi-sub-books', data.catalog.books_count);
                     setNum('kpi-sub-mags', data.catalog.magazines_count);
                     setNum('kpi-sub-kindle', data.catalog.kindle_count);
-                    setNum('kpi-sub-audio', data.catalog.audible_count);
+                    setNum('kpi-sub-audio', Number(data.catalog.audible_count || 0) + Number(data.catalog.audiobook_count || 0));
                     setNum('kpi-sub-valid', data.catalog.valid_files);
                     setNum('kpi-sub-drm', data.catalog.drm_files);
                     setNum('kpi-sub-invalid', data.catalog.invalid_files);
@@ -3072,8 +3373,10 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                     setNum('kpi-toc-mag-entries', data.features.toc_mag_entries);
                     setNum('kpi-toc-books', data.features.toc_book_items);
                     setNum('kpi-toc-book-entries', data.features.toc_book_entries);
+                    {% if dashboard.vx_unlocked %}
                     setNum('kpi-toc-vx', data.features.toc_vx_items);
                     setNum('kpi-toc-vx-entries', data.features.toc_vx_entries);
+                    {% endif %}
                     setNum('type-bd-toc-items', data.features.toc_total_items);
                     setNum('type-bd-toc-entries', data.features.toc_total_entries);
                     setNum('kpi-feat-missing-covers', data.features.missing_covers_count);
@@ -3083,8 +3386,24 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                     setNum('kpi-feat-highlights', data.features.highlights_count);
                     setNum('kpi-feat-packt', data.features.packt_books_count);
                 }
+                if (data.backup && data.backup.configured) {
+                    const bTxt = document.getElementById('backup-pill-text');
+                    if (bTxt) {
+                        if (data.backup.is_running) {
+                            bTxt.textContent = 'Backup Running';
+                        } else if (data.backup.ok) {
+                            bTxt.textContent = `Backup Verified (${data.backup.size_human} · ${data.backup.daily_count}/${data.backup.daily_target}D · ${data.backup.weekly_count}/${data.backup.weekly_target}W)`;
+                        } else {
+                            bTxt.textContent = `Backup: ${data.backup.message}`;
+                        }
+                    }
+                }
                 const typeBreakdown = data.enrichment_by_type || (data.catalog && data.catalog.enrichment_by_type) || [];
                 if (Array.isArray(typeBreakdown)) {
+                    latestStatusSnapshot.enrichment_by_type = typeBreakdown;
+                    if (data.catalog) latestStatusSnapshot.catalog = Object.assign({}, latestStatusSnapshot.catalog, data.catalog);
+                    if (data.features) latestStatusSnapshot.features = Object.assign({}, latestStatusSnapshot.features, data.features);
+                    if (data.conversion) latestStatusSnapshot.conversion = Object.assign({}, latestStatusSnapshot.conversion, data.conversion);
                     typeBreakdown.forEach(row => {
                         const t = row.item_type;
                         if (!t) return;
@@ -3092,6 +3411,11 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                         setNum(`tbd-files-${t}`, row.total_files);
                         setNum(`tbd-enr-${t}`, row.enriched_items);
                         setTxt(`tbd-enr-pct-${t}`, `${row.enriched_pct}%`);
+                        if (row.recent_24h_enriched !== undefined) setNum(`tbd-enr-24h-${t}`, row.recent_24h_enriched);
+                        const etaEl = document.getElementById(`tbd-eta-${t}`);
+                        if (etaEl) {
+                            etaEl.textContent = (row.eta_days !== null && row.eta_days !== undefined) ? `· ~${row.eta_days}d ETA` : '';
+                        }
                         const enrBar = document.getElementById(`tbd-enr-bar-${t}`);
                         if (enrBar) enrBar.style.width = `${row.enriched_pct}%`;
                         setNum(`tbd-cov-${t}`, row.with_cover);
@@ -3102,13 +3426,36 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                         setNum(`tbd-desc-${t}`, row.with_description);
                         setNum(`tbd-toc-items-${t}`, row.toc_items);
                         setNum(`tbd-toc-entries-${t}`, row.toc_entries);
-                        setNum(`tbd-rev-${t}`, row.in_review);
-                        setNum(`tbd-nomatch-${t}`, row.no_match);
-                        setNum(`tbd-rem-${t}`, row.remaining_to_enrich);
-                        if (t === 'BOOK' && row.remaining_epubs !== undefined) {
-                            setNum('tbd-rem-epubs-BOOK', row.remaining_epubs);
+                        const revCell = document.getElementById(`tbd-rev-cell-${t}`);
+                        if (revCell) {
+                            const rCnt = Number(row.in_review || 0);
+                            revCell.innerHTML = rCnt > 0
+                                ? `<a href="${escHtml(row.in_review_url || '#')}" style="color:#fbbf24; font-weight:700; text-decoration:none;" id="tbd-rev-${escHtml(t)}">${rCnt.toLocaleString('en-US')}</a>`
+                                : `<span class="text-muted" id="tbd-rev-${escHtml(t)}">0</span>`;
+                        }
+                        const nmCell = document.getElementById(`tbd-nomatch-cell-${t}`);
+                        if (nmCell) {
+                            const nCnt = Number(row.no_match || 0);
+                            nmCell.innerHTML = nCnt > 0
+                                ? `<a href="${escHtml(row.no_match_url || '#')}" style="color:#94a3b8; text-decoration:none;" id="tbd-nomatch-${escHtml(t)}">${nCnt.toLocaleString('en-US')}</a>`
+                                : `<span class="text-muted" id="tbd-nomatch-${escHtml(t)}">0</span>`;
+                        }
+                        const remCell = document.getElementById(`tbd-rem-cell-${t}`);
+                        if (remCell) {
+                            const mCnt = Number(row.remaining_to_enrich || 0);
+                            if (mCnt > 0) {
+                                let extraEp = '';
+                                if (t === 'BOOK' && row.waterfall_url) {
+                                    const epCnt = Number(row.remaining_epubs || 0).toLocaleString('en-US');
+                                    extraEp = `<div style="font-size:0.68rem; margin-top:2px;"><a href="${escHtml(row.waterfall_url)}" style="color:#c084fc; text-decoration:none;"><i class="fa-solid fa-stairs"></i> <span id="tbd-rem-epubs-BOOK">${epCnt}</span> EPUB</a></div>`;
+                                }
+                                remCell.innerHTML = `<a href="${escHtml(row.remaining_url || '#')}" style="color:#38bdf8; font-weight:700; text-decoration:none;" id="tbd-rem-${escHtml(t)}">${mCnt.toLocaleString('en-US')}</a>${extraEp}`;
+                            } else {
+                                remCell.innerHTML = `<span style="color:#4ade80; font-weight:600;" id="tbd-rem-${escHtml(t)}">0</span>`;
+                            }
                         }
                     });
+                    applyStatusTypeMetrics();
                 }
                 if (data.conversion) {
                     setNum('kpi-tracked-files', data.conversion.tracked_files_count);
@@ -3146,9 +3493,12 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
                         setNum('pill-cnt-failed', data.conversion.status_counts.FAILED);
                         setNum('pill-cnt-drm', data.conversion.status_counts.HAS_DRM);
                         setNum('pill-cnt-noisbn', data.conversion.status_counts.NO_ISBN);
+                        setNum('pill-cnt-pending-ai', data.conversion.status_counts.PENDING_AI_BATCH || data.conversion.pending_ai_batch_count || 0);
                         setNum('pill-cnt-ignored', data.conversion.status_counts.IGNORED || 0);
                     }
                 }
+                latestStatusSnapshot = data;
+                applyStatusTypeMetrics();
             } catch (err) {
                 console.error('Status poll error:', err);
             } finally {
@@ -3161,23 +3511,38 @@ python calibre_moon_sync.py pass2 --apply       # Pass 2: Replace Calibre books 
         window.triggerScanNow = async function(btnEl) {
             const labelEl = document.getElementById('start-scan-now-label');
             const iconEl = document.getElementById('start-scan-now-icon');
+            const prevLabel = labelEl ? labelEl.textContent : 'Start Scan Now';
             if (btnEl) btnEl.disabled = true;
             if (iconEl) iconEl.className = 'fa-solid fa-spinner fa-spin';
             if (labelEl) labelEl.textContent = 'Starting...';
+            const controller = new AbortController();
+            const timerId = setTimeout(() => controller.abort(), 12000);
             try {
                 const resp = await fetch(statusApiUrl, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'start_scan' })
+                    body: JSON.stringify({ action: 'start_scan' }),
+                    signal: controller.signal
                 });
+                clearTimeout(timerId);
                 if (resp.ok) {
+                    if (window.showToast) window.showToast('Scan trigger sent to NAS scanner.', 'success');
                     await fetchLiveStatus();
+                } else {
+                    if (labelEl) labelEl.textContent = prevLabel;
+                    if (window.showToast) window.showToast('Failed to trigger scan (HTTP ' + resp.status + ').', 'error');
                 }
             } catch (err) {
                 console.error('Error starting scan:', err);
+                if (labelEl) labelEl.textContent = prevLabel;
+                if (window.showToast) window.showToast('Scan trigger failed or timed out.', 'error');
             } finally {
+                clearTimeout(timerId);
                 if (btnEl) btnEl.disabled = false;
                 if (iconEl) iconEl.className = 'fa-solid fa-play';
+                if (labelEl && labelEl.textContent === 'Starting...') {
+                    labelEl.textContent = prevLabel;
+                }
             }
         };
 

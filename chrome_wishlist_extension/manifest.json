@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "MyLibrary — Book Sites, Wishlist & Anna's Archive Checker",
-  "version": "1.5.5",
-  "description": "Checks Amazon Wishlists & Book Pages, Barnes & Noble, Springer, Packt, Simon & Schuster, Pearson, McGraw-Hill, Cengage, Wiley, Manning, plus Packt & Springer Owned Title Sync against MyLibrary & Anna's Archive.",
+  "name": "MyLibrary — Book Sites & Wishlist Checker",
+  "version": "1.5.6",
+  "description": "Checks Amazon Wishlists & Book Pages, Barnes & Noble, Springer, Packt, Simon & Schuster, Pearson, McGraw-Hill, Cengage, Wiley, Manning, plus Packt & Springer Owned Title Sync against MyLibrary (with optional Anna's Archive URL support).",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -48,22 +48,14 @@
     "https://*.simonandschuster.co.uk/*",
     "https://*.simonandschuster.ca/*",
     "https://*.simonandschuster.com.au/*",
-    "https://annas-archive.pk/*",
-    "https://*.annas-archive.pk/*",
-    "https://annas-archive.gl/*",
-    "https://*.annas-archive.gl/*",
-    "https://annas-archive.li/*",
-    "https://*.annas-archive.li/*",
-    "https://annas-archive.se/*",
-    "https://*.annas-archive.se/*",
-    "https://annas-archive.org/*",
-    "https://*.annas-archive.org/*"
+    "https://*/*",
+    "http://*/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "MyLibrary — Book Sites, Wishlist & Anna's Archive Checker",
+    "default_title": "MyLibrary — Book Sites & Wishlist Checker",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -98,12 +90,7 @@
       "exclude_matches": [
         "https://*.amazon.com/hz/wishlist/*",
         "https://*.amazon.com/gp/registry/wishlist/*",
-        "https://*.amazon.com/*/wishlist/*",
-        "https://annas-archive.pk/*",
-        "https://annas-archive.gl/*",
-        "https://annas-archive.li/*",
-        "https://annas-archive.se/*",
-        "https://annas-archive.org/*"
+        "https://*.amazon.com/*/wishlist/*"
       ],
       "css": [
         "styles.css"
@@ -117,16 +104,11 @@
     },
     {
       "matches": [
-        "https://annas-archive.pk/*",
-        "https://*.annas-archive.pk/*",
-        "https://annas-archive.gl/*",
-        "https://*.annas-archive.gl/*",
-        "https://annas-archive.li/*",
-        "https://*.annas-archive.li/*",
-        "https://annas-archive.se/*",
-        "https://*.annas-archive.se/*",
-        "https://annas-archive.org/*",
-        "https://*.annas-archive.org/*"
+        "https://*/*",
+        "http://*/*"
+      ],
+      "exclude_matches": [
+        "https://*.amazon.com/*"
       ],
       "css": [
         "styles.css"

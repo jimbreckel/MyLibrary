@@ -80,7 +80,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "name": "mylibrary_search_catalog",
         "description": (
             "Search and filter the 1.33M+ item MyLibrary BookDB catalog and virtual shelves by keyword query "
-            "(title, author, ISBN, description, toc:, cat:, tag:, fletter:, missing:desc, has:desc, has:author, missing:author, missing:year, "
+            "(title, author, ISBN, description, toc:, cat:, tag:, fletter:, tletter:, missing:desc, has:desc, has:author, missing:author, missing:year, "
             "directional year ranges like 1990..2000 [ascending] or 2000..1990 [descending], @yyyy@, is:enriched), "
             "item type, file format, virtual shelf (`enrich_status`), folder, or sort order."
         ),
@@ -131,7 +131,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "mylibrary_update_book",
-        "description": "Update a book's metadata fields (title, authors, publisher, isbn, asin, description) in BookDB.",
+        "description": "Update a book's metadata fields (title, authors, publisher, isbn, asin, pub_date, description) in BookDB.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -141,6 +141,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "publisher": {"type": "string", "description": "Updated publisher"},
                 "isbn": {"type": "string", "description": "Updated ISBN"},
                 "asin": {"type": "string", "description": "Updated ASIN"},
+                "pub_date": {"type": "string", "description": "Updated publication date (YYYY-MM-DD or YYYY, or empty string to clear)"},
                 "description": {"type": "string", "description": "Updated description/synopsis"},
             },
             "required": ["identifier"],
@@ -280,13 +281,30 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["all", "exact_hash", "same_isbn"], "default": "all"},
+                "mode": {"type": "string", "enum": ["all", "exact", "suffix", "dir_fit", "bookmarked"], "default": "all"},
                 "file_format": {"type": "string", "description": "Optional format filter (EPUB, PDF, MOBI, AZW3)"},
                 "query": {"type": "string", "description": "Optional title/author/ISBN search filter"},
                 "page": {"type": "integer", "default": 1},
                 "page_size": {"type": "integer", "default": 25},
                 "refresh": {"type": "boolean", "default": False},
             },
+        },
+    },
+    {
+        "name": "mylibrary_resolve_duplicate",
+        "description": "Safely keep the best file in a duplicate group and move redundant file(s) to `/books_bad/duplicates/`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keep_file_id": {"type": "string", "description": "FileLocation UUID of the copy to keep"},
+                "remove_file_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of redundant FileLocation UUIDs to move to /books_bad/duplicates/",
+                },
+                "allow_unfinished_bookmark": {"type": "boolean", "default": False},
+            },
+            "required": ["keep_file_id", "remove_file_ids"],
         },
     },
     {
@@ -328,7 +346,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "properties": {
                 "status": {
                     "type": "string",
-                    "enum": ["ALL", "SUCCESS", "NEEDS_REVIEW", "NO_ISBN", "NOT_FOUND", "QUARANTINED", "FAILED", "IGNORED"],
+                    "enum": ["ALL", "SUCCESS", "NEEDS_REVIEW", "PENDING_AI_BATCH", "NO_ISBN", "NOT_FOUND", "QUARANTINED", "FAILED", "IGNORED"],
                     "default": "NEEDS_REVIEW",
                     "description": "Enrichment status filter",
                 },
@@ -428,6 +446,23 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "mylibrary_ai_usage",
+        "description": (
+            "View Gemini AI spending/usage analytics (`GET /api/ai-usage/`) or update AI kill-switch/budget settings "
+            "(`suspend_mode`: all|auto|none, `daily_cap_usd`, `gemini_model`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "update"], "default": "status"},
+                "days": {"type": "integer", "default": 30},
+                "suspend_mode": {"type": "string", "enum": ["all", "auto", "none"], "description": "Instant AI suspend toggle"},
+                "daily_cap_usd": {"type": "number", "description": "Daily automated budget cap in USD"},
+                "gemini_model": {"type": "string", "description": "Model name (e.g. gemini-3.5-flash-lite, gemini-3.5-flash)"},
+            },
+        },
+    },
 ]
 
 
@@ -455,7 +490,7 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Any:
     if name == "mylibrary_update_book":
         updates = {
             k: args[k]
-            for k in ("title", "authors", "publisher", "isbn", "asin", "description")
+            for k in ("title", "authors", "publisher", "isbn", "asin", "pub_date", "description")
             if k in args and args[k] is not None
         }
         return client.update_book(args["identifier"], updates)
@@ -519,8 +554,20 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Any:
             page_size=int(args.get("page_size", 25)),
             refresh=bool(args.get("refresh", False)),
         )
+    if name == "mylibrary_resolve_duplicate":
+        return client.resolve_duplicate(
+            keep_file_id=str(args.get("keep_file_id") or ""),
+            remove_file_ids=list(args.get("remove_file_ids") or []),
+            allow_unfinished_bookmark=bool(args.get("allow_unfinished_bookmark", False)),
+        )
     if name == "mylibrary_check_wishlist":
-        return client.check_wishlist(list(args.get("books") or []))
+        norm_books = []
+        for b in list(args.get("books") or []):
+            nb = dict(b)
+            if nb.get("year") and not nb.get("pub_year"):
+                nb["pub_year"] = nb["year"]
+            norm_books.append(nb)
+        return client.check_wishlist(norm_books)
     if name == "mylibrary_list_enrichments":
         return client.list_enrichments(
             status=args.get("status", "NEEDS_REVIEW"),
@@ -550,6 +597,16 @@ def execute_tool(name: str, arguments: Dict[str, Any]) -> Any:
             lines=int(args.get("lines", 50)),
             grep=args.get("grep", ""),
         )
+    if name == "mylibrary_ai_usage":
+        if str(args.get("action") or "status").lower() == "update" or any(
+            args.get(k) is not None for k in ("suspend_mode", "daily_cap_usd", "gemini_model")
+        ):
+            return client.update_ai_usage_settings(
+                suspend_mode=args.get("suspend_mode"),
+                daily_cap_usd=args.get("daily_cap_usd"),
+                gemini_model=args.get("gemini_model"),
+            )
+        return client.get_ai_usage(days=int(args.get("days", 30)))
     raise ValueError(f"Unknown tool: {name}")
 
 

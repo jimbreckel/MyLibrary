@@ -771,7 +771,20 @@ class BookProcessor:
             except Exception:
                 front_text = None
         if not front_text or len(front_text.strip()) < 40:
-            return False
+            clue_parts = [f"FILE PATH / NAME CLUE: {file_path.parent.name}/{file_path.name}"]
+            if candidate_title:
+                clue_parts.append(f"Candidate Title: {candidate_title}")
+            if candidate_author:
+                clue_parts.append(f"Candidate Author: {candidate_author}")
+            if embedded_meta and embedded_meta.title:
+                clue_parts.append(f"Embedded Title: {embedded_meta.title}")
+            if embedded_meta and embedded_meta.authors:
+                clue_parts.append(f"Embedded Authors: {', '.join(embedded_meta.authors)}")
+            if front_text and front_text.strip():
+                clue_parts.append(f"Extracted Snippet: {front_text.strip()}")
+            front_text = "\n".join(clue_parts)
+        else:
+            front_text = f"FILE PATH / NAME CLUE: {file_path.parent.name}/{file_path.name}\n\n{front_text}"
         prompt = self.ai_extractor.build_prompt_for_text(front_text)
         if not prompt:
             return False

@@ -1,13 +1,39 @@
-// Content script injected on Anna's Archive (annas-archive.pk, annas-archive.gl, annas-archive.li, annas-archive.se, annas-archive.org)
+// Content script for optional Anna's Archive domain (active ONLY when annasArchiveUrl is configured and matches current hostname)
 // 1) Acts as a same-origin fetch helper for background search checks
 // 2) Checks Anna's Archive book detail pages (/md5/<hash>) AND search result pages (/search?q=...) against MyLibrary!
 
 (function () {
   'use strict';
 
+  function normalizeAnnasUrl(raw) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) {
+      return `https://${s}`;
+    }
+    return s;
+  }
+
+  function isConfiguredAnnasHost(annasUrl) {
+    const clean = normalizeAnnasUrl(annasUrl);
+    if (!clean) return false;
+    try {
+      const wantHost = new URL(clean).hostname.toLowerCase().replace(/^www\./, '');
+      const curHost = String(window.location.hostname || '').toLowerCase().replace(/^www\./, '');
+      if (!wantHost || !curHost) return false;
+      return curHost === wantHost || curHost.endsWith(`.${wantHost}`);
+    } catch (_) {
+      return false;
+    }
+  }
+
   // --- Part 1: Same-Origin Search Fetch Helper for Background Service Worker ---
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.type !== 'ANNAS_TAB_FETCH_SEARCH') return false;
+    if (!isConfiguredAnnasHost(annasArchiveUrl)) {
+      sendResponse({ ok: false, status: 0, disabled: true });
+      return false;
+    }
 
     const searchPath = `/search?q=${encodeURIComponent(msg.query || '')}`;
     fetch(searchPath, {
@@ -40,6 +66,7 @@
 
   // --- Part 2: Check Anna's Archive /md5/<hash> & /search Pages Against MyLibrary ---
   let mylibraryBaseUrl = 'http://192.168.1.43:8080/mylibrary';
+  let annasArchiveUrl = '';
   const dismissedKeys = new Set();
   const searchResultMap = new Map();
   let annasObserver = null;
@@ -101,15 +128,21 @@
         return;
       }
       try {
-        chrome.storage.sync.get({ mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary' }, (syncItems) => {
-          if (!isExtensionContextValid()) {
-            teardownInvalidatedContext();
-            resolve();
-            return;
-          }
-          if (syncItems && syncItems.mylibraryBaseUrl) {
-            mylibraryBaseUrl = String(syncItems.mylibraryBaseUrl).replace(/\/+$/, '');
-          }
+        chrome.storage.sync.get(
+          {
+            mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary',
+            annasArchiveUrl: ''
+          },
+          (syncItems) => {
+            if (!isExtensionContextValid()) {
+              teardownInvalidatedContext();
+              resolve();
+              return;
+            }
+            if (syncItems && syncItems.mylibraryBaseUrl) {
+              mylibraryBaseUrl = String(syncItems.mylibraryBaseUrl).replace(/\/+$/, '');
+            }
+            annasArchiveUrl = normalizeAnnasUrl(syncItems && syncItems.annasArchiveUrl);
           try {
             chrome.storage.local.get({ dismissedWishlistFalsePositives: [] }, (localItems) => {
               const safeLocal = localItems || {};
@@ -525,9 +558,21 @@
     entry.anchorEl.appendChild(badge);
   }
 
+  function removeInjectedAnnasUi() {
+    teardownInvalidatedContext();
+    const md5W = document.getElementById('mylibrary-annas-md5-widget');
+    if (md5W) md5W.remove();
+    document.querySelectorAll('[id^="mylib-annas-sr-badge-"]').forEach((el) => el.remove());
+    searchResultMap.clear();
+  }
+
   async function initAnnasChecker() {
     if (!isExtensionContextValid()) return;
     await loadSettingsAndDismissed();
+    if (!isConfiguredAnnasHost(annasArchiveUrl)) {
+      removeInjectedAnnasUi();
+      return;
+    }
 
     if (/\/md5\/[a-f0-9]{32}/i.test(window.location.pathname)) {
       const book = extractAnnasMd5PageBook();
@@ -584,6 +629,20 @@
       }
     }
   }
+
+  try {
+    if (isExtensionContextValid() && chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (!isExtensionContextValid()) {
+          teardownInvalidatedContext();
+          return;
+        }
+        if (area === 'sync' && ('annasArchiveUrl' in changes || 'mylibraryBaseUrl' in changes)) {
+          initAnnasChecker();
+        }
+      });
+    }
+  } catch (_) {}
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initAnnasChecker);

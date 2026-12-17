@@ -78,7 +78,7 @@ def run_script(script_name, *args):
                     line_str = line.rstrip('\r\n')
                     logger.info(line_str)
                     # Capture summary and finished markers
-                    if any(x in line_str for x in ["Scan Finished", "Sync Finished", "GLOBAL CALIBRE SYNC SUMMARY", "Discovered:", "Synced:", "Failed:", "Skipped:", "[SUMMARY]", "Files to process:", "MyLibrary BookDB:", "[LIMIT REACHED]"]):
+                    if any(x in line_str for x in ["Scan Finished", "Sync Finished", "GLOBAL CALIBRE SYNC SUMMARY", "GLOBAL AUDIOBOOKS SYNC SUMMARY", "[Periodicals Non-AI]", "Discovered:", "Synced:", "Failed:", "Skipped:", "[SUMMARY]", "Files to process:", "MyLibrary BookDB:", "[LIMIT REACHED]"]):
                         summary_lines.append(line_str)
         finally:
             watchdog_stop.set()
@@ -302,16 +302,20 @@ def main():
 
                 summary_reports = {}
 
-                # Run unified book/magazine scanner + epubmeta enricher (single os.walk pass)
+                # Run unified scanner in strict priority order:
+                # 1. Books (/toBooks -> /books) -> 2. Audiobooks (/audiobooks) -> 3. Magazines (/toMags -> /periodicals) -> 4. Adult (/xtoAdult -> /xAdult)
                 sync_files_crashed = False
+                audiobooks_handled_in_unified = False
                 if os.path.exists("sync_files.py"):
                     sf_lines = run_script("sync_files.py")
                     summary_reports["sync_files.py (Unified Sync & Enrichment)"] = sf_lines
                     if any("[ERROR]" in ln for ln in sf_lines):
                         sync_files_crashed = True
+                    if any("GLOBAL AUDIOBOOKS SYNC SUMMARY" in ln for ln in sf_lines):
+                        audiobooks_handled_in_unified = True
 
-                # Run audiobook scanner
-                if os.path.exists("sync_audiobooks.py"):
+                # Fallback audiobook sync only if sync_files.py was unavailable or exited before slot #2
+                if not audiobooks_handled_in_unified and os.path.exists("sync_audiobooks.py"):
                     summary_reports["sync_audiobooks.py"] = run_script("sync_audiobooks.py")
 
                 if has_calibre_config and os.path.exists("sync_calibre.py"):

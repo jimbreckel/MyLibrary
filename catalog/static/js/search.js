@@ -341,33 +341,99 @@ const initCatalogSearch = () => {
     // Auto-suggest Autocomplete Logic
     // ----------------------------------------------------
     const searchInput = document.getElementById('search-input');
+    const searchClearBtn = document.getElementById('search-clear-btn');
     const suggestionsDropdown = document.getElementById('suggestions-dropdown');
     let debounceTimer;
+    let activeSuggestIdx = -1;
+    let suggestAbortCtrl = null;
+    let suggestReqSeq = 0;
+
+    if (searchClearBtn && searchInput) {
+        const syncClearBtn = () => {
+            searchClearBtn.style.display = (searchInput.value && searchInput.value.length > 0) ? 'inline-flex' : 'none';
+        };
+        searchInput.addEventListener('input', syncClearBtn);
+        searchClearBtn.addEventListener('click', () => {
+            searchInput.value = '';
+            syncClearBtn();
+            if (suggestionsDropdown) {
+                suggestionsDropdown.style.display = 'none';
+                activeSuggestIdx = -1;
+            }
+            searchInput.setAttribute('aria-expanded', 'false');
+            searchInput.focus();
+        });
+        syncClearBtn();
+    }
 
     if (searchInput && suggestionsDropdown) {
+        searchInput.setAttribute('role', 'combobox');
+        searchInput.setAttribute('aria-autocomplete', 'list');
+        searchInput.setAttribute('aria-controls', 'suggestions-dropdown');
+        searchInput.setAttribute('aria-expanded', 'false');
+        suggestionsDropdown.setAttribute('role', 'listbox');
+
+        const hideSuggestions = () => {
+            if (suggestAbortCtrl) {
+                try { suggestAbortCtrl.abort(); } catch (_) { }
+                suggestAbortCtrl = null;
+            }
+            suggestionsDropdown.style.display = 'none';
+            activeSuggestIdx = -1;
+            searchInput.setAttribute('aria-expanded', 'false');
+        };
+
+        const highlightSuggestion = (idx) => {
+            const items = suggestionsDropdown.querySelectorAll('.suggestion-item');
+            if (!items.length) {
+                activeSuggestIdx = -1;
+                return;
+            }
+            if (idx < 0) idx = items.length - 1;
+            if (idx >= items.length) idx = 0;
+            activeSuggestIdx = idx;
+            items.forEach((el, i) => {
+                const isActive = (i === idx);
+                el.classList.toggle('active', isActive);
+                el.setAttribute('aria-selected', isActive ? 'true' : 'false');
+                if (isActive) el.scrollIntoView({ block: 'nearest' });
+            });
+        };
+
         const triggerSuggestLookup = () => {
             clearTimeout(debounceTimer);
             const rawVal = searchInput.value;
             const query = rawVal.trim();
 
             if (query.length < 2) {
-                suggestionsDropdown.style.display = 'none';
+                suggestReqSeq += 1;
+                hideSuggestions();
                 return;
             }
 
+            const reqSeq = ++suggestReqSeq;
             debounceTimer = setTimeout(() => {
-                fetch(`${BASE_PREFIX}/api/suggest/?q=${encodeURIComponent(rawVal)}`)
+                if (suggestAbortCtrl) {
+                    try { suggestAbortCtrl.abort(); } catch (_) { }
+                }
+                suggestAbortCtrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                const fetchOpts = suggestAbortCtrl ? { signal: suggestAbortCtrl.signal } : {};
+                fetch(`${BASE_PREFIX}/api/suggest/?q=${encodeURIComponent(rawVal)}`, fetchOpts)
                     .then(response => response.json())
                     .then(data => {
+                        if (reqSeq !== suggestReqSeq) return;
                         suggestionsDropdown.innerHTML = '';
+                        activeSuggestIdx = -1;
                         if (!Array.isArray(data) || data.length === 0) {
-                            suggestionsDropdown.style.display = 'none';
+                            hideSuggestions();
                             return;
                         }
 
                         data.forEach(item => {
                             const div = document.createElement('div');
                             div.className = 'suggestion-item';
+                            div.setAttribute('role', 'option');
+                            div.setAttribute('aria-selected', 'false');
 
                             if (item.kind === 'keyword') {
                                 div.style.borderLeft = '3px solid #38bdf8';
@@ -435,15 +501,25 @@ const initCatalogSearch = () => {
                                         );
                                     });
                                     if (keptKeywords.length > 0) {
-                                        searchInput.value = `${keptKeywords.join(' ')} "${item.title}"`;
+                                        const safeTitle = String(item.title || '').replace(/"/g, ' ').replace(/\s+/g, ' ').trim();
+                                        searchInput.value = `${keptKeywords.join(' ')} "${safeTitle}"`;
                                     } else {
                                         searchInput.value = item.title;
                                     }
                                     suggestionsDropdown.style.display = 'none';
                                     const form = searchInput.closest('form');
                                     if (form) {
-                                        // Clear any active enrich_status/shelf/type/format filters when clicking a specific book suggestion so the clicked item is guaranteed to appear
-                                        form.querySelectorAll('input[name="enrich_status"], input[name="shelf"], input[name="type"], input[name="format"], input[name="folder"], input[name="tag"], input[name="series"]').forEach(el => el.remove());
+                                        // Clear any active shelf/filter/sort inputs when clicking a specific book suggestion so the clicked item is guaranteed to appear at the top
+                                        form.querySelectorAll(
+                                            'input[name="enrich_status"], input[name="shelf"], input[name="type"], input[name="format"], input[name="folder"], input[name="tag"], input[name="series"], input[name="author"], input[name="read_status"], input[name="sort"], input[name="review_type"], input[name="cover_issue"], input[name="selected_id"]'
+                                        ).forEach(el => el.remove());
+                                        if (item.id) {
+                                            const selInp = document.createElement('input');
+                                            selInp.type = 'hidden';
+                                            selInp.name = 'selected_id';
+                                            selInp.value = item.id;
+                                            form.appendChild(selInp);
+                                        }
                                         form.submit();
                                     }
                                 });
@@ -453,12 +529,46 @@ const initCatalogSearch = () => {
                         });
 
                         suggestionsDropdown.style.display = 'block';
+                        searchInput.setAttribute('aria-expanded', 'true');
                     })
-                    .catch(err => console.error('Error loading suggestions:', err));
+                    .catch(err => {
+                        if (err && err.name === 'AbortError') return;
+                        console.error('Error loading suggestions:', err);
+                    });
             }, 220);
         };
 
         searchInput.addEventListener('input', triggerSuggestLookup);
+        searchInput.addEventListener('keydown', (e) => {
+            if (e.isComposing) return;
+            const dropdownOpen = (suggestionsDropdown.style.display === 'block');
+            const items = dropdownOpen ? suggestionsDropdown.querySelectorAll('.suggestion-item') : [];
+
+            if (e.key === 'ArrowDown' && dropdownOpen && items.length) {
+                e.preventDefault();
+                highlightSuggestion(activeSuggestIdx + 1);
+            } else if (e.key === 'ArrowUp' && dropdownOpen && items.length) {
+                e.preventDefault();
+                highlightSuggestion(activeSuggestIdx <= 0 ? items.length - 1 : activeSuggestIdx - 1);
+            } else if (e.key === 'Enter' || e.keyCode === 13) {
+                e.preventDefault();
+                if (dropdownOpen && activeSuggestIdx >= 0 && items[activeSuggestIdx]) {
+                    items[activeSuggestIdx].click();
+                    return;
+                }
+                clearTimeout(debounceTimer);
+                suggestReqSeq += 1;
+                hideSuggestions();
+                const form = searchInput.closest('form') || document.getElementById('search-form');
+                if (form) {
+                    form.querySelectorAll('input[name="selected_id"]').forEach(el => el.remove());
+                    form.submit();
+                }
+            } else if (e.key === 'Escape' && dropdownOpen) {
+                e.preventDefault();
+                hideSuggestions();
+            }
+        });
 
         window.insertSearchKeyword = function (tokenStr, isPrefix) {
             if (!searchInput) return;
@@ -497,7 +607,7 @@ const initCatalogSearch = () => {
         // Close dropdown when clicking outside
         document.addEventListener('click', (e) => {
             if (!searchInput.contains(e.target) && !suggestionsDropdown.contains(e.target)) {
-                suggestionsDropdown.style.display = 'none';
+                hideSuggestions();
             }
         });
     }
@@ -536,6 +646,11 @@ const initCatalogSearch = () => {
         const amazonPct = parseInt(btn.getAttribute('data-amazon-pct') || '0', 10);
         const amazonDate = btn.getAttribute('data-amazon-date') || '';
         const amazonUrl = btn.getAttribute('data-amazon-url') || '';
+        const counterpartKind = btn.getAttribute('data-counterpart-kind') || '';
+        const counterpartUrl = btn.getAttribute('data-counterpart-url') || '';
+        const counterpartLabel = btn.getAttribute('data-counterpart-label') || '';
+        const counterpartBadge = btn.getAttribute('data-counterpart-badge') || '';
+        const counterpartTooltip = btn.getAttribute('data-counterpart-tooltip') || '';
         let filesData = [];
         try {
             filesData = JSON.parse(btn.getAttribute('data-files') || '[]');
@@ -550,6 +665,7 @@ const initCatalogSearch = () => {
             itemId,
             origItemId: itemId,
             cardEl: modalCardEl || null,
+            type: btn.getAttribute('data-type') || '',
             title,
             authors,
             publisher,
@@ -563,9 +679,12 @@ const initCatalogSearch = () => {
             firstFileId: (filesData[0] && filesData[0].id) ? filesData[0].id : '',
             firstFilePath: (filesData[0] && filesData[0].file_path) ? filesData[0].file_path : ''
         };
-        document.getElementById('modal-title').textContent = title;
-        document.getElementById('modal-authors').innerHTML = renderAuthorLinksHtml(authors);
-        document.getElementById('modal-desc').innerHTML = desc.replace(/\n/g, '<br>');
+        const modalTitleEl = document.getElementById('modal-title');
+        if (modalTitleEl) modalTitleEl.textContent = title;
+        const modalAuthorsEl = document.getElementById('modal-authors');
+        if (modalAuthorsEl) modalAuthorsEl.innerHTML = renderAuthorLinksHtml(authors);
+        const modalDescEl = document.getElementById('modal-desc');
+        if (modalDescEl) modalDescEl.innerHTML = escapeHtml(desc).replace(/\n/g, '<br>');
 
         // Reset Web Cover Finder drawer and Peek Inside drawer
         const finderDrawer = document.getElementById('modal-cover-finder');
@@ -741,6 +860,35 @@ const initCatalogSearch = () => {
         typeBadge.style.position = 'static';
         badgeContainer.appendChild(typeBadge);
 
+        // Populate top action button & clickable badge for Book <==> Audiobook counterpart navigation
+        const modalCounterpartBtn = document.getElementById('modal-btn-counterpart');
+        if (modalCounterpartBtn) {
+            if (counterpartUrl && counterpartKind) {
+                const isAudioTarget = counterpartKind === 'audiobook';
+                modalCounterpartBtn.href = counterpartUrl;
+                modalCounterpartBtn.title = counterpartTooltip || (isAudioTarget ? 'Open matching Audiobook' : 'Open matching Book');
+                modalCounterpartBtn.style.display = 'inline-flex';
+                modalCounterpartBtn.style.background = isAudioTarget ? 'rgba(168,85,247,0.24)' : 'rgba(16,185,129,0.22)';
+                modalCounterpartBtn.style.border = isAudioTarget ? '1px solid rgba(192,132,252,0.72)' : '1px solid rgba(52,211,153,0.68)';
+                modalCounterpartBtn.style.color = isAudioTarget ? '#e9d5ff' : '#6ee7b7';
+                modalCounterpartBtn.innerHTML = `<i class="fa-solid ${isAudioTarget ? 'fa-headphones' : 'fa-book-open'}"></i> ${counterpartLabel || (isAudioTarget ? 'Go to Audiobook' : 'Go to Book')} &nearr;`;
+            } else {
+                modalCounterpartBtn.style.display = 'none';
+                modalCounterpartBtn.removeAttribute('href');
+            }
+        }
+        if (counterpartUrl && counterpartKind) {
+            const isAudioTarget = counterpartKind === 'audiobook';
+            const cpBadge = document.createElement('a');
+            cpBadge.href = counterpartUrl;
+            cpBadge.title = counterpartTooltip || '';
+            cpBadge.style.cssText = isAudioTarget
+                ? 'display:inline-flex; align-items:center; gap:0.3rem; padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; cursor:pointer; background:rgba(168,85,247,0.24); border:1px solid rgba(192,132,252,0.7); color:#e9d5ff;'
+                : 'display:inline-flex; align-items:center; gap:0.3rem; padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; cursor:pointer; background:rgba(16,185,129,0.22); border:1px solid rgba(52,211,153,0.68); color:#6ee7b7;';
+            cpBadge.innerHTML = `<i class="fa-solid ${isAudioTarget ? 'fa-headphones' : 'fa-book-open'}"></i> ${counterpartBadge || (isAudioTarget ? 'Has Audiobook' : 'Has Book')} &nearr;`;
+            badgeContainer.appendChild(cpBadge);
+        }
+
         // Add Publisher / PubDate / Identifiers as general badges
         if (publisher) {
             badgeContainer.appendChild(createBadge(`Publisher: ${publisher}`));
@@ -751,11 +899,40 @@ const initCatalogSearch = () => {
         if (fileDate) {
             badgeContainer.appendChild(createBadge(`File Date: ${fileDate}`));
         }
+        const copyTextToClipboard = (val, label) => {
+            if (!val) return;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(val)
+                    .then(() => window.showToast && window.showToast(`Copied ${label}: ${val}`, 'success'))
+                    .catch(() => window.showToast && window.showToast(`Copy failed for ${label}`, 'error'));
+            }
+        };
         if (isbn) {
-            badgeContainer.appendChild(createBadge(`ISBN: ${isbn}`));
+            const isbnBadge = createBadge(`ISBN: ${isbn}`);
+            isbnBadge.style.cursor = 'pointer';
+            isbnBadge.title = 'Click to copy ISBN';
+            isbnBadge.addEventListener('click', () => copyTextToClipboard(isbn, 'ISBN'));
+            badgeContainer.appendChild(isbnBadge);
         }
         if (asin) {
-            badgeContainer.appendChild(createBadge(`ASIN: ${asin}`));
+            const asinBadge = createBadge(`ASIN: ${asin}`);
+            asinBadge.style.cursor = 'pointer';
+            asinBadge.title = 'Click to copy ASIN';
+            asinBadge.addEventListener('click', () => copyTextToClipboard(asin, 'ASIN'));
+            badgeContainer.appendChild(asinBadge);
+        }
+        if (itemId || isbn || title) {
+            const copyLinkBtn = document.createElement('button');
+            copyLinkBtn.type = 'button';
+            copyLinkBtn.style.cssText = 'display:inline-flex; align-items:center; gap:0.3rem; padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; cursor:pointer; background:rgba(56,189,248,0.14); border:1px solid rgba(56,189,248,0.38); color:#7dd3fc;';
+            copyLinkBtn.innerHTML = '<i class="fa-solid fa-link"></i> Copy Link';
+            copyLinkBtn.title = 'Copy direct catalog search link to clipboard';
+            copyLinkBtn.addEventListener('click', () => {
+                const targetQ = isbn ? `isbn:${isbn}` : title;
+                const directUrl = `${window.location.origin}${BASE_PREFIX}/?q=${encodeURIComponent(targetQ)}`;
+                copyTextToClipboard(directUrl, 'Direct Link');
+            });
+            badgeContainer.appendChild(copyLinkBtn);
         }
 
         if (itemId) {
@@ -809,6 +986,7 @@ const initCatalogSearch = () => {
         }
 
         if (hasEnrichable && itemId) {
+            const isAudioModalType = ['AUDIOBOOK', 'AUDIBLE'].includes(String(type || '').toUpperCase());
             const enrichModalBtn = document.createElement('button');
             enrichModalBtn.type = 'button';
             enrichModalBtn.id = 'modal-top-enrich-btn';
@@ -816,8 +994,8 @@ const initCatalogSearch = () => {
                 ? 'padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; cursor:pointer; background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.45); color:#4ade80;'
                 : 'padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; cursor:pointer; background:rgba(168,85,247,0.22); border:1px solid rgba(168,85,247,0.55); color:#c084fc;';
             enrichModalBtn.innerHTML = isEnriched
-                ? '<i class="fa-solid fa-check"></i> Enriched — Re-Enrich (epubmeta)'
-                : '<i class="fa-solid fa-wand-magic-sparkles"></i> Enrich Metadata Now (epubmeta)';
+                ? (isAudioModalType ? '<i class="fa-solid fa-check"></i> Enriched — Re-Enrich Audiobook' : '<i class="fa-solid fa-check"></i> Enriched — Re-Enrich (epubmeta)')
+                : (isAudioModalType ? '<i class="fa-solid fa-wand-magic-sparkles"></i> Enrich Audiobook Now' : '<i class="fa-solid fa-wand-magic-sparkles"></i> Enrich Metadata Now (epubmeta)');
             enrichModalBtn.addEventListener('click', () => {
                 const currentlyEnr = window._activeModalItem ? Boolean(window._activeModalItem.isEnriched) : isEnriched;
                 triggerOnDemandEnrich({ itemId, force: false, reEnrich: currentlyEnr, btn: enrichModalBtn, updateModal: true });
@@ -965,7 +1143,8 @@ const initCatalogSearch = () => {
                     `;
                 }
                 const fmtUpper = (file.file_format || '').toUpperCase().replace(/^\./, '');
-                const canEnrichFile = ['EPUB', 'PDF', 'MOBI', 'AZW', 'AZW3', 'PRC', 'PDB', 'FB2', 'CBZ', 'CBR', 'DJVU', 'TXT', 'RTF', 'DOC', 'DOCX', 'LIT'].includes(fmtUpper);
+                const isAudioFileRow = String(file.file_path || '').startsWith('/audiobooks/') || ['M4B', 'M4A', 'MP3', 'OPUS', 'OGG', 'FLAC', 'AAXC', 'AAX'].includes(fmtUpper);
+                const canEnrichFile = ['EPUB', 'PDF', 'MOBI', 'AZW', 'AZW3', 'PRC', 'PDB', 'FB2', 'CBZ', 'CBR', 'DJVU', 'TXT', 'RTF', 'DOC', 'DOCX', 'LIT'].includes(fmtUpper) || isAudioFileRow;
                 const enrichFileBtn = canEnrichFile ? (
                     fileEnriched ? `
                         <button type="button" class="btn-enrich-file" data-file-id="${file.id || ''}" data-item-id="${itemId}" data-force="true" style="padding:0.25rem 0.6rem; font-size:0.75rem; border-radius:4px; background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.45); color:#4ade80; cursor:pointer; display:inline-flex; align-items:center; gap:0.25rem;" title="Already enriched by epubmeta — click to re-enrich">
@@ -4873,12 +5052,16 @@ const initCatalogSearch = () => {
                             if (covActRow) covActRow.remove();
                         }
                     }
-                } else if (btnEl) {
-                    btnEl.disabled = false;
-                    btnEl.innerHTML = '<i class="fa-solid fa-check"></i> Keep Cover';
+                } else {
+                    if (window.showToast) window.showToast(res.error || 'Failed to dismiss cover flag.', 'error');
+                    if (btnEl) {
+                        btnEl.disabled = false;
+                        btnEl.innerHTML = '<i class="fa-solid fa-check"></i> Keep Cover';
+                    }
                 }
             })
-            .catch(() => {
+            .catch((err) => {
+                if (window.showToast) window.showToast(`Network error keeping cover: ${err && err.message ? err.message : 'failed'}`, 'error');
                 if (btnEl) {
                     btnEl.disabled = false;
                     btnEl.innerHTML = '<i class="fa-solid fa-check"></i> Keep Cover';
@@ -7230,9 +7413,47 @@ const initCatalogSearch = () => {
                     setCardMovedToMagsState(targetId, data.file_id || '', data.moved_files || [], data.message, data);
                     return;
                 }
+                if (data.ok && data.item_deleted) {
+                    const targetId = itemId || data.requested_item_id || data.item_id;
+                    adjustLiveEnrichCounters({
+                        needsEnrichingDelta: wasInReview ? 0 : -1,
+                        needsReviewDelta: wasInReview ? -1 : 0,
+                    });
+                    btn.disabled = true;
+                    btn._wasInReview = false;
+                    btn._reviewData = null;
+                    btn.removeAttribute('data-review-json');
+                    btn.innerHTML = `<i class="fa-solid fa-trash-can"></i> Empty Folder Removed`;
+                    btn.style.background = 'rgba(148,163,184,0.18)';
+                    btn.style.borderColor = 'rgba(148,163,184,0.45)';
+                    btn.style.color = '#cbd5e1';
+                    btn.title = data.message || 'Removed empty folder entry from catalog';
+                    if (reBtn) reBtn.style.display = 'none';
+                    const cardElDel = targetId ? document.getElementById(`card-${targetId}`) : null;
+                    if (cardElDel) {
+                        cardElDel.setAttribute('data-enrich-bucket', 'pruned');
+                        cardElDel.style.opacity = '0.48';
+                        const descElDel = cardElDel.querySelector('.card-description');
+                        if (descElDel && (data.description || data.message)) {
+                            descElDel.textContent = data.description || data.message;
+                        }
+                        const covActDel = cardElDel.querySelector('.card-cover-actions-row');
+                        if (covActDel) covActDel.remove();
+                    }
+                    return;
+                }
                 if (data.ok) {
                     const targetId = itemId || data.requested_item_id || data.item_id;
-                    transitionCardEnrichBucket(targetId, 'enriched', wasInReview ? 'needs_review' : 'needs_enriching');
+                    if (data.ghost_pruned) {
+                        const cardGhost = targetId ? document.getElementById(`card-${targetId}`) : null;
+                        if (cardGhost) cardGhost.setAttribute('data-enrich-bucket', 'enriched');
+                        adjustLiveEnrichCounters({
+                            needsEnrichingDelta: wasInReview ? 0 : -1,
+                            needsReviewDelta: wasInReview ? -1 : 0,
+                        });
+                    } else {
+                        transitionCardEnrichBucket(targetId, 'enriched', wasInReview ? 'needs_review' : 'needs_enriching');
+                    }
                     btn.disabled = false;
                     btn._wasInReview = false;
                     btn._reviewData = null;

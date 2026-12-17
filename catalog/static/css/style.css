@@ -8,7 +8,7 @@
     --panel-glow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
     --text-primary: #f3f4f6;
     --text-secondary: #9ca3af;
-    --text-muted: #6b7280;
+    --text-muted: #94a3b8;
     
     /* Neon Colors */
     --accent-purple: #a855f7;
@@ -33,7 +33,7 @@ body {
     background: var(--bg-gradient);
     color: var(--text-primary);
     min-height: 100vh;
-    overflow-x: hidden;
+    overflow-x: clip;
     padding: 2rem 5% 4rem 5%;
 }
 
@@ -89,6 +89,8 @@ header {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem 1rem;
     margin-bottom: 2.5rem;
 }
 
@@ -174,6 +176,7 @@ header {
 
 .search-input {
     flex: 1;
+    min-width: 0;
     background: transparent;
     border: none;
     outline: none;
@@ -181,6 +184,29 @@ header {
     font-size: 1.1rem;
     padding: 0.6rem 0;
     font-family: var(--font-inter);
+}
+
+.search-clear-btn {
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    width: 1.65rem;
+    height: 1.65rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 1rem;
+    line-height: 1;
+    margin-right: 0.55rem;
+    flex-shrink: 0;
+    transition: background 0.15s, color 0.15s;
+}
+
+.search-clear-btn:hover {
+    background: rgba(248, 113, 113, 0.2);
+    color: #fca5a5;
 }
 
 .search-input::placeholder {
@@ -231,8 +257,9 @@ header {
     align-items: center;
 }
 
-.suggestion-item:hover {
-    background: rgba(168, 85, 247, 0.15);
+.suggestion-item:hover,
+.suggestion-item.active {
+    background: rgba(168, 85, 247, 0.18);
 }
 
 .suggestion-item .s-title {
@@ -265,6 +292,10 @@ header {
     .layout-container {
         grid-template-columns: 1fr;
     }
+    .sidebar {
+        position: static;
+        max-height: none;
+    }
 }
 
 /* Sidebar Filters */
@@ -278,6 +309,8 @@ header {
     align-self: start;
     position: sticky;
     top: 2rem;
+    max-height: calc(100vh - 2rem);
+    overflow-y: auto;
 }
 
 .filter-section {
@@ -402,6 +435,7 @@ header {
     display: flex;
     flex-direction: column;
     height: 100%;
+    min-width: 0;
     position: relative;
     box-shadow: var(--panel-glow);
     transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.3s, box-shadow 0.3s;
@@ -466,6 +500,8 @@ header {
     display: flex;
     flex-direction: column;
     flex: 1;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .card-title {
@@ -501,10 +537,15 @@ header {
     border-top: 1px solid rgba(255,255,255,0.05);
     padding-top: 0.8rem;
     margin-top: auto;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .card-files-list {
     list-style: none;
+    min-width: 0;
+    max-width: 100%;
+    padding: 0;
 }
 
 .file-link-item {
@@ -513,6 +554,10 @@ header {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
     margin-bottom: 0.4rem;
     padding: 0.3rem 0.5rem;
     background: rgba(255,255,255,0.02);
@@ -527,11 +572,25 @@ header {
     border-radius: 4px;
     background: rgba(255,255,255,0.1);
     color: var(--text-primary);
+    flex-shrink: 0;
 }
 
 .file-size {
     font-size: 0.75rem;
     color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.file-name-label {
+    flex: 1 1 0%;
+    width: 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.72rem;
+    color: #94a3b8;
+    margin: 0;
 }
 
 .btn-details {
@@ -948,7 +1007,9 @@ header {
 .catalog-grid.list-view .media-card {
     flex-direction: row;
     align-items: center;
-    height: 100px;
+    min-height: 100px;
+    height: auto;
+    overflow: visible;
     padding: 0;
 }
 
@@ -1034,6 +1095,12 @@ header {
     margin-bottom: 0;
     padding: 0.25rem 0.5rem;
     white-space: nowrap;
+}
+
+.catalog-grid.list-view .file-name-label {
+    flex: 0 1 auto;
+    width: auto;
+    max-width: 145px;
 }
 
 .catalog-grid.list-view .btn-details {
@@ -1768,4 +1835,88 @@ header {
 .author-clear-link:hover {
     color: #f87171;
     opacity: 1;
+}
+
+/* Active Navigation Pill */
+.nav-active-pill {
+    background: rgba(56, 189, 248, 0.18) !important;
+    border-color: rgba(56, 189, 248, 0.6) !important;
+    color: #7dd3fc !important;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.22);
+}
+
+/* Global Toast Notifications */
+.global-toast-container {
+    position: fixed;
+    bottom: 1.25rem;
+    right: 1.25rem;
+    z-index: 11000;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    pointer-events: none;
+    max-width: min(380px, calc(100vw - 2.5rem));
+}
+
+.global-toast {
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #f8fafc;
+    padding: 0.65rem 0.95rem;
+    border-radius: 10px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.22s ease, transform 0.22s ease;
+    pointer-events: auto;
+}
+
+.global-toast.visible {
+    opacity: 1;
+    transform: translateY(0);
+}
+
+.global-toast-success {
+    border-color: rgba(74, 222, 128, 0.6);
+    color: #86efac;
+}
+
+.global-toast-error {
+    border-color: rgba(248, 113, 113, 0.65);
+    color: #fecaca;
+}
+
+/* Back to Top Floating Button */
+#back-to-top-btn {
+    position: fixed;
+    bottom: 1.25rem;
+    left: 1.25rem;
+    z-index: 9500;
+    width: 2.5rem;
+    height: 2.5rem;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #38bdf8;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: opacity 0.2s ease, transform 0.2s ease, background 0.15s ease;
+}
+
+#back-to-top-btn.visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0);
+}
+
+#back-to-top-btn:hover {
+    background: rgba(56, 189, 248, 0.2);
 }

@@ -43,15 +43,15 @@ def get_client_ip(request: HttpRequest) -> str:
     (e.g. DevStack Nginx on 172.x / 192.168.x / 127.0.0.1), inspect X-Forwarded-For / X-Real-IP.
     """
     remote_addr = (request.META.get('REMOTE_ADDR') or '').strip()
-    xff = (request.META.get('HTTP_X_FORWARDED_FOR') or '').strip()
-    x_real = (request.META.get('HTTP_X_REAL_IP') or '').strip()
-
-    if xff:
-        first_hop = xff.split(',')[0].strip()
-        if first_hop:
-            return first_hop
-    if x_real:
-        return x_real
+    if not remote_addr or is_lan_or_trusted_ip(remote_addr):
+        xff = (request.META.get('HTTP_X_FORWARDED_FOR') or '').strip()
+        x_real = (request.META.get('HTTP_X_REAL_IP') or '').strip()
+        if xff:
+            first_hop = xff.split(',')[0].strip()
+            if first_hop:
+                return first_hop
+        if x_real:
+            return x_real
     return remote_addr or '127.0.0.1'
 
 
@@ -116,7 +116,10 @@ def is_request_external(request: HttpRequest) -> bool:
 def _is_ip_locked_out(ip_str: str) -> bool:
     now = time.time()
     recent = [ts for ts in _FAILED_ATTEMPTS.get(ip_str, []) if now - ts < _LOCKOUT_SECONDS]
-    _FAILED_ATTEMPTS[ip_str] = recent
+    if recent:
+        _FAILED_ATTEMPTS[ip_str] = recent
+    else:
+        _FAILED_ATTEMPTS.pop(ip_str, None)
     return len(recent) >= _MAX_FAILEMPTS_THRESHOLD()
 
 
@@ -126,6 +129,13 @@ def _MAX_FAILEMPTS_THRESHOLD() -> int:
 
 def _record_failed_attempt(ip_str: str) -> None:
     now = time.time()
+    if len(_FAILED_ATTEMPTS) > 500:
+        stale_ips = [
+            k for k, v in list(_FAILED_ATTEMPTS.items())
+            if not any(now - ts < _LOCKOUT_SECONDS for ts in v)
+        ]
+        for k in stale_ips:
+            _FAILED_ATTEMPTS.pop(k, None)
     recent = [ts for ts in _FAILED_ATTEMPTS.get(ip_str, []) if now - ts < _WINDOW_SECONDS]
     recent.append(now)
     _FAILED_ATTEMPTS[ip_str] = recent
@@ -220,9 +230,6 @@ def check_request_authenticated(request: HttpRequest) -> Tuple[bool, Optional[st
                 u, p = decoded.split(':', 1)
                 if verify_credentials(request, u, p):
                     _clear_failed_attempts(client_ip)
-                    if hasattr(request, 'session'):
-                        request.session['mylibrary_authenticated'] = True
-                        request.session['mylibrary_user'] = u
                     return True, None
         except Exception:
             pass
@@ -260,8 +267,12 @@ class ExternalAccessSecurityMiddleware:
         ):
             return self.get_response(request)
 
-        # Internal scanner sync endpoints already enforce Bearer SCANNER_API_TOKEN
-        if '/api/sync/' in path:
+        # Token-protected scanner endpoints enforce Bearer SCANNER_API_TOKEN;
+        # Amazon / Owned / KU sync endpoints have authentication_classes=[] for LAN ease,
+        # so require middleware auth when accessed from outside the trusted LAN.
+        if '/api/sync/' in path and not any(
+            s in path for s in ('/api/sync/amazon/', '/api/sync/owned/', '/api/sync/ku-history/')
+        ):
             try:
                 return self.get_response(request)
             finally:

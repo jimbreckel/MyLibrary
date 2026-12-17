@@ -2,17 +2,28 @@
 
 const DEFAULT_SETTINGS = {
   mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary',
-  annasBaseUrl: 'https://annas-archive.pk',
+  annasArchiveUrl: '',
   autoCheckAnnasForMissing: false
 };
+
+function normalizeAnnasUrl(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s)) {
+    return `https://${s}`;
+  }
+  return s;
+}
 
 async function getSettings() {
   return new Promise((resolve) => {
     chrome.storage.sync.get(DEFAULT_SETTINGS, (items) => {
+      const annasBaseUrl = normalizeAnnasUrl(items.annasArchiveUrl);
       resolve({
         mylibraryBaseUrl: (items.mylibraryBaseUrl || DEFAULT_SETTINGS.mylibraryBaseUrl).replace(/\/+$/, ''),
-        annasBaseUrl: (items.annasBaseUrl || DEFAULT_SETTINGS.annasBaseUrl).replace(/\/+$/, ''),
-        autoCheckAnnasForMissing: Boolean(items.autoCheckAnnasForMissing)
+        annasBaseUrl,
+        annasArchiveUrl: annasBaseUrl,
+        autoCheckAnnasForMissing: Boolean(items.autoCheckAnnasForMissing && annasBaseUrl)
       });
     });
   });
@@ -265,25 +276,24 @@ function parseAnnasSearchHtml(html, book, annasBaseUrl, query, queryMode = 'titl
   };
 }
 
-async function fetchAnnasViaOpenTab(query) {
+async function fetchAnnasViaOpenTab(query, annasBaseUrl) {
+  if (!annasBaseUrl) return null;
+  let tabPatterns = [];
+  try {
+    const parsed = new URL(annasBaseUrl);
+    const baseHost = parsed.hostname.replace(/^www\./i, '');
+    tabPatterns = [
+      `${parsed.protocol}//${parsed.host}/*`,
+      `${parsed.protocol}//*.${baseHost}/*`
+    ];
+  } catch (_) {
+    return null;
+  }
   return new Promise((resolve) => {
     chrome.tabs.query(
-      {
-        url: [
-          'https://annas-archive.pk/*',
-          'https://*.annas-archive.pk/*',
-          'https://annas-archive.gl/*',
-          'https://*.annas-archive.gl/*',
-          'https://annas-archive.li/*',
-          'https://*.annas-archive.li/*',
-          'https://annas-archive.se/*',
-          'https://*.annas-archive.se/*',
-          'https://annas-archive.org/*',
-          'https://*.annas-archive.org/*'
-        ]
-      },
+      { url: tabPatterns },
       (tabs) => {
-        if (!tabs || tabs.length === 0) {
+        if (chrome.runtime.lastError || !tabs || tabs.length === 0) {
           resolve(null);
           return;
         }
@@ -304,10 +314,13 @@ async function fetchAnnasViaOpenTab(query) {
 }
 
 async function runSingleAnnasQuery(query, book, annasBaseUrl, queryMode) {
+  if (!annasBaseUrl) {
+    return { ok: false, disabled: true, error: "Anna's Archive URL is not configured." };
+  }
   const searchUrl = `${annasBaseUrl}/search?q=${encodeURIComponent(query)}`;
 
-  // 1. If user has an annas-archive.pk tab open, prefer same-origin tab fetch first
-  const tabResp = await fetchAnnasViaOpenTab(query);
+  // 1. If user has a configured Anna's Archive tab open, prefer same-origin tab fetch first
+  const tabResp = await fetchAnnasViaOpenTab(query, annasBaseUrl);
   if (tabResp && tabResp.ok && tabResp.html) {
     return parseAnnasSearchHtml(tabResp.html, book, tabResp.origin || annasBaseUrl, query, queryMode);
   }
@@ -351,6 +364,15 @@ async function runSingleAnnasQuery(query, book, annasBaseUrl, queryMode) {
 async function checkBookOnAnnasArchive(book) {
   const settings = await getSettings();
   const annasBaseUrl = settings.annasBaseUrl;
+  if (!annasBaseUrl) {
+    return {
+      ok: false,
+      disabled: true,
+      found: false,
+      count: 0,
+      error: "Anna's Archive URL is blank (disabled in extension settings)."
+    };
+  }
 
   const isbns = collectBookIsbns(book);
   const primaryIsbn = isbns[0] || '';
@@ -1392,7 +1414,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
 
   if (msg.type === 'PING_BACKGROUND') {
-    sendResponse({ ok: true, bgVersion: '1.5.5', supportsKuAutomation: true });
+    sendResponse({ ok: true, bgVersion: '1.5.6', supportsKuAutomation: true });
     return false;
   }
 
@@ -1502,6 +1524,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'OPEN_ANNAS_SESSION_TAB') {
     getSettings().then((settings) => {
+      if (!settings.annasBaseUrl) {
+        sendResponse({ ok: false, disabled: true, error: "Anna's Archive URL is blank (disabled)." });
+        return;
+      }
       chrome.tabs.create({ url: settings.annasBaseUrl, active: true }, (tab) => {
         sendResponse({ ok: true, tabId: tab ? tab.id : null });
       });

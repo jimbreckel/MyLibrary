@@ -4,6 +4,37 @@
 {% block title %}MyLibrary - Advanced Catalog Search{% endblock %}
 
 {% block content %}
+<style>
+    .media-card,
+    .card-body,
+    .card-meta-info,
+    .card-files-list {
+        min-width: 0;
+        max-width: 100%;
+    }
+    .file-link-item {
+        min-width: 0;
+        max-width: 100%;
+        overflow: hidden;
+        gap: 0.4rem;
+    }
+    .file-name-label {
+        flex: 1 1 0%;
+        width: 0;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.72rem;
+        color: #94a3b8;
+        margin: 0;
+    }
+    .catalog-grid.list-view .file-name-label {
+        flex: 0 1 auto;
+        width: auto;
+        max-width: 145px;
+    }
+</style>
 <!-- Header & Logo -->
 <header>
     <div class="logo-section" id="brand-logo-trigger" style="user-select:none; cursor:pointer;"
@@ -75,12 +106,24 @@
             <i class="fa-solid fa-microchip" style="color:#4ade80;"></i>
             <span>AI Usage</span>
         </a>
+        <a href="{% url 'catalog:backup_activity_dashboard' %}" class="stat-badge nav-dashboard-btn"
+            title="Open NAS Backup Activity, Snapshots &amp; Run Controls">
+            <i class="fa-solid fa-shield-halved" style="color:#38bdf8;"></i>
+            <span>Backups</span>
+        </a>
         <button type="button" class="stat-badge nav-dashboard-btn"
-            onclick="document.getElementById('index-help-modal').style.display='flex';"
+            onclick="window.openAppHelpModal()"
             title="Open Help, CLI, REST API &amp; MCP Reference" style="cursor:pointer;">
             <i class="fa-solid fa-circle-question" style="color:#f472b6;"></i>
             <span>Help &amp; CLI/MCP</span>
         </button>
+        {% if user.is_authenticated %}
+        <a href="{% url 'catalog:logout' %}" class="stat-badge nav-dashboard-btn"
+            title="Sign out ({{ user.username }})">
+            <i class="fa-solid fa-right-from-bracket" style="color:#94a3b8;"></i>
+            <span>Logout</span>
+        </a>
+        {% endif %}
     </div>
 </header>
 
@@ -107,12 +150,27 @@
         {% if selected_enrich_status %}
         <input type="hidden" name="enrich_status" value="{{ selected_enrich_status }}">
         {% endif %}
+        {% if selected_shelf %}
+        <input type="hidden" name="shelf" value="{{ selected_shelf }}">
+        {% endif %}
+        {% if selected_sort %}
+        <input type="hidden" name="sort" value="{{ selected_sort }}">
+        {% endif %}
+        {% if selected_author %}
+        <input type="hidden" name="author" value="{{ selected_author }}">
+        {% endif %}
+        {% if selected_read_status %}
+        <input type="hidden" name="read_status" value="{{ selected_read_status }}">
+        {% endif %}
 
         <div class="search-bar-container">
             <i class="fa-solid fa-magnifying-glass search-icon"></i>
             <input type="text" name="q" value="{{ search_query }}"
-                placeholder="Search books or use keywords: author:Asimov title:Foundation toc:Ontology cat:Fiction format:epub 1990..2000 (or 2000..1990) is:enriched..."
+                placeholder="Search books or use keywords: author:Asimov title:Foundation toc:Ontology cat:Fiction format:epub 1990..2000 is:enriched..."
                 class="search-input" id="search-input" autocomplete="off">
+            <button type="button" id="search-clear-btn" class="search-clear-btn"
+                aria-label="Clear search query" title="Clear search"
+                style="{% if not search_query %}display:none;{% endif %}">&times;</button>
             <button type="submit" class="search-btn">Search</button>
         </div>
 
@@ -175,18 +233,36 @@
             <button type="button" onclick="window.insertSearchKeyword('toc:', true)"
                 title="Search extracted Table of Contents articles, stories, conference papers &amp; contributor authors (e.g. toc:&quot;Connie Willis&quot; or toc:Ontology)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.45); color:#38bdf8; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; font-weight:700; cursor:pointer;">toc:</button>
+            <button type="button" onclick="window.insertSearchKeyword('&quot;&quot;', true)"
+                title="Match exact whole word or phrase in title/author"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.3); color:#7dd3fc; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">"word"</button>
+            <button type="button" onclick="window.insertSearchKeyword('fletter:', true)"
+                title="1st character of filename (A-Z, 0-9, or #)"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.3); color:#7dd3fc; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">fletter:</button>
+            <button type="button" onclick="window.insertSearchKeyword('tletter:', true)"
+                title="1st character of title (A-Z, 0-9, or #)"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.3); color:#7dd3fc; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">tletter:</button>
             <button type="button" onclick="window.insertSearchKeyword('format:epub', false)"
                 title="Only EPUB files (or format:pdf, format:mobi, -format:pdf)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(168,85,247,0.3); color:#d8b4fe; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">format:epub</button>
             <button type="button" onclick="window.insertSearchKeyword('year:', true)"
                 title="Filter by publication year or directional range (e.g. 1990..2000 sorts 1990 first, 2000..1990 sorts 2000 first, year:>=2024)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(168,85,247,0.3); color:#d8b4fe; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">year:</button>
+            <button type="button" onclick="window.insertSearchKeyword('@2026@', false)"
+                title="Bracketed year filter (supports @1990..2000@)"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(168,85,247,0.3); color:#d8b4fe; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">@2026@</button>
             <button type="button" onclick="window.insertSearchKeyword('is:enriched', false)"
                 title="Only books already enriched by epubmeta"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(74,222,128,0.32); color:#86efac; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">is:enriched</button>
             <button type="button" onclick="window.insertSearchKeyword('is:unenriched', false)"
                 title="Only books not yet enriched"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(250,204,21,0.32); color:#fde047; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">is:unenriched</button>
+            <button type="button" onclick="window.insertSearchKeyword('is:quarantined', false)"
+                title="Corrupt / quarantined files in catalog or BookDB"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(248,113,113,0.32); color:#fca5a5; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">is:quarantined</button>
+            <button type="button" onclick="window.insertSearchKeyword('has:toc', false)"
+                title="Items that have an extracted Table of Contents"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(56,189,248,0.32); color:#7dd3fc; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">has:toc</button>
             <button type="button" onclick="window.insertSearchKeyword('is:reading', false)"
                 title="Currently reading in Moon+ Reader"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(74,222,128,0.32); color:#86efac; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">is:reading</button>
@@ -205,6 +281,9 @@
             <button type="button" onclick="window.insertSearchKeyword('-', true)"
                 title="Exclude term or field (e.g. -format:pdf or -author:Anon)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(248,113,113,0.32); color:#fca5a5; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">-exclude</button>
+            <button type="button" onclick="window.insertSearchKeyword('+enrich', false)"
+                title="Auto-enrich matching unenriched search results on demand"
+                style="background:rgba(30,41,59,0.75); border:1px solid rgba(74,222,128,0.35); color:#86efac; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">+enrich</button>
             <button type="button" onclick="window.insertSearchKeyword('sort:newest', false)"
                 title="Order results (sort:newest, sort:oldest, sort:added, sort:title, sort:author)"
                 style="background:rgba(30,41,59,0.75); border:1px solid rgba(192,132,252,0.32); color:#d8b4fe; border-radius:5px; padding:0.14rem 0.42rem; font-family:monospace; font-size:0.72rem; cursor:pointer;">sort:newest</button>
@@ -257,7 +336,8 @@
                 <span>💡 <strong>Combine freely:</strong>
                     <code>author:"Isaac Asimov" cat:Fiction format:epub 1990..2000</code> (1990 first) or <code>2000..1990</code> (2000 first)</span>
                 <span>💡 <strong>Autocomplete hint:</strong> Type <code>cat:</code>, <code>tag:</code>,
-                    <code>is:</code>, <code>format:</code>, or <code>missing:</code> in the search box to see live
+                    <code>is:</code>, <code>has:</code>, <code>type:</code>, <code>fletter:</code>, <code>tletter:</code>,
+                    <code>format:</code>, <code>missing:</code>, or <code>sort:</code> in the search box to see live
                     suggestions!</span>
             </div>
         </div>
@@ -307,12 +387,6 @@
             {% endif %}
             {% if selected_shelf %}
             <input type="hidden" name="shelf" value="{{ selected_shelf }}">
-            {% endif %}
-            {% if selected_tag %}
-            <input type="hidden" name="tag" value="{{ selected_tag }}">
-            {% endif %}
-            {% if selected_folder %}
-            <input type="hidden" name="folder" value="{{ selected_folder }}">
             {% endif %}
             {% for tg in selected_tags %}
             <input type="hidden" name="tag" value="{{ tg }}">
@@ -530,7 +604,7 @@
                     <a href="{% url 'catalog:dashboard' %}?shelf=amazon_newer_edition"
                         style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.32rem 0.6rem 0.32rem 1.25rem; border-radius:8px; font-size:0.79rem; color:{% if selected_shelf == 'amazon_newer_edition' %}#38bdf8{% else %}#94a3b8{% endif %}; background:{% if selected_shelf == 'amazon_newer_edition' %}rgba(56,189,248,0.16){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf == 'amazon_newer_edition' %}rgba(56,189,248,0.38){% else %}transparent{% endif %};"
                         title="Amazon purchases matched to a newer or updated edition on your NAS">
-                        <span><i class="fa-solid fa-sparkles" style="color:#38bdf8;"></i> Newer Edition on NAS</span>
+                        <span><i class="fa-solid fa-wand-magic-sparkles" style="color:#38bdf8;"></i> Newer Edition on NAS</span>
                         <small style="color:#38bdf8; font-weight:700;">{{ amazon_counts.amazon_newer_edition|default:0|intcomma }}</small>
                     </a>
                     {% endif %}
@@ -739,6 +813,9 @@
                 {% elif selected_shelf == 'recent_pub' %}
                 &mdash; <span style="color:#34d399; font-weight:600;"><i class="fa-solid fa-calendar-days"></i> Recently
                     Published (Past 1 Year &mdash; Newest First)</span>
+                {% elif selected_shelf == 'recent_added' or selected_shelf == 'recently_added' %}
+                &mdash; <span style="color:#38bdf8; font-weight:600;"><i class="fa-regular fa-clock"></i> Recently
+                    Added to /books/ (Newest Added First)</span>
                 {% elif selected_shelf == 'removed_protection' or selected_shelf == 'nodrm' %}
                 &mdash; <span style="color:#10b981; font-weight:600;"><i class="fa-solid fa-lock-open"></i> Removed
                     Protection (nodrm &mdash; Newest First)</span>
@@ -838,6 +915,9 @@
                     Enriched</span>
                 {% elif selected_enrich_status == 'needs_review' or selected_shelf == 'needs_review' or selected_shelf == 'in_review' or selected_enrich_status == 'no_match' or selected_shelf == 'no_match' or selected_shelf == 'no_isbn' or selected_shelf == 'not_found' %}
                 &mdash;
+                {% if is_periodical_scope %}
+                <span style="color:#f97316; font-weight:600;"><i class="fa-solid fa-magnifying-glass-minus"></i> Unorganized / No Series Match ({{ paginator.count|intcomma }} periodicals)</span>
+                {% else %}
                 {% if selected_enrich_status == 'no_match' or selected_shelf == 'no_match' or selected_shelf == 'no_isbn' or selected_shelf == 'not_found' %}
                 <span style="color:#f97316; font-weight:600;"><i class="fa-solid fa-magnifying-glass-minus"></i> No
                     Match (Most Recently Checked First):</span>
@@ -896,6 +976,7 @@
                 <div id="ai-nomatch-batch-banner"
                     style="display:none; width:100%; margin-top:0.55rem; padding:0.55rem 0.8rem; border-radius:10px; background:rgba(15,23,42,0.92); border:1px solid rgba(192,132,252,0.55); font-size:0.78rem; color:#e2e8f0;">
                 </div>
+                {% endif %}
                 {% endif %}
                 {% if selected_folders %}
                 &mdash;
@@ -1012,14 +1093,14 @@
                     <select id="top-enrich-status-select" class="control-select"
                         aria-label="Filter by Enrichment Status">
                         <option value="" {% if not selected_enrich_status and selected_shelf != 'needs_enriching' and selected_shelf != 'needs_review' and selected_shelf != 'in_review' and selected_shelf != 'no_match' and selected_shelf != 'no_isbn' and selected_shelf != 'not_found' and selected_shelf != 'missing_cover' %}selected{% endif %}>Enrich: All</option>
-                        <option value="needs_enriching" {% if selected_enrich_status == 'needs_enriching' or selected_shelf == 'needs_enriching' %}selected{% endif %}>⏳ Needs Enriching ({{ enrich_status_counts.needs_enriching|default:0|intcomma }})</option>
-                        <option value="enriched" {% if selected_enrich_status == 'enriched' or selected_shelf == 'enriched' %}selected{% endif %}>✨ Enriched ({{ enrich_status_counts.enriched|default:0|intcomma }})
+                        <option value="needs_enriching" {% if selected_enrich_status == 'needs_enriching' or selected_shelf == 'needs_enriching' %}selected{% endif %}>⏳ Needs Enriching ({{ dropdown_enrich_counts.needs_enriching|default:enrich_status_counts.needs_enriching|default:0|intcomma }})</option>
+                        <option value="enriched" {% if selected_enrich_status == 'enriched' or selected_shelf == 'enriched' %}selected{% endif %}>✨ Enriched ({{ dropdown_enrich_counts.enriched|default:enrich_status_counts.enriched|default:0|intcomma }})
                         </option>
                         <option value="missing_cover" {% if selected_enrich_status == 'missing_cover' or selected_shelf == 'missing_cover' %}selected{% endif %}>🖼️ Missing / Text Cover ({{ missing_cover_count|default:0|intcomma }})</option>
                         <option value="needs_review" {% if selected_enrich_status == 'needs_review' or selected_shelf == 'needs_review' or selected_shelf == 'in_review' %}selected{% endif %}>📋 In
-                            Review ({{ enrich_status_counts.needs_review|default:0|intcomma }})</option>
+                            Review ({{ dropdown_enrich_counts.needs_review|default:0|intcomma }})</option>
                         <option value="no_match" {% if selected_enrich_status == 'no_match' or selected_shelf == 'no_match' or selected_shelf == 'no_isbn' or selected_shelf == 'not_found' %}selected{% endif %}>🔍 No
-                            Match ({{ enrich_status_counts.no_match|default:0|intcomma }})</option>
+                            Match ({{ dropdown_enrich_counts.no_match|default:0|intcomma }})</option>
                     </select>
                 </div>
 
@@ -1218,7 +1299,7 @@
                         <a href="{% url 'catalog:dashboard' %}?shelf=amazon_newer_edition"
                             style="text-decoration:none; font-size:0.74rem; font-weight:700; padding:0.24rem 0.55rem; border-radius:999px; background:{% if selected_shelf == 'amazon_newer_edition' %}rgba(56,189,248,0.28){% else %}rgba(15,23,42,0.75){% endif %}; border:1px solid rgba(56,189,248,0.65); color:#38bdf8;"
                             title="Show Amazon books matched to a Newer / Updated Edition on your NAS">
-                            <i class="fa-solid fa-sparkles"></i> Newer Ed. on NAS: {{ amazon_counts.amazon_newer_edition|default:0|intcomma }}
+                            <i class="fa-solid fa-wand-magic-sparkles"></i> Newer Ed. on NAS: {{ amazon_counts.amazon_newer_edition|default:0|intcomma }}
                         </a>
                         {% endif %}
                         <a href="{% url 'catalog:dashboard' %}?shelf=amazon_only"
@@ -1408,7 +1489,7 @@
                     <div
                         style="font-size:0.73rem; color:#86efac; background:rgba(34,197,94,0.1); border:1px solid rgba(74,222,128,0.32); border-radius:7px; padding:0.35rem 0.5rem;">
                         {% for vm in qitem.valid_matches %}
-                        <div>✓ Covered by: <a href="/mylibrary/?q={{ vm.isbn|default:vm.title|urlencode }}"
+                        <div>✓ Covered by: <a href="{% url 'catalog:dashboard' %}?q={{ vm.isbn|default:vm.title|urlencode }}"
                                 style="color:#4ade80; font-weight:700; text-decoration:underline;">{{ vm.title }}</a>
                             ({{ vm.formats|join:', ' }})</div>
                         {% endfor %}
@@ -1423,7 +1504,7 @@
                         style="font-size:0.72rem; color:#fde68a; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.32); border-radius:7px; padding:0.32rem 0.5rem;">
                         {% for oe in qitem.other_editions %}
                         <div>ℹ️ Other edition in library: <a
-                                href="/mylibrary/?q={{ oe.isbn|default:oe.title|urlencode }}"
+                                href="{% url 'catalog:dashboard' %}?q={{ oe.isbn|default:oe.title|urlencode }}"
                                 style="color:#fbbf24; text-decoration:underline;">{{ oe.title }}</a>{% if oe.note %} ({{ oe.note }}){% endif %}</div>
                         {% endfor %}
                     </div>
@@ -1668,7 +1749,7 @@
                     <span
                         style="position:absolute; bottom:34px; right:8px; background:rgba(15,23,42,0.94); border:1px solid rgba(56,189,248,0.78); color:#38bdf8; font-size:0.65rem; font-weight:800; padding:0.16rem 0.5rem; border-radius:999px; backdrop-filter:blur(4px);"
                         title="Newer / Updated Edition on NAS: {{ item.amazon_ownership_info.nas_matched_title|default:item.title }} (Amazon Purchase: {{ item.amazon_ownership_info.title }})">
-                        <i class="fa-solid fa-sparkles"></i> Latest: {{ item.amazon_ownership_info.nas_edition_label|default:'Newer Ed.' }}
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> Latest: {{ item.amazon_ownership_info.nas_edition_label|default:'Newer Ed.' }}
                     </span>
                     {% elif selected_shelf in 'amazon,kindle_plus,amazon_bookmarked,audible,amazon_matched,amazon_all' %}
                     <span
@@ -1696,7 +1777,7 @@
                         onclick="event.stopPropagation();"
                         style="position:absolute; bottom:34px; right:8px; text-decoration:none; background:rgba(15,23,42,0.94); border:1px solid rgba(74,222,128,0.75); color:#4ade80; font-size:0.65rem; font-weight:800; padding:0.15rem 0.48rem; border-radius:999px; backdrop-filter:blur(4px);"
                         title="This is the latest edition in your library ({{ item.latest_edition_info.latest_label }}) — Click to see all editions">
-                        <i class="fa-solid fa-sparkles"></i> Latest: {{ item.latest_edition_info.latest_short_label }}
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> Latest: {{ item.latest_edition_info.latest_short_label }}
                     </a>
                     {% endif %}
                     {% if item.moon_bookmark_info %}
@@ -1731,8 +1812,7 @@
                         {% endfor %}
                         {% endif %}
                     </p>
-                    <div class="card-pubdate">
-                        <div class="card-pubdate" style="display:flex; flex-wrap:wrap; gap:0.3rem; align-items:center;">
+                    <div class="card-pubdate" style="display:flex; flex-wrap:wrap; gap:0.3rem; align-items:center;">
                             {% if item.pub_date %}
                             <span class="pubdate-pill has-date"
                                 title="Published Date: {{ item.pub_date|date:'Y-m-d' }}">
@@ -1742,6 +1822,16 @@
                             <span class="pubdate-pill no-date" title="Publication date not set">
                                 <i class="fa-regular fa-calendar"></i> &mdash;
                             </span>
+                            {% endif %}
+                            {% if item.counterpart_info %}
+                            <a href="{{ item.counterpart_info.url }}"
+                                onclick="event.stopPropagation();"
+                                class="pubdate-pill card-counterpart-pill"
+                                style="text-decoration:none; display:inline-flex; align-items:center; gap:0.28rem; font-weight:700; cursor:pointer; {% if item.counterpart_info.kind == 'audiobook' %}color:#e9d5ff; border-color:rgba(192,132,252,0.72); background:rgba(168,85,247,0.24);{% else %}color:#6ee7b7; border-color:rgba(52,211,153,0.68); background:rgba(16,185,129,0.22);{% endif %}"
+                                title="{{ item.counterpart_info.tooltip }}">
+                                <i class="fa-solid {% if item.counterpart_info.kind == 'audiobook' %}fa-headphones{% else %}fa-book-open{% endif %}"></i>
+                                <span>{{ item.counterpart_info.badge_label }} &nearr;</span>
+                            </a>
                             {% endif %}
                             {% if item.latest_edition_info and item.latest_edition_info.has_newer %}
                             <a href="?q={{ item.latest_edition_info.latest_search_q|urlencode }}"
@@ -1838,8 +1928,8 @@
                             {% if item.files.all %}
                             <ul class="card-files-list">
                                 {% for file in item.files.all|slice:":2" %}
-                                <li class="file-link-item">
-                                    <span class="file-format-tag">
+                                <li class="file-link-item" title="{{ file.file_path }}">
+                                    <span class="file-format-tag" style="flex-shrink: 0;">
                                         {{ file.file_format }}
                                         {% if file.has_drm %}
                                         {% if file.drm_lock_state == 'unlocked' %}
@@ -1858,7 +1948,8 @@
                                             title="Corrupted / Invalid File"></i>
                                         {% endif %}
                                     </span>
-                                    <span class="file-size">{{ file.file_size|filesizeformat }}</span>
+                                    <span class="file-name-label" title="{{ file.file_name }}">{{ file.file_name }}</span>
+                                    <span class="file-size" style="flex-shrink: 0;">{{ file.file_size|filesizeformat }}</span>
                                 </li>
                                 {% endfor %}
                                 {% if item.files.all|length > 2 %}
@@ -1894,7 +1985,7 @@
                                         data-has-enrichable="{{ item.has_enrichable_file|yesno:'true,false' }}"
                                         data-title="{{ item.title }}" data-authors="{{ item.author_list|join:', ' }}"
                                         data-desc="{{ item.description|default:'' }}" data-type="{{ item.item_type }}"
-                                        data-cover="{% if item.cover_thumbnail %}/mylibrary/opds/cover/{{ item.id }}.jpg{% else %}{{ item.cover_image_url|default:'' }}{% endif %}"
+                                        data-cover="{% if item.cover_thumbnail %}{% url 'catalog:opds_cover' item.id %}{% else %}{{ item.cover_image_url|default:'' }}{% endif %}"
                                         data-publisher="{{ item.publisher|default:'' }}"
                                         data-pubdate="{{ item.pub_date|date:'Y-m-d'|default:'' }}"
                                         data-filedate="{{ item.file_date|date:'Y-m-d'|default:'' }}"
@@ -1908,6 +1999,13 @@
                                         data-amazon-pct="{{ item.amazon_ownership_info.percentage_read|default:0 }}"
                                         data-amazon-date="{{ item.amazon_ownership_info.last_annotated_date|default:'' }}"
                                         data-amazon-url="{{ item.amazon_ownership_info.web_reader_url|default:'' }}" {% else %} data-asin="{{ item.asin|default:'' }}" {% endif %}
+                                        {% if item.counterpart_info %}
+                                        data-counterpart-kind="{{ item.counterpart_info.kind }}"
+                                        data-counterpart-url="{{ item.counterpart_info.url }}"
+                                        data-counterpart-label="{{ item.counterpart_info.modal_label }}"
+                                        data-counterpart-badge="{{ item.counterpart_info.badge_label }}"
+                                        data-counterpart-tooltip="{{ item.counterpart_info.tooltip }}"
+                                        {% endif %}
                                         data-files="{{ item.files_json }}">
                                         View Details
                                     </button>
@@ -1996,7 +2094,7 @@
                                         data-force="{% if item.is_enriched %}true{% else %}false{% endif %}"
                                         data-enrich-status="{{ item.enrich_diag.status|default:'' }}"
                                         data-review-json="{{ item.enrich_diag_json|default:'' }}"
-                                        title="{% if item.is_enriched %}Already enriched — click to Force Re-Enrich on demand{% elif item.enrich_diag %}{{ item.enrich_diag.error|default:item.enrich_diag.status }} — Click to open Review &amp; Mix-and-Match Modal{% else %}Run epubmeta on-demand enrichment now (updates EPUB/PDF metadata, cover, ISBN &amp; synopsis; auto-moves magazines to toMags){% endif %}"
+                                        title="{% if item.is_enriched %}Already enriched — click to Force Re-Enrich on demand{% elif item.enrich_diag %}{{ item.enrich_diag.error|default:item.enrich_diag.status }} — Click to open Review &amp; Mix-and-Match Modal{% elif item.is_audiobook or item.item_type == 'AUDIBLE' %}Enrich audiobook metadata, square cover art, ASIN, synopsis &amp; chapter Table of Contents{% else %}Run epubmeta on-demand enrichment now (updates EPUB/PDF metadata, cover, ISBN &amp; synopsis; auto-moves magazines to toMags){% endif %}"
                                         style="flex:1; display:inline-flex; align-items:center; justify-content:center; gap:0.3rem; padding:0.42rem 0.55rem; border-radius:8px; font-size:0.75rem; font-weight:600; cursor:pointer; white-space:nowrap; transition:all 0.2s; {% if item.is_enriched %}background:rgba(74,222,128,0.14); border:1px solid rgba(74,222,128,0.4); color:#4ade80;{% elif item.enrich_diag.status == 'FAILED' %}background:rgba(239,68,68,0.18); border:1px solid rgba(239,68,68,0.5); color:#f87171;{% elif item.enrich_diag %}background:rgba(251,191,36,0.18); border:1px solid rgba(251,191,36,0.5); color:#fbbf24;{% else %}background:rgba(168,85,247,0.18); border:1px solid rgba(168,85,247,0.45); color:#c084fc;{% endif %}">
                                         {% if item.is_enriched %}
                                         <i class="fa-solid fa-wand-magic-sparkles"></i> Re-Enrich
@@ -2016,12 +2114,14 @@
                                         style="display:{% if item.enrich_diag and not item.is_enriched %}inline-flex{% else %}none{% endif %}; align-items:center; justify-content:center; gap:0.28rem; padding:0.42rem 0.55rem; border-radius:8px; font-size:0.74rem; font-weight:600; cursor:pointer; white-space:nowrap; background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.48); color:#38bdf8; transition:all 0.2s;">
                                         <i class="fa-solid fa-arrows-rotate"></i> Re-Enrich
                                     </button>
+                                    {% if not item.is_audiobook and item.item_type != 'AUDIBLE' and item.item_type != 'KINDLE' %}
                                     <button type="button"
                                         onclick="event.stopPropagation(); window.openRetagModalForItem('{{ item.id }}', '{{ item.title|escapejs }}', '{{ item.top_folder|default:''|escapejs }}', '{{ item.periodical_series|default:''|escapejs }}');"
                                         title="Retag / Move this item to another folder or create a new folder"
                                         style="display:inline-flex; align-items:center; justify-content:center; gap:0.22rem; padding:0.42rem 0.48rem; border-radius:8px; font-size:0.73rem; font-weight:600; cursor:pointer; white-space:nowrap; background:rgba(148,163,184,0.14); border:1px solid rgba(148,163,184,0.35); color:#cbd5e1;">
                                         <i class="fa-regular fa-folder-open"></i>
                                     </button>
+                                    {% endif %}
                                     {% if item.item_type == 'MAGAZINE' or item.is_toc_eligible %}
                                     <button type="button" class="btn-extract-toc-card" data-item-id="{{ item.id }}"
                                         onclick="event.stopPropagation(); if(window.extractMagazineTocForItem) window.extractMagazineTocForItem({ itemId: '{{ item.id }}', mode: 'card', btn: this });"
@@ -2100,14 +2200,63 @@
 
         {% else %}
         <!-- Empty State -->
+        {% if needs_enriching_slice_complete %}
+        <div class="empty-state" style="border: 1px solid rgba(74, 222, 128, 0.35); background: rgba(15, 23, 42, 0.72);">
+            <i class="fa-solid fa-circle-check" style="color: #4ade80;"></i>
+            <h2 style="color: #86efac;">All books in this slice are already enriched!</h2>
+            <p>
+                0 unenriched books remain matching <code>{{ query }}</code>{% if waterfall_prev_slice_count %} (the background scanner finished the last {{ waterfall_prev_slice_count }} item{{ waterfall_prev_slice_count|pluralize }} since the Waterfall snapshot — refreshing Waterfall counts now){% endif %}.
+            </p>
+            {% if recently_completed_bucket_books %}
+            <div style="margin: 1rem auto 0; max-width: 680px; text-align: left; background: rgba(2, 6, 23, 0.65); border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 10px; padding: 0.75rem 1rem;">
+                <div style="font-size: 0.76rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #4ade80; margin-bottom: 0.45rem;">
+                    <i class="fa-solid fa-wand-magic-sparkles"></i> Recently Enriched in This Bucket
+                </div>
+                <ul style="list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.82rem;">
+                    {% for rb in recently_completed_bucket_books %}
+                    <li style="display: flex; justify-content: space-between; gap: 0.75rem; align-items: baseline; color: #e2e8f0;">
+                        <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                            <strong>{{ rb.title }}</strong>{% if rb.authors %} <span style="color: #94a3b8;">by {{ rb.authors }}</span>{% endif %}
+                        </span>
+                        <span style="flex-shrink: 0; font-size: 0.73rem; color: #64748b;">{{ rb.updated_at }}</span>
+                    </li>
+                    {% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+            <div style="display: flex; gap: 0.65rem; justify-content: center; flex-wrap: wrap; margin-top: 1.15rem;">
+                <a href="{% url 'catalog:unenriched_status' %}?refresh=1" class="btn-secondary" style="text-decoration: none; border-color: rgba(192, 132, 252, 0.5); color: #e9d5ff;">
+                    <i class="fa-solid fa-bars-staggered"></i> Back to Unenriched Waterfall
+                </a>
+                {% if enriched_bucket_url %}
+                <a href="{{ enriched_bucket_url }}" class="btn-secondary" style="text-decoration: none; border-color: rgba(74, 222, 128, 0.5); color: #86efac;">
+                    <i class="fa-solid fa-wand-magic-sparkles"></i> View Enriched Books in Bucket
+                </a>
+                {% endif %}
+            </div>
+        </div>
+        {% else %}
         <div class="empty-state">
             <i class="fa-solid fa-circle-question"></i>
             <h2>No items found</h2>
             <p>We couldn't find any books, magazines, Kindle, or Audible entries matching your criteria.</p>
+            <div style="margin-top: 1rem;">
+                {% if search_query %}
+                {% if selected_shelf or selected_enrich_status or selected_author or selected_folders or selected_tags or selected_series or selected_types or selected_formats or selected_read_status %}
+                <a href="{% url 'catalog:dashboard' %}?q={{ search_query|urlencode }}" class="btn-primary" style="text-decoration:none; display:inline-flex; align-items:center; gap:0.4rem; margin-right:0.5rem;">
+                    <i class="fa-solid fa-magnifying-glass"></i> Search &ldquo;{{ search_query }}&rdquo; Across Entire Catalog
+                </a>
+                {% endif %}
+                {% endif %}
+                <a href="{% url 'catalog:dashboard' %}" class="btn-secondary" style="text-decoration:none; display:inline-flex; align-items:center; gap:0.4rem;">
+                    <i class="fa-solid fa-rotate-left"></i> Clear Filters &amp; Show All
+                </a>
+            </div>
             <p style="font-size: 0.85rem; margin-top: 1rem; color: var(--text-muted);">
                 Tip: Try clearing your filters or running the off-webpage scanners to sync new files.
             </p>
         </div>
+        {% endif %}
         {% endif %}
     </main>
 </div>
@@ -2237,7 +2386,7 @@
         color: #cbd5e1;
     }
 </style>
-<div id="modal-overlay" class="modal-overlay">
+<div id="modal-overlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-content">
         <button id="modal-close" class="modal-close" aria-label="Close modal"><i class="fa-solid fa-xmark"></i></button>
         <div class="modal-body">
@@ -2269,6 +2418,9 @@
                             title="Stream this audiobook with persistent server bookmarks &amp; Play-for-X-minutes sleep timer">
                             <i class="fa-solid fa-headphones"></i> Listen / Play Audiobook
                         </button>
+                        <a id="modal-btn-counterpart" href="#"
+                            style="display:none; text-decoration:none; align-items:center; gap:0.35rem; border-radius:7px; padding:0.28rem 0.72rem; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap;">
+                        </a>
                         <button type="button" id="modal-btn-ai-title-author"
                             onclick="if(window.generateAiTitleAuthorForItem) window.generateAiTitleAuthorForItem({ mode: 'modal', btn: this });"
                             style="display:inline-flex; align-items:center; gap:0.35rem; background:rgba(168,85,247,0.22); border:1px solid rgba(168,85,247,0.58); color:#e9d5ff; border-radius:7px; padding:0.26rem 0.68rem; font-size:0.75rem; font-weight:700; cursor:pointer; white-space:nowrap;"
@@ -2464,8 +2616,6 @@
             </div>
             <div id="modal-desc" class="modal-desc">Book description...</div>
 
-            <!-- Magazine Table of Contents Section (for Periodicals / Magazines) -->
-            <div id="modal-magazine-toc-section" style="display:none; margin-bottom:1.25rem;">
             <!-- Table of Contents Section (for all item types: Books, Conference Proceedings, Paper Collections & Periodicals) -->
             <div id="modal-magazine-toc-section" style="display:block; margin-bottom:1.25rem;">
                 <div
@@ -2481,8 +2631,6 @@
                         <button type="button" id="modal-btn-extract-toc"
                             onclick="if(window.extractMagazineTocForItem) window.extractMagazineTocForItem({ mode: 'modal', btn: this, forceRefresh: true });"
                             style="display:inline-flex; align-items:center; gap:0.35rem; background:linear-gradient(135deg, rgba(14,165,233,0.28), rgba(168,85,247,0.26)); border:1px solid rgba(56,189,248,0.62); color:#e0f2fe; border-radius:7px; padding:0.3rem 0.72rem; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap;"
-                            title="Extract this magazine's Table of Contents (stories, articles, authors &amp; page numbers) using Gemini AI and store in catalog_periodical_toc + synopsis">
-                            <i class="fa-solid fa-list-ol"></i> AI Extract Table of Contents
                             title="Extract Table of Contents (papers, chapters, stories, articles, authors &amp; page numbers) and store in catalog_periodical_toc + synopsis">
                             <i class="fa-solid fa-list-ol"></i> Extract Table of Contents
                         </button>
@@ -2507,7 +2655,7 @@
 </div>
 
 <!-- On-Demand Enrichment Review & Mix-and-Match Modal -->
-<div id="enrich-review-modal" onclick="if(event.target === this) closeEnrichReviewModal();"
+<div id="enrich-review-modal" role="dialog" aria-modal="true" onclick="if(event.target === this) closeEnrichReviewModal();"
     style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.82); backdrop-filter:blur(6px); z-index:9998; align-items:center; justify-content:center; padding:1.25rem;">
     <div
         style="background:#0f172a; border:1px solid rgba(251,191,36,0.35); border-radius:14px; max-width:900px; max-height:92vh; overflow-y:auto; width:100%; padding:1.35rem 1.5rem; color:#f8fafc; box-shadow:0 24px 60px rgba(0,0,0,0.75);">
@@ -2813,156 +2961,6 @@
     </div>
 </div>
 
-<!-- Help, CLI, REST API & MCP Modal -->
-<div id="index-help-modal" onclick="if(event.target === this) this.style.display='none';"
-    style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.8); backdrop-filter:blur(6px); z-index:9999; align-items:center; justify-content:center; padding:1.5rem;">
-    <div
-        style="background:#0f172a; border:1px solid rgba(255,255,255,0.15); border-radius:14px; max-width:960px; max-height:90vh; overflow-y:auto; width:100%; padding:1.5rem; color:#f8fafc; box-shadow:0 20px 50px rgba(0,0,0,0.65);">
-        <div
-            style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.1); padding-bottom:0.85rem; margin-bottom:1rem;">
-            <div>
-                <h2 style="margin:0; font-size:1.2rem;"><i class="fa-solid fa-circle-question"
-                        style="color:#f472b6;"></i> MyLibrary Help — Search, Shelves, Chrome Extension, Status, CLI, API
-                    &amp; MCP</h2>
-            </div>
-            <button type="button" onclick="document.getElementById('index-help-modal').style.display='none';"
-                style="background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.35); border-radius:6px; padding:0.3rem 0.7rem; cursor:pointer; font-weight:600;">✕
-                Close</button>
-        </div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.85rem; font-size:0.83rem; line-height:1.55;">
-            <div
-                style="grid-column:1 / -1; background:rgba(30,41,59,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.75rem 0.9rem;">
-                <strong
-                    style="color:#38bdf8; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem;">1.
-                    Web Catalog, Search Keywords, Table of Contents (TOC DB), Virtual Shelves &amp; On-Demand
-                    Enrichment</strong>
-                • <strong>Structured Search Keywords &amp; Operators:</strong> Combine free text with
-                <code>author:</code>, <code>title:</code>, <code>toc:</code> (searches extracted Table of Contents
-                articles, stories, conference papers &amp; contributor authors), <code>cat:</code>, <code>tag:</code>,
-                <code>pub:</code>, <code>isbn:</code>, <code>file:</code>, <code>fletter:A</code> (1st character of filename: <code>A-Z</code>, <code>0-9</code>, or <code>#</code>), <code>format:epub</code>, directional year ranges
-                <code>1990..2000</code> (sorts ascending, 1990 first) or <code>2000..1990</code> (sorts descending, 2000
-                first), <code>year:2025</code> / <code>@2026@</code>, <code>is:enriched</code>, <code>is:unenriched</code>, <code>is:interesting</code>,
-                <code>is:badmeta</code>, <code>missing:desc</code> / <code>missing:description</code> / <code>has:desc</code>, <code>missing:cover</code>, <code>missing:author</code> / <code>has:author</code> / <code>-missing:author</code>, <code>missing:year</code>, <code>-exclude</code>, and <code>sort:newest</code>
-                (click <strong>Keywords Guide</strong> under the search bar for all operators). Plain author searches
-                (<code>author:"Connie Willis"</code>) also match contributor authors in
-                <code>catalog_periodical_toc</code>.<br>
-                • <strong>Table of Contents Extraction (Magazines, Conference Proceedings &amp; Books):</strong>
-                Extracts article/paper/story titles, sections/tracks, contributor authors, and page numbers into
-                <code>catalog_periodical_toc</code> and appends a bulleted <code>Table of Contents:</code> to the item's
-                synopsis. Trigger on demand via <strong>📑 TOC</strong> on any periodical or conference proceedings card,
-                via <strong>Extract Table of Contents</strong> inside <strong>View Details</strong> (available for all
-                item types), by checking <strong>AI Extract TOC</strong> before enriching, or in bulk on Periodicals via
-                <strong>📑 Batch AI Extract TOCs</strong> (with <strong>∞ Auto-Loop</strong>). Any AI invocation on a
-                magazine or enrichment of an <em>International Conference / Proceedings / Workshop / Symposium</em> book
-                automatically extracts its Table of Contents.<br>
-                • <strong>Virtual Bookshelves &amp; Batch Review Tools:</strong> Browse <em>Interesting Books</em>,
-                <em>Bad Metadata</em>, <em>Bookmarked &amp; Reading</em> (with <code>100% Read</code>,
-                <code>Unread &lt;100%</code>, <code>Reading 1–99%</code> pills), <em>Highlights &amp; Notes (.an)</em>,
-                <em>Enriched Books</em>, <em>Missing / Text Cover</em>, <em>Enriched Duplicates</em>, <em>Needs
-                    Enriching</em>, <em>In Review</em> &amp; <em>No Match</em> (with <strong>⇄ Check &amp; Fix
-                    Switched</strong> to auto-detect &amp; enrich swapped Title/Author records and <strong>✨ Batch AI
-                    Expand &amp; Synopsis</strong>, both auto-refreshing the shelf upon completion), <em>Removed
-                    Protection (nodrm)</em>, <em>Packt Books</em>, <em>Moved to toMags</em>, <em>Recently Published (1
-                    Yr)</em>, and <em>Amazon / Kindle+ / Audible</em> shelves.<br>
-                • <strong>Interactive Card &amp; Modal Actions:</strong> Click <strong>✨ Enrich Now</strong> (or
-                <strong>✨ Enrich Page</strong> + <strong>∞ Auto-Loop</strong>), <strong>✨ AI Generate Title &amp;
-                    Author</strong>, <strong>✨ AI Generate Description from Content</strong>, <strong>Extract Table of
-                    Contents</strong>, <strong>☆ Interesting</strong>, <strong>⚑ Bad Metadata</strong>, <strong>📖 Peek
-                    Inside</strong>, <strong>🖼 Find Cover</strong> (full-color cover preference, <strong>✨ Generate
-                    Cover</strong>, and on-the-fly composite PDF cover &amp; white-margin self-healing), or <strong>📰
-                    toMag</strong>.<br>
-                • <strong>Unenriched Books Waterfall &amp; Estimate to Completion (<code>/mylibrary/unenrichedstatus/</code>), Enriched Duplicates Manager (<code>/mylibrary/duplicates/</code>) &amp; Status Dashboard
-                    (<code>/mylibrary/status/</code>):</strong> 3-step mutually-exclusive enrichment waterfall (Unknown Author &rarr; By Year &rarr; By Filename 1st Character) with live <strong>Estimate to Completion &amp; Net Book Velocity</strong> (<code>1h Live</code>, <code>6h Sustained</code>, <code>24h Avg</code> pace toggles + per-step/letter <code>Est. Time</code>), 1:1 reconciled BookDB &amp; Gemini AI Batch Queue counters, live <code>3.5ms</code> In Review / No Match shelf reconciliation, manual AI budget bypass (<code>$3.00/day</code> automated cap preserved while manual AI Synopsis, Title/Author &amp; Batch AI Expand run unrestricted), time-series charts, Table of
-                Contents &amp; virtual shelf KPI counters, and safe duplicate resolution.<br>
-                • <strong>OPDS 1.2 &amp; Calibre Content Server (<code>/mylibrary/opds/?v=2</code>):</strong> Add
-                <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> in <strong>Moon+ Reader</strong> (includes
-                <code>/mylibrary/opds/packt/</code> for Packt Books). Downloading any unenriched book automatically
-                enriches it on the fly and migrates Moon+ WebDAV bookmarks (<code>.po</code> / <code>.an</code>).
-            </div>
-            <div
-                style="grid-column:1 / -1; background:rgba(30,41,59,0.65); border:1px solid rgba(56,189,248,0.28); border-radius:8px; padding:0.75rem 0.9rem;">
-                <strong
-                    style="color:#38bdf8; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem;">2.
-                    Chrome Extension — Book Sites, Amazon Wishlists &amp; Anna's Archive Checker
-                    (<code>chrome_wishlist_extension/</code>)</strong>
-                • <strong>Install in Chrome:</strong> Open <code>chrome://extensions/</code> &rarr; enable
-                <strong>Developer mode</strong> &rarr; click <strong>Load unpacked</strong> &rarr; select
-                <code>U:\MyLibrary\chrome_wishlist_extension</code>.<br>
-                • <strong>Amazon Wishlists (<em>Books (Kindle)</em>, <em>Print Books</em>):</strong> Automatically
-                checks every wishlist book against MyLibrary (with automatic <code>/dp/&lt;ASIN&gt;</code> publication
-                year, edition &amp; ISBN verification to prevent same-title false positives, plus a persistent <strong>✕
-                    False Positive</strong> button), highlights reduced-price items with a glowing <strong>🏷️ ON
-                    SALE</strong> banner &amp; <strong>🏷️ On Sale</strong> toolbar filter chip, checks Anna's Archive
-                by <strong>ISBN + Title</strong>, and supports <strong>Auto-Scroll</strong> &amp; <strong>Export
-                    CSV</strong>.<br>
-                • <strong>Book Product Pages (Amazon, Barnes &amp; Noble, Simon &amp; Schuster, Springer Link,
-                    Goodreads, O'Reilly, No Starch + Custom Sites):</strong> Adds an inline <strong>✅ In MyLibrary / ❌
-                    Not in MyLibrary</strong> indicator next to the book title plus a unified panel below the cover with
-                <strong>Open in Anna's Archive (ISBN)</strong>, <strong>Search in Anna's Archive (Title)</strong>,
-                <strong>🔍 Check Anna's Live</strong>, and optional <strong>Open in Z-Library</strong>. Switch Anna's
-                Archive mirrors (<code>.pk</code>, <code>.gl</code>, <code>.li</code>, <code>.se</code>,
-                <code>.org</code>) or add new book sites with 1 click in the extension popup.
-            </div>
-            <div
-                style="grid-column:1 / -1; background:rgba(30,41,59,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.75rem 0.9rem;">
-                <strong
-                    style="color:#38bdf8; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem;">3.
-                    CLI (<code>mylibrary_cli.py</code>), Amazon Sync (<code>sync_amazon.py</code>) &amp; Calibre/Moon+
-                    Sync</strong>
-                <pre
-                    style="background:rgba(2,6,23,0.75); border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:0.65rem; font-size:0.75rem; color:#38bdf8; overflow-x:auto; margin:0.2rem 0 0 0;">python scanner/sync_amazon.py               # Automated Chrome sync for Amazon Kindle, Kindle+, Bookmarks &amp; Audible
-python mylibrary_cli.py status              # Live pipeline, AI Batch Queue, daily AI spend &amp; TOC DB KPIs
-python mylibrary_cli.py unenriched-status   # 3-step Waterfall + 1h/6h/24h Velocity &amp; Estimate to Completion
-python mylibrary_cli.py search "Dune" --type BOOK --format EPUB --enrich-status enriched --limit 10
-python mylibrary_cli.py ai-expand &lt;UUID_or_path&gt; --mode all
-python mylibrary_cli.py batch-ai-expand --limit 100 --scope all --wait
-python mylibrary_cli.py toc &lt;UUID&gt; --extract
-python calibre_moon_sync.py moon-only --apply
-python calibre_moon_sync.py pass1 --apply   # Snapshot Moon+ bookmarks &amp; tag books in Calibre
-python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write updated Moon+ bookmarks</pre>
-            </div>
-            <div
-                style="background:rgba(30,41,59,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.75rem 0.9rem;">
-                <strong
-                    style="color:#4ade80; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem;">4.
-                    MCP Server (<code>mylibrary_mcp.py</code> — 19 Tools &amp; 3 Resources)</strong>
-                <pre
-                    style="background:rgba(2,6,23,0.75); border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:0.55rem; font-size:0.71rem; color:#4ade80; overflow-x:auto; margin:0.2rem 0 0 0;">{
-  "mcpServers": {
-    "mylibrary": {
-      "command": "python",
-      "args": ["c:\\Users\\jpbr230\\Repo_Pers\\notgithub\\MyLibrary\\mylibrary_mcp.py"],
-      "env": {
-        "MYLIBRARY_URL": "http://192.168.1.43:8080/mylibrary",
-        "MYLIBRARY_PATH_PREFIX": "U:\\Media"
-      }
-    }
-  }
-}</pre>
-            </div>
-            <div
-                style="background:rgba(30,41,59,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.75rem 0.9rem; font-family:monospace; font-size:0.73rem;">
-                <strong
-                    style="color:#f472b6; text-transform:uppercase; font-size:0.72rem; display:block; margin-bottom:0.3rem; font-family:sans-serif;">5.
-                    Key OPDS &amp; REST API Endpoints</strong>
-                POST /mylibrary/api/enrich/ (Enrich, TOC &amp; Batch AI)<br>
-                POST /mylibrary/api/ai-description/ (AI Synopsis + TOC)<br>
-                POST /mylibrary/api/ai-title-author/ (AI Title &amp; Author)<br>
-                POST /mylibrary/api/wishlist/check/ (Wishlist/Book Check)<br>
-                POST /mylibrary/api/interesting/ (☆ Interesting)<br>
-                POST /mylibrary/api/bad-metadata/ (⚑ Bad Meta)<br>
-                GET|POST /mylibrary/api/cover-search/ &amp; /api/cover-generate/<br>
-                GET /mylibrary/api/suggest/?repair_covers=start (Fix Borders)<br>
-                GET|POST /mylibrary/api/book-preview/ (Peek &amp; AI Vision)<br>
-                GET|POST /mylibrary/api/duplicates/ (Duplicates API)<br>
-                GET /mylibrary/opds/?v=2 &amp; /opds/packt/ (OPDS 1.2)<br>
-                GET /mylibrary/api/unenriched-status/ (Waterfall &amp; ETA)<br>
-                GET /mylibrary/api/status/ &amp; /api/catalog/?enrich_status=
-            </div>
-        </div>
-    </div>
-</div>
-
 <!-- Full-Screen Interactive Cover Zoom Lightbox -->
 <div id="cover-zoom-lightbox"
     style="display:none; position:fixed; inset:0; z-index:2147483000; background:rgba(2, 6, 23, 0.96); will-change:opacity; flex-direction:column; user-select:none;">
@@ -3018,7 +3016,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 </div>
 
 <!-- Retag / Move Folder Modal -->
-<div id="retag-folder-modal" onclick="if(event.target === this) window.closeRetagModal();"
+<div id="retag-folder-modal" role="dialog" aria-modal="true" onclick="if(event.target === this) window.closeRetagModal();"
     style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.82); backdrop-filter:blur(6px); z-index:9998; align-items:center; justify-content:center; padding:1.25rem;">
     <div
         style="background:#0f172a; border:1px solid rgba(56,189,248,0.4); border-radius:14px; max-width:680px; max-height:90vh; overflow-y:auto; width:100%; padding:1.35rem 1.5rem; color:#f8fafc; box-shadow:0 24px 60px rgba(0,0,0,0.75);">
@@ -3235,6 +3233,11 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
         <!-- Speed, Quick Sleep Timer Pill, Bookmark Button & Expand Drawer Toggle -->
         <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+            <a id="ab-bar-goto-book-link" href="#"
+                style="display:none; text-decoration:none; background:rgba(16,185,129,0.22); border:1px solid rgba(52,211,153,0.65); color:#6ee7b7; border-radius:7px; padding:0.3rem 0.62rem; font-size:0.75rem; font-weight:700; cursor:pointer; align-items:center; gap:0.32rem;"
+                title="Open the matching Book in MyLibrary">
+                <i class="fa-solid fa-book-open"></i> <span id="ab-bar-goto-book-lbl">Go to Book &nearr;</span>
+            </a>
             <select id="ab-speed-select" onchange="window.abSetPlaybackRate(this.value)" title="Playback Speed"
                 style="background:#1e293b; border:1px solid rgba(255,255,255,0.18); color:#f8fafc; border-radius:7px; padding:0.28rem 0.45rem; font-size:0.75rem; font-weight:700; cursor:pointer;">
                 <option value="0.75">0.75x</option>
@@ -3271,45 +3274,12 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
 
 {% block extra_js %}
 <script>window.VX_UNLOCKED = {% if vx_unlocked %}true{% else %}false{% endif %};</script>
-<script src="{% static 'js/search.js' %}?v=20261206a"></script>
+<script src="{% static 'js/search.js' %}?v=20261215b"></script>
 <script>
     (function () {
         const BASE_PREFIX = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';
 
-        // 1. Immediately strip ?v=x or ?v=0 from the browser URL bar so it never stays visible
-        try {
-            const curUrl = new URL(window.location.href);
-            if (curUrl.searchParams.has('v')) {
-                curUrl.searchParams.delete('v');
-                window.history.replaceState({}, document.title, curUrl.pathname + (curUrl.search ? curUrl.search : '') + curUrl.hash);
-            }
-        } catch (_) { }
-
-        // 2. Disguised triple-click trigger on the top-left MyLibrary logo
-        const brandTrigger = document.getElementById('brand-logo-trigger');
-        if (brandTrigger) {
-            let clickTimestamps = [];
-            brandTrigger.addEventListener('click', function (e) {
-                const now = Date.now();
-                clickTimestamps = clickTimestamps.filter(t => (now - t) < 850);
-                clickTimestamps.push(now);
-                if (clickTimestamps.length >= 3) {
-                    clickTimestamps = [];
-                    fetch(`${BASE_PREFIX}/api/vx-toggle/`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({})
-                    })
-                        .then(r => r.json())
-                        .then(() => {
-                            const cleanUrl = new URL(window.location.href);
-                            cleanUrl.searchParams.delete('v');
-                            window.location.href = cleanUrl.pathname + (cleanUrl.search ? cleanUrl.search : '');
-                        })
-                        .catch(() => { });
-                }
-            });
-        }
+        // 1. Disguised triple-click trigger on #brand-logo-trigger is bound globally in base.html
 
         // 3. Multi-select URL parameter helpers (folder, tag, series)
         window.toggleMultiParam = function (paramName, val) {
@@ -3521,7 +3491,7 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                         const card = document.getElementById(`card-${itemId}`) || document.querySelector(`article.media-card[data-item-id="${itemId}"]`);
                         if (!card) return;
                         card.setAttribute('data-top-folder', newTop);
-                        const isArchX = (newTop === 'Archive-X');
+                        const isArchX = {% if vx_unlocked %}(newTop === 'Archive-X'){% else %}false{% endif %};
                         const isPer = (newTop === 'Periodicals' || isArchX);
                         const lblText = (isPer && newSer) ? `${newTop} › ${newSer}` : newTop;
                         const lblEl = card.querySelector('.card-folder-label');
@@ -4520,6 +4490,8 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 : '';
 
             if (st.running) {
+                banner.style.borderColor = 'rgba(192,132,252,0.55)';
+                banner.style.background = 'rgba(15,23,42,0.92)';
                 _aiNoMatchWasRunning = true;
                 try { sessionStorage.setItem(AI_NOMATCH_ACTIVE_KEY, '1'); } catch (_) { }
                 if (btn) {
@@ -4553,6 +4525,46 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                     }
                 } catch (_) { }
                 _aiNoMatchWasRunning = false;
+                const isQuotaPaused = Boolean(st.quota_paused);
+                const hasError = Boolean(st.error);
+                if (isQuotaPaused) {
+                    banner.style.borderColor = 'rgba(251,191,36,0.75)';
+                    banner.style.background = 'rgba(69,26,3,0.45)';
+                } else if (hasError) {
+                    banner.style.borderColor = 'rgba(248,113,113,0.75)';
+                    banner.style.background = 'rgba(69,10,10,0.45)';
+                } else {
+                    banner.style.borderColor = 'rgba(192,132,252,0.55)';
+                    banner.style.background = 'rgba(15,23,42,0.92)';
+                }
+                const statusIcon = isQuotaPaused
+                    ? '<i class="fa-solid fa-triangle-exclamation" style="color:#fbbf24;"></i>'
+                    : (st.stop_requested
+                        ? '<i class="fa-solid fa-circle-stop" style="color:#94a3b8;"></i>'
+                        : (hasError
+                            ? '<i class="fa-solid fa-circle-exclamation" style="color:#f87171;"></i>'
+                            : '<i class="fa-solid fa-circle-check" style="color:#c084fc;"></i>'));
+                const statusTitle = isQuotaPaused
+                    ? 'Batch AI Expand &amp; Synopsis Paused (API Quota / Spend Cap):'
+                    : (st.stop_requested
+                        ? 'Batch AI Expand &amp; Synopsis Stopped:'
+                        : (hasError
+                            ? 'Batch AI Expand &amp; Synopsis Error:'
+                            : 'Batch AI Expand &amp; Synopsis Complete:'));
+                const escapeHtml = (v) => String(v || '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;');
+                const linkifyAiStudio = (escaped) => escaped.replace(
+                    /https:\/\/ai\.studio\/[A-Za-z0-9/_-]+/g,
+                    (u) => `<a href="${u}" target="_blank" rel="noopener" style="color:#38bdf8; text-decoration:underline;">${u}</a>`
+                );
+                const quotaDetailRaw = st.quota_message || st.current_item || 'Gemini API quota or spending cap reached.';
+                const quotaDetailHtml = isQuotaPaused
+                    ? `<div style="margin-top:0.35rem; color:#fde68a; font-size:0.76rem; font-weight:600;">${linkifyAiStudio(escapeHtml(quotaDetailRaw))}</div>`
+                    : '';
+                const doAutoReload = shouldAutoReload && (!isQuotaPaused || expanded > 0);
                 if (btn) {
                     btn.disabled = false;
                     btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i> <span>Batch AI Expand &amp; Synopsis</span>`;
@@ -4560,22 +4572,23 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 banner.innerHTML = `
                     <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
                         <div>
-                            <i class="fa-solid fa-circle-check" style="color:#c084fc;"></i>
-                            <strong>Batch AI Expand &amp; Synopsis ${st.stop_requested ? 'Stopped' : 'Complete'}:</strong>
+                            ${statusIcon}
+                            <strong>${statusTitle}</strong>
                             Processed <strong>${checked.toLocaleString()}</strong> / <strong>${total.toLocaleString()}</strong> &bull;
                             <span style="color:#e9d5ff; font-weight:700;">Expanded: ${expanded.toLocaleString()}</span> &bull;
                             <span style="color:#38bdf8; font-weight:700;">New ISBNs Found: ${isbns.toLocaleString()}</span> &bull;
                             <span style="color:#4ade80; font-weight:700;">Catalog/Cover Upgraded: ${catUp.toLocaleString()} / ${covUp.toLocaleString()}</span>
-                            ${st.error ? `<span style="color:#f87171; margin-left:0.4rem;">(${String(st.error).replace(/</g, '&lt;')})</span>` : ''}
+                            ${hasError ? `<span style="color:#f87171; margin-left:0.4rem;">(${escapeHtml(st.error)})</span>` : ''}
                         </div>
                         <button type="button" onclick="window.location.reload()"
                             style="background:rgba(168,85,247,0.25); border:1px solid rgba(192,132,252,0.65); color:#f3e8ff; border-radius:7px; padding:0.2rem 0.58rem; font-size:0.72rem; font-weight:700; cursor:pointer;">
-                            <i class="fa-solid fa-arrows-rotate${shouldAutoReload ? ' fa-spin' : ''}"></i> ${shouldAutoReload ? 'Refreshing Shelf...' : 'Refresh Shelf'}
+                            <i class="fa-solid fa-arrows-rotate${doAutoReload ? ' fa-spin' : ''}"></i> ${doAutoReload ? 'Refreshing Shelf...' : 'Refresh Shelf'}
                         </button>
                     </div>
+                    ${quotaDetailHtml}
                     ${recentsHtml}
                 `;
-                if (shouldAutoReload) {
+                if (doAutoReload) {
                     setTimeout(() => window.location.reload(), 900);
                 }
             }
@@ -5426,6 +5439,19 @@ python calibre_moon_sync.py pass2 --apply   # Replace Calibre books &amp; write 
                 if (spdEl) spdEl.value = String(abState.playbackRate);
                 const slpInp = document.getElementById('ab-custom-sleep-mins');
                 if (slpInp) slpInp.value = String(abState.sleepTimerMinutes);
+
+                const bookLinkEl = document.getElementById('ab-bar-goto-book-link');
+                const bookLblEl = document.getElementById('ab-bar-goto-book-lbl');
+                if (bookLinkEl) {
+                    if (data.counterpart_book && data.counterpart_book.url) {
+                        bookLinkEl.href = data.counterpart_book.url;
+                        bookLinkEl.title = data.counterpart_book.tooltip || 'Open matching Book in MyLibrary';
+                        if (bookLblEl) bookLblEl.textContent = `${data.counterpart_book.modal_label || 'Go to Book'} ↗`;
+                        bookLinkEl.style.display = 'inline-flex';
+                    } else {
+                        bookLinkEl.style.display = 'none';
+                    }
+                }
 
                 const pdfWrap = document.getElementById('ab-companion-pdfs-wrap');
                 if (pdfWrap) {

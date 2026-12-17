@@ -524,8 +524,12 @@ CREATE TABLE IF NOT EXISTS ai_usage_daily (
     input_tokens BIGINT DEFAULT 0,
     output_tokens BIGINT DEFAULT 0,
     estimated_cost_usd DOUBLE PRECISION DEFAULT 0.0,
+    manual_requests BIGINT DEFAULT 0,
+    manual_cost_usd DOUBLE PRECISION DEFAULT 0.0,
     updated_at TEXT NOT NULL
 );
+ALTER TABLE ai_usage_daily ADD COLUMN IF NOT EXISTS manual_requests BIGINT DEFAULT 0;
+ALTER TABLE ai_usage_daily ADD COLUMN IF NOT EXISTS manual_cost_usd DOUBLE PRECISION DEFAULT 0.0;
 
 CREATE TABLE IF NOT EXISTS ai_usage_events (
     id BIGSERIAL PRIMARY KEY,

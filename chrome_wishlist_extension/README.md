@@ -1,6 +1,6 @@
-# MyLibrary — Book Sites, Amazon Wishlist & Anna's Archive Chrome Extension
+# MyLibrary — Book Sites & Amazon Wishlist Chrome Extension
 
-Manifest V3 Chrome Extension that connects **Amazon Wishlists**, **Amazon Book Pages**, **Barnes & Noble**, **Simon & Schuster**, **Springer Link**, **Goodreads**, **O'Reilly**, **No Starch Press**, and any user-added book site directly to your **NAS MyLibrary Catalog (`http://192.168.1.43:8080/mylibrary`)** and **Anna's Archive**.
+Manifest V3 Chrome Extension that connects **Amazon Wishlists**, **Amazon Book Pages**, **Barnes & Noble**, **Simon & Schuster**, **Springer Link**, **Goodreads**, **O'Reilly**, **No Starch Press**, and any user-added book site directly to your **NAS MyLibrary Catalog (`http://192.168.1.43:8080/mylibrary`)**, with an optional **Anna's Archive URL** parameter (blank/hidden by default).
 
 ---
 
@@ -56,9 +56,9 @@ On every book page, the extension adds:
    - **`🔍 Check Anna's Live`** (checks Anna's Archive in the background by ISBN + Title and displays match count, file formats, and a direct **⬇ Top Match** link).
    - **Optional `Open in Z-Library`** (green `#377458` button — toggleable in popup settings).
 
-### C. Popup Settings, One-Click Anna's Archive Mirror Switcher & Custom Book Sites
+### C. Popup Settings, Optional Anna's Archive URL Parameter & Custom Book Sites
 Click the extension icon in the Chrome toolbar to:
-- **Switch Anna's Archive Domain with 1 Click**: Click `.pk`, `.gl`, `.li`, `.se`, `.org`, or type any custom mirror URL. Open tabs update immediately.
+- **Optional Anna's Archive URL Parameter (Blank by Default)**: Leave **Anna's Archive URL** blank (or click **✕ Clear**) to hide all Anna's Archive buttons, filter chips, badges, quick links, and CSV columns across every page. Enter any custom Anna's Archive URL and click **💾 Save Settings** to enable Anna's Archive features dynamically on open tabs.
 - **Click Any Active Book Site Pill**: Clicking **`✓ Amazon Books & Wishlists ↗`**, **`✓ Barnes & Noble ↗`**, **`✓ Simon & Schuster ↗`**, **`✓ Springer Link ↗`**, **`✓ Goodreads ↗`**, **`✓ O'Reilly ↗`**, **`✓ No Starch ↗`**, or any custom site badge opens that site in a new tab.
 - **Add Custom Book Sites**: Expand **`➕ Add Another Book Site`** in the popup to add any publisher or bookstore domain by hostname and CSS selectors (sites with `<meta name="citation_isbn">` or Schema.org `Book` JSON-LD extract ISBN-13 automatically).
 - **Or Add Built-In Adapters in Code**: Add a 10-line entry to `BUILTIN_SITE_ADAPTERS` in [`site_adapters.js`](file:///c:/Users/jpbr230/Repo_Pers/notgithub/MyLibrary/chrome_wishlist_extension/site_adapters.js).

@@ -12,6 +12,7 @@ urlpatterns = [
     path('unenrichedstatus/', views.UnenrichedStatusDashboardView.as_view(), name='unenriched_status'),
     path('duplicates/', views.DuplicatesDashboardView.as_view(), name='duplicates_dashboard'),
     path('ai-usage/', views.AIUsageDashboardView.as_view(), name='ai_usage_dashboard'),
+    path('backups/', views.BackupActivityDashboardView.as_view(), name='backup_activity_dashboard'),
     path('login/', views.WebLoginView.as_view(), name='login'),
     path('logout/', views.WebLogoutView.as_view(), name='logout'),
     
@@ -54,13 +55,14 @@ urlpatterns = [
     path('api/status/', views.StatusDashboardAPIView.as_view(), name='api_status_dashboard'),
     path('api/unenriched-status/', views.UnenrichedStatusAPIView.as_view(), name='api_unenriched_status'),
     path('api/ai-usage/', views.AIUsageAPIView.as_view(), name='api_ai_usage'),
+    path('api/backups/', views.BackupActivityAPIView.as_view(), name='api_backup_activity'),
     path('api/status/items/', views.ConversionItemsAPIView.as_view(), name='api_status_items'),
     path('api/status/history/', views.ConversionHistoryAPIView.as_view(), name='api_status_history'),
     path('api/logs/', views.ScannerLogsAPIView.as_view(), name='api_scanner_logs'),
 
     # Programmatic Catalog Search & Item Detail API (used by CLI, MCP, and external integrations)
     path('api/catalog/', views.CatalogSearchAPIView.as_view(), name='api_catalog_search'),
-    path('api/catalog/<str:identifier>/', views.CatalogItemDetailAPIView.as_view(), name='api_catalog_detail'),
+    path('api/catalog/<path:identifier>/', views.CatalogItemDetailAPIView.as_view(), name='api_catalog_detail'),
     path('api/calibre/check-enriched/', views.CalibreCheckEnrichedAPIView.as_view(), name='api_calibre_check_enriched'),
     path('api/wishlist/check/', views.WishlistCheckAPIView.as_view(), name='api_wishlist_check'),
 
@@ -78,6 +80,7 @@ urlpatterns = [
     path('opds/amazon/', opds.OPDSAmazonFeedView.as_view(), name='opds_amazon'),
     path('opds/tags/', opds.OPDSTagsView.as_view(), name='opds_tags'),
     path('opds/enriched/', opds.OPDSEnrichedFeedView.as_view(), name='opds_enriched'),
+    path('opds/magazines/', opds.OPDSMagazinesFeedView.as_view(), name='opds_magazines'),
     path('opds/recent/', opds.OPDSRecentFeedView.as_view(), name='opds_recent'),
     path('opds/all/', opds.OPDSAllFeedView.as_view(), name='opds_all'),
     path('opds/authors/', opds.OPDSAuthorsIndexView.as_view(), name='opds_authors'),

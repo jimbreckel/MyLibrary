@@ -4,15 +4,40 @@ services:
   scanner:
     build: .
     container_name: mylibrary_scanner
+    mem_limit: 3584m
+    memswap_limit: 3584m
     volumes:
-      # Map configuration and DB state locally in the same directory:
+      # Map configuration, PostgreSQL fallback DB state, and live modules:
       - ./config.json:/config/config.json
       - ./scanner_state.db:/app/scanner_state.db
       - ./logs:/app/logs
-      
-      # Mount your media shares (adjust paths if needed):
-      - /ufi/pool-raw/syspool/Books:/books
-      - /ufi/pool-raw/syspool/audiobooks:/audiobooks
+      - ./epubmeta:/app/epubmeta
+      - ./orgperiodicals:/app/orgperiodicals
+      - ./orgbooks:/app/orgbooks
+      - ./utils:/app/utils
+      - ./sync_files.py:/app/sync_files.py
+      - ./docker_scanner_loop.py:/app/docker_scanner_loop.py
+
+      # Mount Synology NAS media shares (RW required for OPF/cover writes & drop folders):
+      - /volume1/common/Media/Books:/books
+      - /volume1/common/Media/Books_bad:/books_bad
+      - /volume1/common/Media/Periodicals:/periodicals
+      - /volume1/common/Media/toMags:/toMags
+      - /volume1/common/Media/toBooks:/toBooks
+      - /volume1/jims_documents/Media/xAdult:/xAdult
+      - /volume1/jims_documents/Media/xtoAdult:/xtoAdult
+      - /volume1/common/Media/Audiobooks:/audiobooks
+    env_file:
+      - ../.env
     environment:
-      - SCAN_INTERVAL_HOURS=12
+      - SCAN_INTERVAL_HOURS=4
+      - TZ=America/New_York
+      - TIME_ZONE=America/New_York
+    networks:
+      - default
     restart: always
+
+networks:
+  default:
+    name: devstack-net
+    external: true

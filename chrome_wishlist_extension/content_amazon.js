@@ -9,11 +9,48 @@
   const dpMetaCache = new Map(); // asin -> { isbn, pub_year, full_title }
   let activeFilter = 'all'; // 'all' | 'in_lib' | 'missing' | 'on_annas'
   let mylibraryBaseUrl = 'http://192.168.1.43:8080/mylibrary';
-  let annasBaseUrl = 'https://annas-archive.pk';
+  let annasBaseUrl = '';
   let isAutoScrolling = false;
   let isCheckingAnnasBatch = false;
   let pendingScanTimer = null;
   let wishlistObserver = null;
+
+  function normalizeAnnasUrl(raw) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) {
+      return `https://${s}`;
+    }
+    return s;
+  }
+
+  function loadSettings() {
+    return new Promise((resolve) => {
+      if (!isExtensionContextValid() || !chrome.storage || !chrome.storage.sync) {
+        resolve();
+        return;
+      }
+      try {
+        chrome.storage.sync.get(
+          {
+            mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary',
+            annasArchiveUrl: ''
+          },
+          (items) => {
+            const safe = items || {};
+            if (safe.mylibraryBaseUrl) {
+              mylibraryBaseUrl = String(safe.mylibraryBaseUrl).trim().replace(/\/+$/, '');
+            }
+            annasBaseUrl = normalizeAnnasUrl(safe.annasArchiveUrl);
+            resolve();
+          }
+        );
+      } catch (_) {
+        teardownInvalidatedContext();
+        resolve();
+      }
+    });
+  }
 
   function isExtensionContextValid() {
     try {
@@ -398,7 +435,7 @@
     bar.id = 'mylibrary-wishlist-bar';
     bar.innerHTML = `
       <div class="mylib-bar-left">
-        <span class="mylib-brand-title">📚 MyLibrary + Anna's Archive</span>
+        <span class="mylib-brand-title" id="mylib-wishlist-brand">${annasBaseUrl ? "📚 MyLibrary + Anna's Archive" : '📚 MyLibrary Wishlist'}</span>
         <span id="mylib-active-list-name" class="mylib-list-pill">${escapeHtml(detectActiveWishlistName())}</span>
         <button type="button" class="mylib-stat-chip active-filter" data-filter="all" id="mylib-chip-all">
           Scanned: <strong id="mylib-cnt-total">0</strong>
@@ -412,7 +449,7 @@
         <button type="button" class="mylib-stat-chip" data-filter="missing" id="mylib-chip-missing" title="Click to show ONLY wishlist books NOT in MyLibrary">
           ❌ Not in Library: <strong id="mylib-cnt-missing" style="color:#fca5a5;">0</strong>
         </button>
-        <button type="button" class="mylib-stat-chip" data-filter="on_annas" id="mylib-chip-annas" title="Click to show wishlist books found on Anna's Archive">
+        <button type="button" class="mylib-stat-chip" data-filter="on_annas" id="mylib-chip-annas" style="${annasBaseUrl ? '' : 'display:none;'}" title="Click to show wishlist books found on Anna's Archive">
           🔎 On Anna's Archive: <strong id="mylib-cnt-annas" style="color:#38bdf8;">0</strong>
         </button>
       </div>
@@ -423,10 +460,10 @@
         <button type="button" class="mylib-action-btn" id="mylib-btn-autoscroll" title="Automatically scroll down to load the entire wishlist and check every book">
           ⏬ Auto-Scroll Entire Wishlist
         </button>
-        <button type="button" class="mylib-action-btn mylib-btn-annas" id="mylib-btn-check-annas" title="Check Anna's Archive (annas-archive.pk) for all wishlist books not yet in MyLibrary">
+        <button type="button" class="mylib-action-btn mylib-btn-annas" id="mylib-btn-check-annas" style="${annasBaseUrl ? '' : 'display:none;'}" title="${annasBaseUrl ? `Check Anna's Archive (${escapeHtml(annasBaseUrl)}) for all wishlist books not yet in MyLibrary` : ''}">
           📚 Check Anna's Archive (Missing)
         </button>
-        <button type="button" class="mylib-action-btn" id="mylib-btn-export" title="Download CSV report of wishlist books in MyLibrary & Anna's Archive">
+        <button type="button" class="mylib-action-btn" id="mylib-btn-export" title="${annasBaseUrl ? "Download CSV report of wishlist books in MyLibrary & Anna's Archive" : 'Download CSV report of wishlist books in MyLibrary'}">
           📥 Export CSV
         </button>
       </div>
@@ -463,8 +500,43 @@
     return bar;
   }
 
+  function syncAnnasToolbarVisibility() {
+    const brandEl = document.getElementById('mylib-wishlist-brand');
+    if (brandEl) {
+      brandEl.textContent = annasBaseUrl ? "📚 MyLibrary + Anna's Archive" : '📚 MyLibrary Wishlist';
+    }
+    const chipAnnas = document.getElementById('mylib-chip-annas');
+    if (chipAnnas) {
+      chipAnnas.style.display = annasBaseUrl ? '' : 'none';
+    }
+    const btnCheckAnnas = document.getElementById('mylib-btn-check-annas');
+    if (btnCheckAnnas) {
+      btnCheckAnnas.style.display = annasBaseUrl ? '' : 'none';
+      btnCheckAnnas.title = annasBaseUrl
+        ? `Check Anna's Archive (${annasBaseUrl}) for all wishlist books not yet in MyLibrary`
+        : '';
+    }
+    const btnExport = document.getElementById('mylib-btn-export');
+    if (btnExport) {
+      btnExport.title = annasBaseUrl
+        ? "Download CSV report of wishlist books in MyLibrary & Anna's Archive"
+        : 'Download CSV report of wishlist books in MyLibrary';
+    }
+    if (!annasBaseUrl && activeFilter === 'on_annas') {
+      activeFilter = 'all';
+      const bar = document.getElementById('mylibrary-wishlist-bar');
+      if (bar) {
+        bar.querySelectorAll('.mylib-stat-chip').forEach((c) => c.classList.remove('active-filter'));
+        const allChip = document.getElementById('mylib-chip-all');
+        if (allChip) allChip.classList.add('active-filter');
+      }
+      applyWishlistFilter();
+    }
+  }
+
   function updateToolbarCounts() {
     ensureTopToolbar();
+    syncAnnasToolbarVisibility();
     let total = 0;
     let onSale = 0;
     let inLib = 0;
@@ -535,11 +607,15 @@
     const titleQ = (lib && (lib.annas_title_query || lib.base_title || lib.cleaned_title)) || `${entry.title} ${entry.author}`.trim();
     const searchQ = (lib && lib.search_query) || entry.title || entry.asin;
     const mylibSearchUrl = `${mylibraryBaseUrl}/?q=${encodeURIComponent(searchQ)}`;
-    const annasIsbnUrl = primaryIsbn
-      ? ((lib && lib.annas_isbn_search_url) || `${annasBaseUrl}/search?q=${encodeURIComponent(primaryIsbn)}`)
+    const annasIsbnUrl = annasBaseUrl && primaryIsbn
+      ? `${annasBaseUrl}/search?q=${encodeURIComponent(primaryIsbn)}`
       : '';
-    const annasTitleUrl = (lib && lib.annas_title_search_url) || `${annasBaseUrl}/search?q=${encodeURIComponent(titleQ)}`;
-    const annasSearchUrl = (annas && annas.searchUrl) || annasIsbnUrl || annasTitleUrl;
+    const annasTitleUrl = annasBaseUrl
+      ? `${annasBaseUrl}/search?q=${encodeURIComponent(titleQ)}`
+      : '';
+    const annasSearchUrl = annasBaseUrl
+      ? ((annas && annas.searchUrl) || annasIsbnUrl || annasTitleUrl)
+      : '';
 
     applySaleHighlightToRow(entry);
     const sale = entry.saleInfo || { onSale: false };
@@ -621,49 +697,51 @@
     }
 
     let annasBadgeHtml = '';
-    if (annas) {
-      if (annas.checking) {
-        const checkLabel = primaryIsbn ? `⏳ Checking Anna's (ISBN ${primaryIsbn} & Title)...` : `⏳ Checking Anna's (Title)...`;
-        annasBadgeHtml = `<span class="mylib-badge mylib-badge-annas-none">${escapeHtml(checkLabel)}</span>`;
-      } else if (annas.ok && annas.found) {
-        const fmtStr = (annas.formats && annas.formats.length) ? ` · ${annas.formats.join('/')}` : '';
-        const viaStr = annas.matchedBy ? ` [${annas.matchedBy}]` : '';
-        const topHref = (annas.topMatch && annas.topMatch.url) ? annas.topMatch.url : annasSearchUrl;
-        annasBadgeHtml = `
-          <a href="${escapeHtml(annasSearchUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-found" title="Found on Anna's Archive (checked by ${escapeHtml(annas.checkedIsbn ? 'ISBN ' + annas.checkedIsbn + ' & Title' : 'Title')})">
-            📚 Anna's Archive: ${annas.count} match${annas.count === 1 ? '' : 'es'}${escapeHtml(viaStr)}${escapeHtml(fmtStr)} ↗
-          </a>
-          <a href="${escapeHtml(topHref)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-link" title="${escapeHtml((annas.topMatch && annas.topMatch.label) || 'Open top match on Anna\'s Archive')}">
-            ⬇ Top Match ${annas.topMatch && annas.topMatch.size ? '(' + escapeHtml(annas.topMatch.size) + ')' : ''} ↗
-          </a>
-          ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="View ISBN search (${escapeHtml(primaryIsbn)}) on Anna's Archive">🔢 ISBN ↗</a>` : ''}
-          <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="View Title search on Anna's Archive">🔤 Title ↗</a>
-        `;
-      } else if (annas.ok && !annas.found) {
-        annasBadgeHtml = `
-          <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="0 automatic matches after checking ${escapeHtml(primaryIsbn ? 'ISBN ' + primaryIsbn + ' and Title' : 'Title')} — click to search Anna's Archive directly">
-            📚 Anna's Archive: 0 matches (Search Title ↗)
-          </a>
-          ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Search ISBN ${escapeHtml(primaryIsbn)} on Anna's Archive">🔢 ISBN ↗</a>` : ''}
-        `;
+    if (annasBaseUrl) {
+      if (annas) {
+        if (annas.checking) {
+          const checkLabel = primaryIsbn ? `⏳ Checking Anna's (ISBN ${primaryIsbn} & Title)...` : `⏳ Checking Anna's (Title)...`;
+          annasBadgeHtml = `<span class="mylib-badge mylib-badge-annas-none">${escapeHtml(checkLabel)}</span>`;
+        } else if (annas.ok && annas.found) {
+          const fmtStr = (annas.formats && annas.formats.length) ? ` · ${annas.formats.join('/')}` : '';
+          const viaStr = annas.matchedBy ? ` [${annas.matchedBy}]` : '';
+          const topHref = (annas.topMatch && annas.topMatch.url) ? annas.topMatch.url : annasSearchUrl;
+          annasBadgeHtml = `
+            <a href="${escapeHtml(annasSearchUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-found" title="Found on Anna's Archive (checked by ${escapeHtml(annas.checkedIsbn ? 'ISBN ' + annas.checkedIsbn + ' & Title' : 'Title')})">
+              📚 Anna's Archive: ${annas.count} match${annas.count === 1 ? '' : 'es'}${escapeHtml(viaStr)}${escapeHtml(fmtStr)} ↗
+            </a>
+            <a href="${escapeHtml(topHref)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-link" title="${escapeHtml((annas.topMatch && annas.topMatch.label) || 'Open top match on Anna\'s Archive')}">
+              ⬇ Top Match ${annas.topMatch && annas.topMatch.size ? '(' + escapeHtml(annas.topMatch.size) + ')' : ''} ↗
+            </a>
+            ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="View ISBN search (${escapeHtml(primaryIsbn)}) on Anna's Archive">🔢 ISBN ↗</a>` : ''}
+            <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="View Title search on Anna's Archive">🔤 Title ↗</a>
+          `;
+        } else if (annas.ok && !annas.found) {
+          annasBadgeHtml = `
+            <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="0 automatic matches after checking ${escapeHtml(primaryIsbn ? 'ISBN ' + primaryIsbn + ' and Title' : 'Title')} — click to search Anna's Archive directly">
+              📚 Anna's Archive: 0 matches (Search Title ↗)
+            </a>
+            ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Search ISBN ${escapeHtml(primaryIsbn)} on Anna's Archive">🔢 ISBN ↗</a>` : ''}
+          `;
+        } else {
+          annasBadgeHtml = `
+            <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-link" title="${escapeHtml(annas.error || 'Open on Anna\'s Archive')}">
+              🔎 Open Title on Anna's Archive ↗
+            </a>
+            ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Open ISBN ${escapeHtml(primaryIsbn)} on Anna's Archive">🔢 ISBN (${escapeHtml(primaryIsbn)}) ↗</a>` : ''}
+          `;
+        }
       } else {
         annasBadgeHtml = `
-          <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-link" title="${escapeHtml(annas.error || 'Open on Anna\'s Archive')}">
-            🔎 Open Title on Anna's Archive ↗
+          <button type="button" class="mylib-badge mylib-badge-annas-link mylib-btn-single-annas" data-key="${escapeHtml(entry.key)}" title="Check ${escapeHtml(annasBaseUrl)} by ${escapeHtml(primaryIsbn ? 'ISBN (' + primaryIsbn + ') AND Title' : 'Title')}">
+            🔍 Check Anna's (${primaryIsbn ? 'ISBN + Title' : 'Title'})
+          </button>
+          ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Search ISBN ${escapeHtml(primaryIsbn)} on ${escapeHtml(annasBaseUrl)}">🔢 ISBN ↗</a>` : ''}
+          <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Search Title on ${escapeHtml(annasBaseUrl)}">
+            🔤 Title ↗
           </a>
-          ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Open ISBN ${escapeHtml(primaryIsbn)} on Anna's Archive">🔢 ISBN (${escapeHtml(primaryIsbn)}) ↗</a>` : ''}
         `;
       }
-    } else {
-      annasBadgeHtml = `
-        <button type="button" class="mylib-badge mylib-badge-annas-link mylib-btn-single-annas" data-key="${escapeHtml(entry.key)}" title="Check https://annas-archive.pk/ by ${escapeHtml(primaryIsbn ? 'ISBN (' + primaryIsbn + ') AND Title' : 'Title')}">
-          🔍 Check Anna's (${primaryIsbn ? 'ISBN + Title' : 'Title'})
-        </button>
-        ${annasIsbnUrl ? `<a href="${escapeHtml(annasIsbnUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Search ISBN ${escapeHtml(primaryIsbn)} on https://annas-archive.pk/">🔢 ISBN ↗</a>` : ''}
-        <a href="${escapeHtml(annasTitleUrl)}" target="_blank" rel="noopener" class="mylib-badge mylib-badge-annas-none" title="Search Title on https://annas-archive.pk/">
-          🔤 Title ↗
-        </a>
-      `;
     }
 
     panel.innerHTML = `
@@ -856,6 +934,7 @@
   }
 
   async function checkSingleItemOnAnnas(entry) {
+    if (!annasBaseUrl) return;
     entry.annasResult = { checking: true };
     renderItemPanel(entry);
     if (!entry.isbn && entry.asin && !entry.dpVerified) {
@@ -871,7 +950,7 @@
   }
 
   async function runAnnasArchiveBatchCheck() {
-    if (isCheckingAnnasBatch) return;
+    if (!annasBaseUrl || isCheckingAnnasBatch) return;
     const btn = document.getElementById('mylib-btn-check-annas');
     const targets = Array.from(itemStateByKey.values()).filter(
       (e) => !isEntryInLibrary(e) && (!e.annasResult || !e.annasResult.ok)
@@ -937,7 +1016,10 @@
           return;
         }
         if (resp.mylibraryBaseUrl) mylibraryBaseUrl = resp.mylibraryBaseUrl;
-        if (resp.annasBaseUrl) annasBaseUrl = resp.annasBaseUrl;
+        if (typeof resp.annasBaseUrl === 'string') {
+          annasBaseUrl = normalizeAnnasUrl(resp.annasBaseUrl);
+          syncAnnasToolbarVisibility();
+        }
 
         resp.data.results.forEach((r) => {
           const entry = itemStateByKey.get(String(r.key));
@@ -999,14 +1081,16 @@
   }
 
   function exportWishlistCsv() {
+    const includeAnnas = Boolean(annasBaseUrl);
+    const baseCols = ['Wishlist', 'Title', 'Author', 'ASIN', 'ISBNs', 'On Sale', 'Current Price', 'Sale Details', 'In MyLibrary', 'MyLibrary Formats'];
     const rows = [
-      ['Wishlist', 'Title', 'Author', 'ASIN', 'ISBNs', 'On Sale', 'Current Price', 'Sale Details', 'In MyLibrary', 'MyLibrary Formats', 'On Annas Archive', 'Annas Matches', 'Annas Search URL']
+      includeAnnas ? [...baseCols, 'On Annas Archive', 'Annas Matches', 'Annas Search URL'] : baseCols
     ];
     itemStateByKey.forEach((e) => {
       const lib = e.libResult || {};
       const annas = e.annasResult || {};
       const sale = e.saleInfo || {};
-      rows.push([
+      const row = [
         e.wishlist_name || '',
         lib.cleaned_title || e.title || '',
         lib.cleaned_author || e.author || '',
@@ -1016,11 +1100,16 @@
         sale.currentPrice || '',
         sale.summary || '',
         lib.in_library ? 'YES' : 'NO',
-        (lib.formats || []).join('/'),
-        annas.found ? 'YES' : (annas.ok ? 'NO' : 'UNCHECKED'),
-        annas.count !== undefined ? String(annas.count) : '',
-        lib.annas_search_url || `${annasBaseUrl}/search?q=${encodeURIComponent(e.title || '')}`
-      ]);
+        (lib.formats || []).join('/')
+      ];
+      if (includeAnnas) {
+        row.push(
+          annas.found ? 'YES' : (annas.ok ? 'NO' : 'UNCHECKED'),
+          annas.count !== undefined ? String(annas.count) : '',
+          `${annasBaseUrl}/search?q=${encodeURIComponent(e.title || '')}`
+        );
+      }
+      rows.push(row);
     });
 
     const csvContent = rows
@@ -1038,13 +1127,32 @@
 
   async function init() {
     if (!isExtensionContextValid()) return;
-    await loadDismissedKeys();
+    await Promise.all([loadSettings(), loadDismissedKeys()]);
     ensureTopToolbar();
+    syncAnnasToolbarVisibility();
     highlightTargetWishlistsInSidebar();
     const initialEntries = extractWishlistItemsFromDom();
     if (initialEntries.length > 0) {
       checkPendingItemsInMyLibrary(initialEntries);
     }
+
+    try {
+      if (isExtensionContextValid() && chrome.storage && chrome.storage.onChanged) {
+        chrome.storage.onChanged.addListener((changes, area) => {
+          if (!isExtensionContextValid()) {
+            teardownInvalidatedContext();
+            return;
+          }
+          if (area === 'sync') {
+            loadSettings().then(() => {
+              syncAnnasToolbarVisibility();
+              itemStateByKey.forEach((entry) => renderItemPanel(entry));
+              updateToolbarCounts();
+            });
+          }
+        });
+      }
+    } catch (_) {}
 
     wishlistObserver = new MutationObserver(() => {
       if (!isExtensionContextValid()) {

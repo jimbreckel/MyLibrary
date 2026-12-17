@@ -20,13 +20,16 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Iterable, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
+_PG_RETRY_TTL = 30.0
 _PG_AVAILABILITY_CACHE: dict[str, Any] = {
     "checked": False,
     "available": False,
+    "checked_at": 0.0,
     "dsn": None,
     "schema_initialized": False,
 }
@@ -561,18 +564,23 @@ CREATE INDEX IF NOT EXISTS idx_batch_items_job ON gemini_batch_items (job_name);
 def is_postgres_scanner_enabled() -> bool:
     """Return True if the DevStack PostgreSQL database is reachable and configured."""
     if _PG_AVAILABILITY_CACHE["checked"]:
-        return bool(_PG_AVAILABILITY_CACHE["available"])
+        if _PG_AVAILABILITY_CACHE["available"]:
+            return True
+        if (time.monotonic() - float(_PG_AVAILABILITY_CACHE.get("checked_at") or 0.0)) < _PG_RETRY_TTL:
+            return False
 
     dsn = _discover_postgres_dsn()
     if not dsn:
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = False
+        _PG_AVAILABILITY_CACHE["checked_at"] = time.monotonic()
         return False
 
     drv, _ = _ensure_psycopg()
     if drv is None:
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = False
+        _PG_AVAILABILITY_CACHE["checked_at"] = time.monotonic()
         return False
 
     try:
@@ -583,13 +591,15 @@ def is_postgres_scanner_enabled() -> bool:
         wrapper.close()
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = True
+        _PG_AVAILABILITY_CACHE["checked_at"] = time.monotonic()
         _PG_AVAILABILITY_CACHE["dsn"] = dsn
         _PG_AVAILABILITY_CACHE["schema_initialized"] = True
         return True
     except Exception as e:
-        logger.debug("PostgreSQL scanner state DB not reachable (%s); falling back to SQLite", e)
+        logger.debug("PostgreSQL scanner state DB not reachable (%s); retrying in %.0fs", e, _PG_RETRY_TTL)
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = False
+        _PG_AVAILABILITY_CACHE["checked_at"] = time.monotonic()
         return False
 
 

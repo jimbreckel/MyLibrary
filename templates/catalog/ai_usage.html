@@ -258,8 +258,14 @@
     .ai-bar-col.is-zero .ai-bar-rect {
         background: rgba(148, 163, 184, 0.16);
     }
-    .ai-bar-col:hover .ai-bar-rect {
+    .ai-bar-col:hover .ai-bar-rect,
+    .ai-bar-col:focus-visible .ai-bar-rect {
         filter: brightness(1.3);
+    }
+    .ai-bar-col:focus-visible {
+        outline: 2px solid #38bdf8;
+        outline-offset: 2px;
+        border-radius: 4px;
     }
     .ai-chart-axis {
         display: flex;
@@ -359,8 +365,8 @@
 
 {% block content %}
 <header class="dashboard-header" style="margin-bottom:1.25rem;">
-    <div class="logo-section">
-        <h1><i class="fa-solid fa-microchip" style="color:#38bdf8;"></i> AI Usage &amp; Controls</h1>
+    <div class="logo-section" id="brand-logo-trigger" style="user-select:none; cursor:pointer;">
+        <h1><i class="fa-solid fa-microchip" style="color:{% if vx_unlocked %}#f43f5e; filter:drop-shadow(0 0 6px rgba(244,63,94,0.45)){% else %}#38bdf8{% endif %};"></i> AI Usage &amp; Controls{% if vx_unlocked %}<span style="color:#f43f5e; font-size:0.55em; vertical-align:super; margin-left:3px;">&bull;</span>{% endif %}</h1>
         <span>Gemini API Spend, Token Telemetry, Aligned Models &amp; Instant Kill-Switch (Live Across Web &amp; Scanner)</span>
     </div>
 
@@ -373,18 +379,40 @@
             <i class="fa-solid fa-arrows-rotate purple"></i>
             <span>Refresh Now</span>
         </button>
-        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Conversion &amp; Import Status Dashboard">
-            <i class="fa-solid fa-chart-line"></i>
-            <span>Status Dashboard</span>
+        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Catalog Search">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>Catalog Search</span>
+        </a>
+        <a href="{% url 'catalog:duplicates_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Enriched Duplicates Manager">
+            <i class="fa-solid fa-clone" style="color:#38bdf8;"></i>
+            <span>Duplicates</span>
         </a>
         <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn" title="Open Unenriched Books Waterfall Breakdown">
             <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
             <span>Unenriched Status</span>
         </a>
-        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Catalog Search">
-            <i class="fa-solid fa-magnifying-glass"></i>
-            <span>Catalog Search</span>
+        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Conversion &amp; Import Status Dashboard">
+            <i class="fa-solid fa-chart-line"></i>
+            <span>Status Dashboard</span>
         </a>
+        <a href="{% url 'catalog:ai_usage_dashboard' %}" class="stat-badge nav-dashboard-btn nav-active-pill" aria-current="page" title="Gemini AI Usage &amp; Cap Controls (Current Page)">
+            <i class="fa-solid fa-microchip" style="color:#4ade80;"></i>
+            <span>AI Usage</span>
+        </a>
+        <a href="{% url 'catalog:backup_activity_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open NAS Backup Activity, Snapshots &amp; Run Controls">
+            <i class="fa-solid fa-shield-halved" style="color:#38bdf8;"></i>
+            <span>Backups</span>
+        </a>
+        <button type="button" class="stat-badge action-badge" onclick="window.openAppHelpModal();" title="Open Help, CLI, REST API &amp; MCP Server Reference">
+            <i class="fa-solid fa-circle-question" style="color:#f472b6;"></i>
+            <span>Help &amp; CLI/MCP</span>
+        </button>
+        {% if user.is_authenticated %}
+        <a href="{% url 'catalog:logout' %}" class="stat-badge nav-dashboard-btn" title="Sign out ({{ user.username }})">
+            <i class="fa-solid fa-right-from-bracket" style="color:#94a3b8;"></i>
+            <span>Logout</span>
+        </a>
+        {% endif %}
     </div>
 </header>
 
@@ -392,7 +420,7 @@
 <section class="ai-status-banner state-{{ report.status.mode }}" id="ai-status-banner">
     <div class="ai-status-left">
         <div class="ai-status-orb" id="ai-status-orb">
-            <i class="fa-solid {% if report.status.mode == 'all' %}fa-octagon-exclamation{% elif report.status.mode == 'auto_only' %}fa-pause{% else %}fa-bolt{% endif %}"></i>
+            <i class="fa-solid {% if report.status.mode == 'all' %}fa-circle-exclamation{% elif report.status.mode == 'auto_only' %}fa-pause{% else %}fa-bolt{% endif %}"></i>
         </div>
         <div>
             <div class="ai-status-title">
@@ -434,14 +462,14 @@
 <section class="ai-kpi-grid">
     <div class="ai-kpi-card">
         <div class="ai-kpi-label">
-            <span><i class="fa-solid fa-calendar-day" style="color:#38bdf8;"></i> Today (UTC)</span>
+            <span><i class="fa-solid fa-calendar-day" style="color:#38bdf8;"></i> Today Auto (UTC)</span>
             <span id="kpi-cap-badge" class="ai-pill {% if report.config.bypass_active %}pill-amber{% else %}pill-cyan{% endif %}">
                 {% if report.config.bypass_active %}Cap Paused{% else %}{{ report.summary.today_cap_pct }}% of ${{ report.config.max_daily_cost_usd|floatformat:2 }}{% endif %}
             </span>
         </div>
-        <div class="ai-kpi-val" id="kpi-today-cost">${{ report.summary.today.cost_usd|floatformat:4 }}</div>
+        <div class="ai-kpi-val" id="kpi-today-cost">${{ report.summary.today.auto_cost_usd|default:report.summary.today.cost_usd|floatformat:4 }}</div>
         <div class="ai-kpi-sub" id="kpi-today-meta">
-            {{ report.summary.today.requests|intcomma }} reqs • {{ report.summary.today.input_tokens|intcomma }} in / {{ report.summary.today.output_tokens|intcomma }} out
+            Auto: {{ report.summary.today.auto_requests|default:report.summary.today.requests|intcomma }} reqs • Manual: ${{ report.summary.today.manual_cost_usd|default:0|floatformat:4 }} ({{ report.summary.today.manual_requests|default:0|intcomma }} exempt)
         </div>
         <div class="ai-progress-track">
             <div class="ai-progress-fill" id="kpi-today-bar" style="width: {% if report.summary.today_cap_pct > 100 %}100{% else %}{{ report.summary.today_cap_pct }}{% endif %}%;"></div>
@@ -473,10 +501,10 @@
     </div>
 
     <div class="ai-kpi-card">
-        <div class="ai-kpi-label"><span><i class="fa-solid fa-layer-group" style="color:#f472b6;"></i> Batch API Queue</span></div>
-        <div class="ai-kpi-val" id="kpi-batch-queued">{{ report.summary.batch_counts.queued|intcomma }}</div>
+        <div class="ai-kpi-label"><span><i class="fa-solid fa-layer-group" style="color:#f472b6;"></i> Queued AI Backlog</span></div>
+        <div class="ai-kpi-val" id="kpi-batch-queued">{{ report.queue_backlog.total_actionable|default:report.summary.batch_counts.queued|intcomma }}</div>
         <div class="ai-kpi-sub" id="kpi-batch-meta">
-            {{ report.summary.batch_active_jobs }} active jobs • {{ report.summary.batch_counts.completed|intcomma }} completed
+            {{ report.summary.batch_counts.queued|intcomma }} books • {{ report.queue_backlog.pending_tomags|default:0 }} mags{% if vx_unlocked %} • {{ report.queue_backlog.pending_xtoadult|default:0 }} adult{% endif %} • {{ report.summary.batch_active_jobs }} active jobs
         </div>
     </div>
 </section>
@@ -521,6 +549,9 @@
             <select id="cfg-model-select" class="ai-select">
                 <option value="gemini-3.5-flash-lite" {% if report.config.gemini_model == 'gemini-3.5-flash-lite' %}selected{% endif %}>gemini-3.5-flash-lite ($0.10 / $0.40 per 1M — Recommended)</option>
                 <option value="gemini-3.5-flash" {% if report.config.gemini_model == 'gemini-3.5-flash' %}selected{% endif %}>gemini-3.5-flash ($0.30 / $2.50 per 1M — Higher Accuracy)</option>
+                {% if report.config.gemini_model and report.config.gemini_model != 'gemini-3.5-flash-lite' and report.config.gemini_model != 'gemini-3.5-flash' %}
+                <option value="{{ report.config.gemini_model }}" selected>{{ report.config.gemini_model }} (Configured)</option>
+                {% endif %}
             </select>
             <div class="ai-hint">Fallback text model: <code>gemini-3.5-flash</code>. Cover image generation: <code>gemini-3.1-flash-lite-image</code> &rarr; <code>gemini-3.1-flash-image</code>.</div>
         </div>
@@ -578,14 +609,28 @@
     </div>
 </section>
 
-<!-- Gemini Batch Jobs -->
+<!-- Gemini Batch Jobs & Manual Queue Push -->
 <section class="ai-panel">
     <div class="ai-panel-head">
         <div class="ai-panel-title">
             <i class="fa-solid fa-boxes-stacked" style="color:#f472b6;"></i>
-            <span>Gemini Batch API Jobs (50% Discount)</span>
+            <span>Queued AI Backlog &amp; Manual Push (Exempt from $3/day Auto Cap)</span>
         </div>
-        <span class="ai-hint">Suspending AI blocks new batch submissions while still allowing already-submitted jobs to harvest completed results safely.</span>
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.5rem;">
+            <span class="ai-pill pill-purple" id="q-books-pill">Books Queued: {{ report.queue_backlog.queued_books|default:0 }}</span>
+            <span class="ai-pill pill-cyan" id="q-harvest-pill">Ready to Harvest: {{ report.queue_backlog.harvestable_books|default:0 }}</span>
+            <span class="ai-pill pill-amber" id="q-mags-pill">toMags: {{ report.queue_backlog.pending_tomags|default:0 }}{% if vx_unlocked %} • xtoAdult: {{ report.queue_backlog.pending_xtoadult|default:0 }}{% endif %}</span>
+            <button type="button" class="ai-btn ai-btn-primary" id="btn-push-immediate" onclick="pushAiQueue('push_queue_immediate');" title="Immediately process queued book prompts, harvest finished batches, and run AI on waiting /toMags{% if vx_unlocked %} &amp; /xtoAdult{% endif %} periodicals (tracked as Manual spend, exempt from $3/day auto cap)">
+                <i class="fa-solid fa-bolt"></i> Push Queued Now (Immediate)
+            </button>
+            <button type="button" class="ai-btn ai-btn-success" id="btn-push-batch" onclick="pushAiQueue('push_queue_batch');" title="Submit all queued book items immediately to Gemini Batch API at 50% discount + organize waiting /toMags{% if vx_unlocked %} &amp; /xtoAdult{% endif %} periodicals (tracked as Manual spend, exempt from $3/day auto cap)">
+                <i class="fa-solid fa-paper-plane"></i> Submit Books to 50%-Off Batch
+            </button>
+        </div>
+    </div>
+    <div id="ai-push-status-bar" style="display:none; margin-bottom:0.9rem; padding:0.7rem 0.95rem; border-radius:11px; background:rgba(30, 41, 59, 0.85); border:1px solid rgba(56, 189, 248, 0.35); font-size:0.83rem; color:#e2e8f0;"></div>
+    <div class="ai-hint" style="margin-bottom:0.8rem;">
+        Items exceeding the automated daily cap wait safely in the queue to process over subsequent days. Clicking either <strong>Push Queued</strong> button processes them on demand right away under <strong>Manual (exempt)</strong> spend without consuming the scanner's $3.00/day automated budget.
     </div>
     <div class="ai-table-wrap">
         <table class="ai-table">
@@ -642,6 +687,7 @@
     let _chartMode = 'cost';
     let _autoRefreshOn = true;
     let _autoRefreshTimer = null;
+    let _pushPollTimer = null;
 
     function fmtNum(n) {
         return Number(n || 0).toLocaleString();
@@ -712,8 +758,12 @@
         const at = sum.all_time || {};
         const bc = sum.batch_counts || {};
 
-        document.getElementById('kpi-today-cost').textContent = fmtUsd(td.cost_usd);
-        document.getElementById('kpi-today-meta').textContent = `${fmtNum(td.requests)} reqs • ${fmtNum(td.input_tokens)} in / ${fmtNum(td.output_tokens)} out`;
+        const autoCost = td.auto_cost_usd !== undefined ? td.auto_cost_usd : td.cost_usd;
+        const autoReqs = td.auto_requests !== undefined ? td.auto_requests : td.requests;
+        const manCost = td.manual_cost_usd || 0;
+        const manReqs = td.manual_requests || 0;
+        document.getElementById('kpi-today-cost').textContent = fmtUsd(autoCost);
+        document.getElementById('kpi-today-meta').textContent = `Auto: ${fmtNum(autoReqs)} reqs • Manual: ${fmtUsd(manCost)} (${fmtNum(manReqs)} exempt)`;
         const capPct = Math.min(100, Math.max(0, Number(sum.today_cap_pct || 0)));
         document.getElementById('kpi-today-bar').style.width = capPct + '%';
         const capBadge = document.getElementById('kpi-cap-badge');
@@ -731,12 +781,75 @@
         document.getElementById('kpi-30d-meta').textContent = `${fmtNum(d30.requests)} reqs • ${fmtNum(d30.input_tokens)} in / ${fmtNum(d30.output_tokens)} out`;
         document.getElementById('kpi-all-cost').textContent = fmtUsd(at.cost_usd);
         document.getElementById('kpi-all-meta').textContent = `${fmtNum(at.requests)} reqs • ${fmtNum(at.input_tokens)} in / ${fmtNum(at.output_tokens)} out`;
-        document.getElementById('kpi-batch-queued').textContent = fmtNum(bc.queued);
-        document.getElementById('kpi-batch-meta').textContent = `${fmtNum(sum.batch_active_jobs)} active jobs • ${fmtNum(bc.completed)} completed`;
+        const qb = data.queue_backlog || {};
+        const qBooks = qb.queued_books !== undefined ? qb.queued_books : (bc.queued || 0);
+        const qHarvest = qb.harvestable_books || 0;
+        const qMags = qb.pending_tomags || 0;
+        {% if vx_unlocked %}
+        const qVx = qb.pending_xtoadult || 0;
+        const qTotal = qb.total_actionable !== undefined ? qb.total_actionable : (qBooks + qHarvest + (sum.batch_active_jobs || 0) + qMags + qVx);
+        document.getElementById('kpi-batch-queued').textContent = fmtNum(qTotal);
+        document.getElementById('kpi-batch-meta').textContent = `${fmtNum(qBooks)} books • ${fmtNum(qMags)} mags • ${fmtNum(qVx)} adult • ${fmtNum(sum.batch_active_jobs)} active jobs`;
+        {% else %}
+        const qTotal = qb.total_actionable !== undefined ? qb.total_actionable : (qBooks + qHarvest + (sum.batch_active_jobs || 0) + qMags);
+        document.getElementById('kpi-batch-queued').textContent = fmtNum(qTotal);
+        document.getElementById('kpi-batch-meta').textContent = `${fmtNum(qBooks)} books • ${fmtNum(qMags)} mags • ${fmtNum(sum.batch_active_jobs)} active jobs`;
+        {% endif %}
+
+        const qBooksPill = document.getElementById('q-books-pill');
+        if (qBooksPill) qBooksPill.textContent = `Books Queued: ${fmtNum(qBooks)}`;
+        const qHarvestPill = document.getElementById('q-harvest-pill');
+        if (qHarvestPill) qHarvestPill.textContent = `Ready to Harvest: ${fmtNum(qHarvest)}`;
+        const qMagsPill = document.getElementById('q-mags-pill');
+        {% if vx_unlocked %}
+        if (qMagsPill) qMagsPill.textContent = `toMags: ${fmtNum(qMags)} • xtoAdult: ${fmtNum(qVx)}`;
+        {% else %}
+        if (qMagsPill) qMagsPill.textContent = `toMags: ${fmtNum(qMags)}`;
+        {% endif %}
+
+        const pj = qb.push_job || {};
+        const pushBar = document.getElementById('ai-push-status-bar');
+        const btnImm = document.getElementById('btn-push-immediate');
+        const btnBat = document.getElementById('btn-push-batch');
+        const allPaused = (st.suspended && st.mode === 'all');
+        if (btnImm) btnImm.disabled = Boolean(pj.running || allPaused);
+        if (btnBat) btnBat.disabled = Boolean(pj.running || allPaused);
+        if (pushBar) {
+            if (pj.running) {
+                const prog = pj.total > 0 ? ` (${fmtNum(pj.processed)} / ${fmtNum(pj.total)})` : '';
+                pushBar.style.display = 'block';
+                pushBar.style.borderColor = 'rgba(56, 189, 248, 0.55)';
+                pushBar.innerHTML = `<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> <strong>Manual Queue Push Running (${escHtml(pj.mode || 'immediate')}):</strong> ${escHtml(pj.phase || 'Working...')}${prog} &nbsp;•&nbsp; Enriched: <strong>${fmtNum(pj.books_enriched)}</strong> &nbsp;•&nbsp; Periodicals: <strong>${fmtNum(pj.periodicals_organized)}</strong>`;
+                if (!_pushPollTimer) {
+                    _pushPollTimer = setInterval(() => loadAiUsageData(false), 2500);
+                }
+            } else {
+                if (_pushPollTimer) {
+                    clearInterval(_pushPollTimer);
+                    _pushPollTimer = null;
+                }
+                if (pj.last_message) {
+                    pushBar.style.display = 'block';
+                    pushBar.style.borderColor = pj.phase === 'Error' ? 'rgba(248, 113, 113, 0.5)' : 'rgba(74, 222, 128, 0.4)';
+                    pushBar.innerHTML = `<i class="fa-solid ${pj.phase === 'Error' ? 'fa-triangle-exclamation' : 'fa-circle-check'}" style="color:${pj.phase === 'Error' ? '#f87171' : '#4ade80'};"></i> ${escHtml(pj.last_message)}${pj.finished_at ? ' <span style="color:#94a3b8;">(' + escHtml(pj.finished_at) + ')</span>' : ''}`;
+                } else {
+                    pushBar.style.display = 'none';
+                }
+            }
+        }
 
         // 3. Config panel
         const sel = document.getElementById('cfg-model-select');
-        if (sel && document.activeElement !== sel) sel.value = cfg.gemini_model || 'gemini-3.5-flash-lite';
+        if (sel && document.activeElement !== sel) {
+            const targetModel = cfg.gemini_model || 'gemini-3.5-flash-lite';
+            if (targetModel && !Array.from(sel.options).some(o => o.value === targetModel)) {
+                const customOpt = document.createElement('option');
+                customOpt.value = targetModel;
+                customOpt.textContent = `${targetModel} (Configured)`;
+                sel.appendChild(customOpt);
+            }
+            sel.value = targetModel;
+        }
         const capInp = document.getElementById('cfg-daily-cap');
         if (capInp && document.activeElement !== capInp) capInp.value = cfg.max_daily_cost_usd ?? 3.0;
         const keyPill = document.getElementById('cfg-key-pill');
@@ -846,7 +959,8 @@
             const v = vals[idx];
             const pct = v > 0 ? Math.max(4, Math.round((v / maxVal) * 100)) : 2;
             const zeroCls = v <= 0 ? ' is-zero' : '';
-            return `<div class="ai-bar-col${zeroCls}" onmouseenter="showBarDetail(${idx});" onclick="showBarDetail(${idx});">
+            const ariaDesc = `${escHtml(d.date)}: ${fmtUsd(d.cost_usd)}, ${fmtNum(d.requests)} requests`;
+            return `<div class="ai-bar-col${zeroCls}" tabindex="0" role="button" aria-label="${ariaDesc}" onfocus="showBarDetail(${idx});" onmouseenter="showBarDetail(${idx});" onclick="showBarDetail(${idx});" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();showBarDetail(${idx});}">
                 <div class="ai-bar-rect" style="height:${pct}%;"></div>
             </div>`;
         }).join('');
@@ -913,6 +1027,10 @@
 
     function pauseCapDays(days) {
         sendAiPost({ action: 'update_config', bypass_days: days });
+    }
+
+    function pushAiQueue(actionName) {
+        sendAiPost({ action: actionName });
     }
 
     function scheduleAutoRefresh() {

@@ -1,9 +1,90 @@
 import datetime
 import re
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from django.db.models import Case, F, IntegerField, Q, Value, When
 from django.db.models.expressions import RawSQL
 from .models import CatalogItem, FileLocation, exclude_vx_restricted_queryset
+
+
+_FLETTER_IDX_CHECKED = False
+
+
+def _fletter_bucket_sql(col_sql: str) -> str:
+    """
+    Return a pure-ASCII IMMUTABLE integer bucket SQL expression for the 1st trimmed character of `col_sql`,
+    matching the Unenriched Books Waterfall 1:1 with zero collation dependency:
+      - 0: empty / whitespace-only
+      - 65..90: ASCII 'A'..'Z' or 'a'..'z' (mapped to 65..90)
+      - 48..57: ASCII '0'..'9'
+      - 1: symbols, punctuation, and non-ASCII initial characters
+    """
+    fn = f"btrim(({col_sql})::text)"
+    c1 = f"ascii(left({fn}, 1))"
+    return (
+        f"(CASE "
+        f"WHEN {fn} = '' THEN 0 "
+        f"WHEN {c1} BETWEEN 65 AND 90 THEN {c1} "
+        f"WHEN {c1} BETWEEN 97 AND 122 THEN {c1} - 32 "
+        f"WHEN {c1} BETWEEN 48 AND 57 THEN {c1} "
+        f"ELSE 1 END)"
+    )
+
+
+def _ensure_filelocation_fletter_index() -> None:
+    """Ensure the functional B-tree index on `catalog_filelocation` for `fletter:` queries exists."""
+    global _FLETTER_IDX_CHECKED
+    if _FLETTER_IDX_CHECKED:
+        return
+    try:
+        from django.db import connection
+        if connection.vendor != 'postgresql':
+            _FLETTER_IDX_CHECKED = True
+            return
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_filelocation_fletter_bkt'"
+            )
+            if cur.fetchone():
+                _FLETTER_IDX_CHECKED = True
+                return
+            bkt_expr = _fletter_bucket_sql("file_name")
+            cur.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_filelocation_fletter_bkt "
+                f"ON public.catalog_filelocation ({bkt_expr}, catalog_item_id)"
+            )
+            cur.execute("ANALYZE public.catalog_filelocation")
+        _FLETTER_IDX_CHECKED = True
+    except Exception:
+        # Non-fatal: queries work identically even before the index is built
+        _FLETTER_IDX_CHECKED = True
+
+
+def _build_char_bucket_predicate(col_sql: str, raw_val: str) -> Optional[Tuple[str, List[Any]]]:
+    """Build `(sql_predicate, params)` for `fletter:` or `tletter:` (`A-Z`, `0-9`, `sym`/`#`, ranges, or literal char)."""
+    s_raw = (raw_val or '').strip()
+    if not s_raw:
+        return None
+    v_up = s_raw.upper()
+    bkt = _fletter_bucket_sql(col_sql)
+    if v_up in ('0-9', '0..9', 'DIGIT', 'DIGITS', 'NUM', 'NUMBER'):
+        return f"{bkt} BETWEEN 48 AND 57", []
+    if v_up in ('SYM', 'SYMBOL', 'SYMBOLS', 'OTHER', 'PUNCT', '#'):
+        return f"{bkt} = 1", []
+    m_let_rng = re.fullmatch(r'([A-Z])(?:-|\.\.)([A-Z])', v_up)
+    if m_let_rng:
+        lo, hi = sorted((ord(m_let_rng.group(1)), ord(m_let_rng.group(2))))
+        return f"{bkt} BETWEEN %s AND %s", [lo, hi]
+    m_dig_rng = re.fullmatch(r'([0-9])(?:-|\.\.)([0-9])', v_up)
+    if m_dig_rng:
+        lo, hi = sorted((ord(m_dig_rng.group(1)), ord(m_dig_rng.group(2))))
+        return f"{bkt} BETWEEN %s AND %s", [lo, hi]
+    ch1_up = v_up[0]
+    if 'A' <= ch1_up <= 'Z':
+        return f"{bkt} = %s", [ord(ch1_up)]
+    if '0' <= ch1_up <= '9':
+        return f"{bkt} = %s", [ord(ch1_up)]
+    return f"{bkt} = 1 AND left(btrim(({col_sql})::text), 1) = %s", [s_raw[0]]
 
 
 def build_top_folder_q_filter(folders: List[str], vx_unlocked: bool = False) -> Q:
@@ -116,6 +197,100 @@ def build_periodical_toc_q_filter(term: str, field_scope: str = 'all') -> Q:
     )
 
 
+def lookup_periodical_toc_item_ids(term: str, field_scope: str = 'all', limit: int = 500) -> List[Any]:
+    """
+    Execute a fast GIN-indexed query on `catalog_periodical_toc` and return matching
+    `catalog_item_id` values so `perform_search()` can OR them with `id__in=[...]`
+    instead of an unmaterialized subquery that defeats GIN BitmapOr on `catalog_catalogitem`.
+    """
+    clean_t = str(term or '').strip()
+    if len(clean_t) < 3:
+        return []
+    try:
+        from .opds import _ensure_periodical_toc_table
+        _ensure_periodical_toc_table()
+    except Exception:
+        pass
+    like_pat = f"%{clean_t}%"
+    lim = max(1, int(limit or 500))
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            if field_scope == 'author':
+                tokens = [w.strip('.,') for w in re.split(r'\s+', clean_t) if len(w.strip('.,')) >= 2]
+                if len(tokens) >= 2:
+                    where_sql = " AND ".join(["article_authors ILIKE %s"] * len(tokens))
+                    params: List[Any] = [f"%{t}%" for t in tokens] + [lim]
+                    cur.execute(
+                        f"SELECT DISTINCT catalog_item_id FROM catalog_periodical_toc WHERE {where_sql} LIMIT %s",
+                        params,
+                    )
+                else:
+                    cur.execute(
+                        "SELECT DISTINCT catalog_item_id FROM catalog_periodical_toc WHERE article_authors ILIKE %s LIMIT %s",
+                        [like_pat, lim],
+                    )
+            elif field_scope == 'title':
+                cur.execute(
+                    "SELECT DISTINCT catalog_item_id FROM catalog_periodical_toc WHERE article_title ILIKE %s LIMIT %s",
+                    [like_pat, lim],
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT DISTINCT catalog_item_id
+                    FROM catalog_periodical_toc
+                    WHERE article_title ILIKE %s
+                       OR article_authors ILIKE %s
+                       OR summary ILIKE %s
+                       OR section ILIKE %s
+                    LIMIT %s
+                    """,
+                    [like_pat, like_pat, like_pat, like_pat, lim],
+                )
+            return [row[0] for row in cur.fetchall() if row and row[0] is not None]
+    except Exception:
+        return []
+
+
+def lookup_periodical_toc_item_ids_multi(terms: List[str], limit: int = 500) -> List[Any]:
+    """
+    Materialize `catalog_item_id` values matching ALL significant terms in `catalog_periodical_toc`
+    within a single GIN-indexed query.
+    """
+    clean_terms = [str(t or '').strip() for t in (terms or []) if len(str(t or '').strip()) >= 3]
+    if not clean_terms:
+        return []
+    if len(clean_terms) > 6:
+        clean_terms = sorted(clean_terms, key=len, reverse=True)[:6]
+    try:
+        from .opds import _ensure_periodical_toc_table
+        _ensure_periodical_toc_table()
+    except Exception:
+        pass
+    lim = max(1, int(limit or 500))
+    per_term_clauses: List[str] = []
+    params: List[Any] = []
+    for t in clean_terms:
+        pat = f"%{t}%"
+        per_term_clauses.append(
+            "(article_title ILIKE %s OR article_authors ILIKE %s OR summary ILIKE %s OR section ILIKE %s OR series_title ILIKE %s OR issue_title ILIKE %s)"
+        )
+        params.extend([pat, pat, pat, pat, pat, pat])
+    params.append(lim)
+    where_sql = " AND ".join(per_term_clauses)
+    try:
+        from django.db import connection
+        with connection.cursor() as cur:
+            cur.execute(
+                f"SELECT DISTINCT catalog_item_id FROM catalog_periodical_toc WHERE {where_sql} LIMIT %s",
+                params,
+            )
+            return [row[0] for row in cur.fetchall() if row and row[0] is not None]
+    except Exception:
+        return []
+
+
 # Structured reference of all supported search keywords & operators for UI hints and autocomplete
 SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
     # Field Scopes
@@ -180,6 +355,16 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'desc': 'Amazon Kindle / Audible ASIN lookup',
     },
     {
+        'keyword': 'id:',
+        'aliases': ['item:', 'uuid:'],
+        'category': 'Field',
+        'insert': 'id:',
+        'is_prefix': True,
+        'example': 'id:f10a963f-d77f-46f0-b846-4153fef72ad6',
+        'label': 'Exact Item ID',
+        'desc': 'Jump directly to one or more comma-separated CatalogItem UUIDs',
+    },
+    {
         'keyword': 'desc:',
         'aliases': ['synopsis:', 'summary:'],
         'category': 'Field',
@@ -226,18 +411,48 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'insert': 'file:',
         'is_prefix': True,
         'example': 'file:retail',
+        'label': 'Series Match',
+        'desc': 'Search inside series or title text',
+    },
+    {
+        'keyword': 'series:',
+        'aliases': [],
+        'category': 'Field',
+        'insert': 'series:',
+        'is_prefix': True,
+        'example': 'series:Dune',
+        'label': 'Series Match',
+        'desc': 'Match series name in title or synopsis',
+    },
+    {
+        'keyword': 'path:',
+        'aliases': ['file:', 'filename:'],
+        'category': 'Field',
+        'insert': 'file:',
+        'is_prefix': True,
+        'example': 'file:retail',
         'label': 'Filename Match',
         'desc': 'Search physical file names on disk',
     },
     {
         'keyword': 'fletter:',
-        'aliases': ['fname_char:', 'firstchar:'],
+        'aliases': ['fileletter:', 'firstletter:', 'fname_char:', 'firstchar:'],
         'category': 'Field',
         'insert': 'fletter:',
         'is_prefix': True,
-        'example': 'fletter:A or fletter:0 or fletter:#',
+        'example': 'fletter:A or fletter:0-9 or fletter:sym',
         'label': 'First Filename Character',
-        'desc': 'Filter by 1st character of physical filename (A-Z, 0-9, or # for symbols/punctuation)',
+        'desc': 'Filter by 1st character of primary physical filename on disk (A-Z, 0-9, or sym/# for symbols & non-ASCII)',
+    },
+    {
+        'keyword': 'tletter:',
+        'aliases': ['titleletter:', 'titlechar:'],
+        'category': 'Field',
+        'insert': 'tletter:',
+        'is_prefix': True,
+        'example': 'tletter:A or tletter:0-9 or tletter:sym',
+        'label': 'First Title Character',
+        'desc': 'Filter by 1st character of catalog Title (A-Z, 0-9, or sym/# for symbols & non-ASCII)',
     },
     # Format, Type & Year
     {
@@ -299,7 +514,17 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'is_prefix': False,
         'example': 'is:review',
         'label': 'In Review Queue',
-        'desc': 'Books flagged for metadata review in scanner_state.db',
+        'desc': 'Books flagged for metadata review in BookDB (processed_files)',
+    },
+    {
+        'keyword': 'is:tomags',
+        'aliases': ['is:to_mags'],
+        'category': 'Shelf & Status',
+        'insert': 'is:tomags',
+        'is_prefix': False,
+        'example': 'is:tomags',
+        'label': 'Moved to toMags',
+        'desc': 'Books moved to /toMags/ as periodicals',
     },
     {
         'keyword': 'is:interesting',
@@ -310,6 +535,26 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'example': 'is:interesting',
         'label': 'Interesting Shelf',
         'desc': 'Books marked ⭐ Interesting to read/download next',
+    },
+    {
+        'keyword': 'has:audiobook',
+        'aliases': ['has:audio', 'missing:audiobook'],
+        'category': 'Shelf & Status',
+        'insert': 'has:audiobook',
+        'is_prefix': False,
+        'example': 'has:audiobook',
+        'label': 'Books with Audiobook',
+        'desc': 'Books that also have a matching Audiobook in MyLibrary',
+    },
+    {
+        'keyword': 'has:book',
+        'aliases': ['has:ebook', 'missing:book'],
+        'category': 'Shelf & Status',
+        'insert': 'has:book',
+        'is_prefix': False,
+        'example': 'has:book',
+        'label': 'Audiobooks with Book',
+        'desc': 'Audiobooks that also have a matching eBook in MyLibrary',
     },
     {
         'keyword': 'is:badmeta',
@@ -364,13 +609,13 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
     },
     {
         'keyword': 'missing:cover',
-        'aliases': ['has:cover', 'missing:isbn', 'has:isbn', 'missing:author', '-missing:author', 'missing:year', 'has:year'],
+        'aliases': ['has:cover', 'missing:isbn', 'has:isbn', 'missing:asin', 'has:asin', 'missing:author', '-missing:author', 'missing:year', 'has:year', 'has:toc', 'missing:toc', 'has:drm', 'missing:drm'],
         'category': 'Completeness & Sort',
         'insert': 'missing:cover',
         'is_prefix': False,
-        'example': 'missing:cover or missing:author',
+        'example': 'missing:cover or has:toc',
         'label': 'Has / Missing Metadata',
-        'desc': 'Find books with or missing cover, isbn, author (-missing:author for known author), or year',
+        'desc': 'Filter by cover, isbn, asin, author (-missing:author), year, TOC (has:toc / missing:toc), or DRM (has:drm / missing:drm)',
     },
     {
         'keyword': '-term',
@@ -403,6 +648,35 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'desc': 'Append +enrich to enrich top unenriched search results on the fly (or +badmeta in OPDS)',
     },
 ]
+
+
+def get_grouped_search_keywords_spec() -> List[Dict[str, Any]]:
+    """
+    Return `SEARCH_KEYWORDS_SPEC` grouped by `category` with FontAwesome Free icons
+    for rendering structured cards in the Keywords Guide panel.
+    """
+    icon_map = {
+        'Field': 'fa-magnifying-glass',
+        'Format & Date': 'fa-calendar-days',
+        'Shelf & Status': 'fa-wand-magic-sparkles',
+        'Completeness & Sort': 'fa-arrow-down-wide-short',
+        'Actions': 'fa-bolt',
+    }
+    groups_by_name: Dict[str, Dict[str, Any]] = {}
+    ordered_groups: List[Dict[str, Any]] = []
+    for entry in SEARCH_KEYWORDS_SPEC:
+        cat = str(entry.get('category') or 'General')
+        grp = groups_by_name.get(cat)
+        if grp is None:
+            grp = {
+                'group': cat,
+                'icon': icon_map.get(cat, 'fa-tags'),
+                'items': [],
+            }
+            groups_by_name[cat] = grp
+            ordered_groups.append(grp)
+        grp['items'].append(entry)
+    return ordered_groups
 
 
 _TOKEN_RE = re.compile(
@@ -627,6 +901,9 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
         'publisher': 'publisher',
         'isbn': 'isbn',
         'asin': 'asin',
+        'id': 'id',
+        'uuid': 'id',
+        'item': 'id',
         'desc': 'description',
         'description': 'description',
         'synopsis': 'description',
@@ -635,12 +912,19 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
         'article': 'toc',
         'contents': 'toc',
         'story': 'toc',
+        'paper': 'toc',
+        'papers': 'toc',
         'series': 'series',
         'file': 'file',
         'filename': 'file',
         'fletter': 'fletter',
         'firstletter': 'fletter',
         'fileletter': 'fletter',
+        'fname_char': 'fletter',
+        'firstchar': 'fletter',
+        'tletter': 'tletter',
+        'titleletter': 'tletter',
+        'titlechar': 'tletter',
         'path': 'path',
         'cat': 'category',
         'category': 'category',
@@ -654,9 +938,15 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
         'ext': 'format',
         'type': 'type',
     }
+    _ALL_OPERATOR_KEYS = {
+        'year', 'published', 'pubyear', 'after', 'since', 'before',
+        'is', 'has', 'missing', 'sort', 'order',
+    } | set(field_alias_map.keys())
 
     explicit_sort = False
     for tok in tokens:
+        if re.fullmatch(r'[-–—]+', tok) or tok == ':':
+            continue
         t_low = tok.lower()
         # Action triggers (+enrich, !enrich, +badmeta, !badmeta)
         if t_low in ('+enrich', '!enrich'):
@@ -765,14 +1055,16 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                         parsed['sort_override'] = 'pubdate_desc'
             continue
 
-        if ':' in work:
+        op_k_cand = work.split(':', 1)[0].lower().strip() if ':' in work else ''
+        op_v_cand = work.split(':', 1)[1].strip() if ':' in work else ''
+        if (op_v_cand.startswith('"') and op_v_cand.endswith('"')) or (op_v_cand.startswith("'") and op_v_cand.endswith("'")):
+            op_v_cand = op_v_cand[1:-1].strip()
+        if op_k_cand in _ALL_OPERATOR_KEYS and not op_v_cand and len(tokens) == 1:
+            continue
+        if op_k_cand in _ALL_OPERATOR_KEYS and op_v_cand:
             k_raw, v_raw = work.split(':', 1)
-            k = k_raw.lower().strip()
-            v = v_raw.strip()
-            if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
-                v = v[1:-1].strip()
-            if not v:
-                continue
+            k = op_k_cand
+            v = op_v_cand
 
             # 1. Year / Date operators (`year:`, `published:`, `after:`, `since:`, `before:`)
             if k in ('year', 'published', 'pubyear', 'after', 'since', 'before'):
@@ -848,7 +1140,15 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
             if k in ('is', 'has', 'missing'):
                 v_low = v.lower().replace('-', '_')
                 is_neg = bool(negated) ^ (k == 'missing')
-                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'year', 'pubdate', 'pub_date', 'desc', 'description', 'synopsis', 'summary', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted'):
+                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'year', 'pubdate', 'pub_date', 'desc', 'description', 'synopsis', 'summary', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted', 'audiobook', 'audio', 'book', 'ebook'):
+                    if v_low in ('audiobook', 'audio'):
+                        parsed['status_flags'].append(('has_audiobook', is_neg))
+                        parsed['active_badges'].append({'raw': tok, 'label': 'No Linked Audiobook' if is_neg else '🎧 Has Audiobook', 'kind': 'status'})
+                        continue
+                    if v_low in ('book', 'ebook'):
+                        parsed['status_flags'].append(('has_book', is_neg))
+                        parsed['active_badges'].append({'raw': tok, 'label': 'No Linked Book' if is_neg else '📖 Has Book', 'kind': 'status'})
+                        continue
                     if v_low in ('year', 'pubdate', 'pub_date'):
                         parsed['status_flags'].append(('has_year', is_neg))
                         parsed['active_badges'].append({'raw': tok, 'label': 'Missing Pub Year' if is_neg else 'Has Pub Year', 'kind': 'date'})
@@ -991,11 +1291,13 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                     'publisher': 'Publisher',
                     'isbn': 'ISBN',
                     'asin': 'ASIN',
+                    'id': 'Linked Item',
                     'description': 'Synopsis',
                     'toc': 'Magazine TOC',
                     'series': 'Series',
                     'file': 'File',
                     'fletter': 'Filename 1st Char',
+                    'tletter': 'Title 1st Char',
                     'path': 'Path',
                     'category': 'Category',
                     'tag': 'Tag',
@@ -1024,6 +1326,8 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
         if not clean_term:
             continue
         if negated:
+            if not re.search(r'[A-Za-z0-9]', clean_term):
+                continue
             if is_whole_word:
                 parsed['neg_whole_word_terms'].append(clean_term)
                 parsed['active_badges'].append({'raw': tok, 'label': f'Exclude Word: "{clean_term}"', 'kind': 'exclude'})
@@ -1187,31 +1491,53 @@ def get_keyword_autocomplete_suggestions(query_string: str) -> List[Dict[str, st
             ('is:enriched', 'Only books enriched by epubmeta'),
             ('is:unenriched', 'Only books needing enrichment'),
             ('is:review', 'Books in the Needs Review queue'),
+            ('is:quarantined', 'Quarantined corrupt/empty books (missing valid copy)'),
+            ('is:tomags', 'Books moved to /toMags/ as periodicals'),
             ('is:reading', 'Books currently in progress (1–99% read)'),
             ('is:unread', 'Bookmarked books < 100% read'),
             ('is:read', 'Bookmarked books 100% finished'),
             ('is:bookmarked', 'All Moon+ or Kindle bookmarked books'),
+            ('is:annotated', 'Books with Moon+ Reader highlights/notes (.an)'),
             ('is:interesting', 'Books marked ⭐ Interesting'),
             ('is:badmeta', 'Books flagged as 🚩 Bad Metadata'),
             ('is:nodesc', 'Items with no description / summary available'),
             ('is:amazon', 'Books in your Amazon Kindle / Audible library'),
             ('is:kindle', 'Amazon Kindle purchased books'),
+            ('is:kindleplus', 'Kindle Unlimited / Prime Reading titles'),
             ('is:audible', 'Amazon Audible audiobooks'),
         ],
         'has:': [
             ('has:cover', 'Books that have cover artwork'),
             ('has:isbn', 'Books that have an ISBN'),
+            ('has:asin', 'Books that have an Amazon ASIN'),
             ('has:desc', 'Books that have a synopsis / description'),
-            ('has:notes', 'Books with Moon+ Reader highlights/notes (.an)'),
+            ('has:toc', 'Items with extracted Table of Contents entries'),
+            ('has:year', 'Books with a publication year'),
             ('has:author', 'Books with a known author'),
+            ('has:drm', 'Files marked with DRM / password restrictions'),
+            ('has:notes', 'Books with Moon+ Reader highlights/notes (.an)'),
+            ('has:bookmark', 'Books with Moon+ or Kindle bookmarks'),
         ],
         'missing:': [
             ('missing:desc', 'Items with no description / summary available'),
             ('missing:description', 'Items with no description / summary available'),
             ('missing:cover', 'Books missing cover artwork'),
             ('missing:isbn', 'Books missing an ISBN'),
+            ('missing:asin', 'Books missing an ASIN'),
             ('missing:author', 'Books with Unknown Author'),
             ('missing:year', 'Books missing publication year'),
+            ('missing:toc', 'Items without extracted Table of Contents entries'),
+            ('missing:drm', 'Books without DRM / password locks'),
+        ],
+        'fletter:': [
+            ('fletter:A', 'Primary filenames starting with A (or any A–Z)'),
+            ('fletter:0-9', 'Primary filenames starting with a digit (0–9)'),
+            ('fletter:sym', 'Primary filenames starting with a symbol or non-ASCII char'),
+        ],
+        'tletter:': [
+            ('tletter:A', 'Catalog titles starting with A (or any A–Z)'),
+            ('tletter:0-9', 'Catalog titles starting with a digit (0–9)'),
+            ('tletter:sym', 'Catalog titles starting with a symbol or non-ASCII char'),
         ],
         'format:': [
             ('format:epub', 'EPUB eBooks only'),
@@ -1238,8 +1564,11 @@ def get_keyword_autocomplete_suggestions(query_string: str) -> List[Dict[str, st
             ('sort:newest', 'Sort by newest publication date first'),
             ('sort:oldest', 'Sort by oldest publication date first'),
             ('sort:added', 'Sort by most recently added to catalog'),
+            ('sort:updated', 'Sort by most recently updated in BookDB'),
             ('sort:title', 'Sort alphabetically by title (A→Z)'),
+            ('sort:title_desc', 'Sort alphabetically by title (Z→A)'),
             ('sort:author', 'Sort alphabetically by author (A→Z)'),
+            ('sort:author_desc', 'Sort alphabetically by author (Z→A)'),
         ],
     }
     for prefix_key, options in value_Menus.items():
@@ -1296,6 +1625,15 @@ def perform_search(query_string, filters=None):
         CatalogItem.objects.prefetch_related('files'),
         vx_unlocked=(vx_unlocked or has_non_vx_folder_filter),
     )
+    vx_base_qs = queryset
+
+    selected_uuid = None
+    raw_sel_id = str((filters or {}).get('selected_id') or '').strip()
+    if raw_sel_id:
+        try:
+            selected_uuid = uuid.UUID(raw_sel_id)
+        except (ValueError, TypeError, AttributeError):
+            selected_uuid = None
 
     # Apply explicit form/API type, format, folder & series filters
     item_types = list((filters or {}).get('item_type') or [])
@@ -1351,7 +1689,10 @@ def perform_search(query_string, filters=None):
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
         elif canon_field == 'author':
             from .models import build_author_q_filter
-            q_cond = build_author_q_filter(val) | build_periodical_toc_q_filter(val, field_scope='author')
+            q_cond = build_author_q_filter(val)
+            toc_auth_ids = lookup_periodical_toc_item_ids(val, field_scope='author', limit=500)
+            if toc_auth_ids:
+                q_cond = q_cond | Q(id__in=toc_auth_ids)
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
         elif canon_field == 'toc':
             q_cond = build_periodical_toc_q_filter(val, field_scope='all')
@@ -1369,6 +1710,21 @@ def perform_search(query_string, filters=None):
         elif canon_field == 'asin':
             q_cond = Q(asin__icontains=val.strip())
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
+        elif canon_field == 'id':
+            import uuid as _uuid_mod
+            valid_uuids = []
+            for part in re.split(r'[,\s]+', val.strip()):
+                if not part:
+                    continue
+                try:
+                    valid_uuids.append(_uuid_mod.UUID(part))
+                except ValueError:
+                    continue
+            if valid_uuids:
+                q_cond = Q(id__in=valid_uuids)
+                queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
+            elif not negated:
+                queryset = queryset.none()
         elif canon_field in ('description', 'series'):
             q_cond = Q(description__icontains=val) | Q(title__icontains=val)
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
@@ -1376,28 +1732,31 @@ def perform_search(query_string, filters=None):
             q_cond = _build_whole_word_q('description', val) | _build_whole_word_q('title', val)
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
         elif canon_field == 'fletter':
-            v_up = val.strip().upper()
-            if v_up in ('0-9', '0..9', 'DIGIT', 'DIGITS', 'NUM', 'NUMBER'):
-                fl_cond = Q(id__in=RawSQL(
-                    "SELECT catalog_item_id FROM catalog_filelocation WHERE upper(left(btrim((file_name)::text), 1)) BETWEEN '0' AND '9'",
-                    [],
-                ))
-            elif v_up in ('SYM', 'SYMBOL', 'SYMBOLS', 'OTHER', 'PUNCT'):
-                fl_cond = Q(id__in=RawSQL(
-                    "SELECT catalog_item_id FROM catalog_filelocation WHERE btrim((file_name)::text) <> '' "
-                    "AND upper(left(btrim((file_name)::text), 1)) NOT BETWEEN 'A' AND 'Z' "
-                    "AND upper(left(btrim((file_name)::text), 1)) NOT BETWEEN '0' AND '9'",
-                    [],
-                ))
-            elif len(v_up) >= 1:
-                ch1 = v_up[0]
-                fl_cond = Q(id__in=RawSQL(
-                    "SELECT catalog_item_id FROM catalog_filelocation WHERE upper(left(btrim((file_name)::text), 1)) = %s",
-                    [ch1],
-                ))
-            else:
+            _ensure_filelocation_fletter_index()
+            built_fl = _build_char_bucket_predicate("fl.file_name", val)
+            if not built_fl:
                 continue
+            fl_pred, fl_params = built_fl
+            fl_subsql = (
+                "SELECT fl.catalog_item_id FROM catalog_filelocation fl "
+                f"WHERE {fl_pred} "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM catalog_filelocation fl_prev "
+                "WHERE fl_prev.catalog_item_id = fl.catalog_item_id "
+                "AND fl_prev.file_path < fl.file_path"
+                ")"
+            )
+            fl_cond = Q(id__in=RawSQL(fl_subsql, fl_params))
             queryset = queryset.exclude(fl_cond) if negated else queryset.filter(fl_cond)
+        elif canon_field == 'tletter':
+            built_tl = _build_char_bucket_predicate("catalog_catalogitem.title", val)
+            if not built_tl:
+                continue
+            tl_pred, tl_params = built_tl
+            queryset = queryset.extra(
+                where=[f"NOT ({tl_pred})" if negated else tl_pred],
+                params=tl_params,
+            )
         elif canon_field in ('file', 'path'):
             loc_ids = list(
                 FileLocation.objects.filter(file_name__icontains=val)
@@ -1571,11 +1930,47 @@ def perform_search(query_string, filters=None):
                 .values_list('catalog_item_id', flat=True)[:3500]
             )
             queryset = queryset.exclude(id__in=drm_ids) if negated else queryset.filter(id__in=drm_ids)
+        elif flag == 'has_audiobook':
+            try:
+                from .opds import get_book_audiobook_crossref_index
+                xref = get_book_audiobook_crossref_index(allow_blocking=True)
+                ab_book_ids = xref.get('matched_book_ids') or []
+                if negated:
+                    queryset = queryset.filter(item_type__in=['BOOK', 'KINDLE']).exclude(id__in=ab_book_ids)
+                else:
+                    queryset = queryset.filter(id__in=ab_book_ids)
+            except Exception:
+                pass
+        elif flag == 'has_book':
+            try:
+                from .opds import get_book_audiobook_crossref_index
+                xref = get_book_audiobook_crossref_index(allow_blocking=True)
+                bk_audio_ids = xref.get('matched_audio_ids') or []
+                if negated:
+                    queryset = queryset.filter(item_type__in=['AUDIOBOOK', 'AUDIBLE']).exclude(id__in=bk_audio_ids)
+                else:
+                    queryset = queryset.filter(id__in=bk_audio_ids)
+            except Exception:
+                pass
         elif flag in ('enriched', 'needs_review'):
             try:
                 from .opds import get_enriched_item_ids_index
                 enr_idx = get_enriched_item_ids_index()
-                if flag == 'enriched':
+                is_per_q = (
+                    [str(t).upper() for t in (filters.get('item_type') or ())] == ['MAGAZINE']
+                    or (
+                        not filters.get('item_type')
+                        and bool(filters.get('folders'))
+                        and all(str(f).lower() in ('periodicals', 'archive-x') for f in (filters.get('folders') or ()))
+                    )
+                )
+                if is_per_q:
+                    from .views import _periodical_has_cover_q, _periodical_missing_cover_q
+                    if flag == 'enriched':
+                        queryset = queryset.filter(_periodical_missing_cover_q() if negated else _periodical_has_cover_q())
+                    else:
+                        queryset = queryset if negated else queryset.none()
+                elif flag == 'enriched':
                     target_ids = enr_idx.get('enriched_ids') or []
                     if negated:
                         fast_exclude_ids_set = enr_idx.get('excluded_from_needs_enriching_ids_set') or set(enr_idx.get('excluded_from_needs_enriching_ids') or target_ids)
@@ -1605,6 +2000,24 @@ def perform_search(query_string, filters=None):
                 from .opds import get_tomags_item_ids
                 tm_ids = get_tomags_item_ids(sync_disk=True)
                 queryset = queryset.exclude(id__in=tm_ids) if negated else queryset.filter(id__in=tm_ids)
+            except Exception:
+                pass
+        elif flag == 'quarantined':
+            try:
+                from .opds import get_quarantined_missing_shelf
+                invalid_ids = set(
+                    FileLocation.objects.filter(is_invalid=True)
+                    .order_by()
+                    .values_list('catalog_item_id', flat=True)[:3500]
+                )
+                q_shelf = get_quarantined_missing_shelf(vx_unlocked=vx_unlocked, allow_blocking=False)
+                for bucket_k in ('missing_items', 'covered_items', 'dismissed_items'):
+                    for q_ent in q_shelf.get(bucket_k) or ():
+                        for vm in q_ent.get('valid_matches') or ():
+                            if vm.get('id'):
+                                invalid_ids.add(vm['id'])
+                q_id_list = list(invalid_ids)
+                queryset = queryset.exclude(id__in=q_id_list) if negated else queryset.filter(id__in=q_id_list)
             except Exception:
                 pass
         elif flag in ('bookmarked', 'reading', 'read', 'unread', 'annotations'):
@@ -1678,27 +2091,77 @@ def perform_search(query_string, filters=None):
     if parsed['free_terms']:
         raw_free_only = ' '.join(parsed['free_terms']).strip()
         clean_q = raw_free_only.replace('-', '').replace(' ', '')
+        isbn_asin_matched = False
         if (clean_q.isdigit() and len(clean_q) in (10, 13)) or (
             len(clean_q) == 10 and clean_q.upper().startswith('B0')
         ):
             c_cands = list({clean_q, clean_q.upper(), clean_q.lower()})
             exact_qs = queryset.filter(Q(isbn__in=c_cands) | Q(asin__in=c_cands))
             if exact_qs.exists():
-                return _ret(exact_qs)
+                if not selected_uuid:
+                    return _ret(exact_qs)
+                queryset = exact_qs
+                isbn_asin_matched = True
 
-        if raw_free_only.lower().endswith(('.epub', '.pdf', '.mobi', '.azw3', '.mp3', '.m4b')):
+        if not isbn_asin_matched and raw_free_only.lower().endswith(('.epub', '.pdf', '.mobi', '.azw', '.azw3', '.mp3', '.m4b')):
             loc_item_ids = list(
                 FileLocation.objects.filter(file_name__icontains=raw_free_only)
                 .order_by()
                 .values_list('catalog_item_id', flat=True)[:250]
             )
-            return _ret(queryset.filter(id__in=loc_item_ids).order_by('title'))
+            ext_q = Q(title__icontains=raw_free_only)
+            if loc_item_ids:
+                ext_q |= Q(id__in=loc_item_ids)
+            queryset = queryset.filter(ext_q)
+        elif not isbn_asin_matched:
+            _TOC_STOPWORDS = frozenset({
+                'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'your',
+                'about', 'vol', 'part', 'book', 'edition', 'guide', 'new', 'all', 'not',
+            })
+            if len(parsed['free_terms']) <= 3:
+                for term in parsed['free_terms']:
+                    q_term = Q(title__icontains=term) | Q(authors__icontains=term)
+                    if any(ch.isdigit() for ch in term):
+                        q_term |= Q(isbn__icontains=term) | Q(asin__icontains=term)
+                    if len(term) >= 3 and term.lower() not in _TOC_STOPWORDS:
+                        toc_ids = lookup_periodical_toc_item_ids(term, field_scope='all', limit=500)
+                        if toc_ids:
+                            q_term |= Q(id__in=toc_ids)
+                    queryset = queryset.filter(q_term)
+            else:
+                ta_q = Q()
+                for term in parsed['free_terms']:
+                    t_sub = Q(title__icontains=term) | Q(authors__icontains=term)
+                    if any(ch.isdigit() for ch in term):
+                        t_sub |= Q(isbn__icontains=term) | Q(asin__icontains=term)
+                    ta_q &= t_sub
+                toc_terms = [t for t in parsed['free_terms'] if len(t) >= 3 and t.lower() not in _TOC_STOPWORDS]
+                toc_multi_ids = lookup_periodical_toc_item_ids_multi(toc_terms, limit=500) if toc_terms else []
+                if toc_multi_ids:
+                    queryset = queryset.filter(ta_q | Q(id__in=toc_multi_ids))
+                else:
+                    queryset = queryset.filter(ta_q)
 
-        for term in parsed['free_terms']:
-            q_term = Q(title__icontains=term) | Q(authors__icontains=term) | build_periodical_toc_q_filter(term, field_scope='all')
-            if any(ch.isdigit() for ch in term):
-                q_term |= Q(isbn__icontains=term) | Q(asin__icontains=term)
-            queryset = queryset.filter(q_term)
+    raw_clean_q = (query_string or '').strip()
+    has_explicit_constraints = bool(
+        parsed['field_filters']
+        or parsed['year_filters']
+        or parsed['status_flags']
+        or item_types
+        or file_formats
+        or neg_file_formats
+        or explicit_folders
+        or explicit_series
+    )
+    valid_selected_uuid = None
+    if selected_uuid is not None:
+        if vx_base_qs.filter(id=selected_uuid).exists():
+            valid_selected_uuid = selected_uuid
+            if not has_explicit_constraints and not queryset.filter(id=selected_uuid).exists():
+                fb_q = Q(id=selected_uuid)
+                if raw_clean_q:
+                    fb_q |= Q(title__iexact=raw_clean_q) | Q(title__icontains=raw_clean_q)
+                queryset = vx_base_qs.filter(fb_q)
 
     # 6. Apply sort override from `sort:` keyword or relevance ranking
     sort_by = parsed['sort_override']
@@ -1719,22 +2182,28 @@ def perform_search(query_string, filters=None):
     if sort_by == 'author_desc':
         return _ret(queryset.order_by('-authors', 'title'))
 
-    if not free_q:
+    if not free_q and valid_selected_uuid is None:
         return _ret(queryset)
 
-    relevance_rank = Case(
-        When(title__iexact=free_q, then=Value(0)),
-        When(title__istartswith=f"{free_q} ", then=Value(1)),
-        When(title__istartswith=f"{free_q}:", then=Value(1)),
-        When(title__istartswith=f"{free_q} -", then=Value(1)),
-        When(title__istartswith=free_q, then=Value(2)),
-        When(authors__iexact=free_q, then=Value(3)),
-        When(authors__istartswith=free_q, then=Value(4)),
-        When(title__icontains=f" {free_q} ", then=Value(5)),
-        When(title__icontains=f" {free_q}", then=Value(6)),
-        When(title__icontains=free_q, then=Value(7)),
-        default=Value(8),
-        output_field=IntegerField(),
-    )
+    rank_whens = []
+    if valid_selected_uuid is not None:
+        rank_whens.append(When(id=valid_selected_uuid, then=Value(-1)))
+    if raw_clean_q and raw_clean_q.lower() != free_q.lower():
+        rank_whens.append(When(title__iexact=raw_clean_q, then=Value(0)))
+    if free_q:
+        rank_whens.extend([
+            When(title__iexact=free_q, then=Value(0)),
+            When(title__istartswith=f"{free_q} ", then=Value(1)),
+            When(title__istartswith=f"{free_q}:", then=Value(1)),
+            When(title__istartswith=f"{free_q} -", then=Value(1)),
+            When(title__istartswith=free_q, then=Value(2)),
+            When(authors__iexact=free_q, then=Value(3)),
+            When(authors__istartswith=free_q, then=Value(4)),
+            When(title__icontains=f" {free_q} ", then=Value(5)),
+            When(title__icontains=f" {free_q}", then=Value(6)),
+            When(title__icontains=free_q, then=Value(7)),
+        ])
+
+    relevance_rank = Case(*rank_whens, default=Value(8), output_field=IntegerField())
 
     return _ret(queryset.annotate(_search_rank=relevance_rank).order_by('_search_rank', 'title'))

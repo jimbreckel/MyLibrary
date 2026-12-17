@@ -1,4 +1,5 @@
 import datetime
+import hmac
 import os
 from django.conf import settings
 from django.utils import timezone
@@ -52,7 +53,8 @@ class IsScannerTokenAuthenticated(BasePermission):
         if not auth_header.startswith('Bearer '):
             return False
         token = auth_header.split('Bearer ')[1].strip()
-        return token == settings.SCANNER_API_TOKEN
+        expected = str(getattr(settings, 'SCANNER_API_TOKEN', '') or '')
+        return bool(token and expected and hmac.compare_digest(token, expected))
 
 class FileSyncAPIView(APIView):
     """
@@ -119,6 +121,17 @@ class FileSyncAPIView(APIView):
             or '/Media/xtoAdult/' in fp_norm
         ):
             item_type = 'MAGAZINE'
+        if fp_norm.startswith(('/xAdult/', '/xtoAdult/')) or '/Media/xAdult/' in fp_norm or '/Media/xtoAdult/' in fp_norm:
+            library_name = 'Archive-X'
+        elif not library_name:
+            if fp_norm.startswith(('/periodicals/', '/toMags/')) or '/Media/Periodicals/' in fp_norm or '/Media/toMags/' in fp_norm:
+                library_name = 'Periodicals'
+            elif fp_norm.startswith(('/audiobooks/', '/toAudio/')) or '/Media/Audiobooks/' in fp_norm:
+                library_name = 'Audiobooks'
+            elif fp_norm.startswith('/videos/') or '/Media/Videos/' in fp_norm:
+                library_name = 'Videos'
+            elif fp_norm.startswith(('/books/', '/toBooks/')) or '/Media/Books/' in fp_norm:
+                library_name = 'NAS Books'
         cover_thumbnail = data.get('cover_thumbnail')
         pub_date = safe_parse_date(data.get('pub_date'))
 
@@ -938,7 +951,7 @@ class CalibreAddAPIView(APIView):
         cmd = ["calibredb", "add", "--with-library", lib_path, file_path]
         try:
             # Run calibredb command
-            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, timeout=60)
             stdout = result.stdout
             
             # Find added book ID
@@ -1081,18 +1094,17 @@ class FileCleanupAPIView(APIView):
         library_path_std = os.path.abspath(library_path).lower()
         active_paths_set = {os.path.abspath(p).lower() for p in active_paths}
 
-        # Query all file locations
-        all_locations = FileLocation.objects.all()
+        # Query file locations lazily in chunks instead of loading 1.5M+ ORM objects into memory
         to_delete_ids = []
         catalog_items_to_check = set()
 
-        for loc in all_locations:
-            loc_path_std = os.path.abspath(loc.file_path).lower()
+        for loc_id, loc_fp, loc_cid in FileLocation.objects.values_list('id', 'file_path', 'catalog_item_id').iterator(chunk_size=5000):
+            loc_path_std = os.path.abspath(loc_fp).lower()
             # Check if this file resides under the library root path
             if loc_path_std == library_path_std or loc_path_std.startswith(library_path_std + os.sep) or (library_path_std.endswith(os.sep) and loc_path_std.startswith(library_path_std)):
                 if loc_path_std not in active_paths_set:
-                    to_delete_ids.append(loc.id)
-                    catalog_items_to_check.add(loc.catalog_item_id)
+                    to_delete_ids.append(loc_id)
+                    catalog_items_to_check.add(loc_cid)
 
         deleted_count = 0
         if to_delete_ids:
@@ -1333,7 +1345,7 @@ class KindlePCControlAPIView(APIView):
 
         if close_app and os.name == "nt":
             try:
-                subprocess.run(["taskkill", "/F", "/IM", "Kindle.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["taskkill", "/F", "/IM", "Kindle.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
             except Exception:
                 pass
 

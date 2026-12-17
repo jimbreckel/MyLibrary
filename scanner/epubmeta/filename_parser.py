@@ -10,8 +10,8 @@ from .authors import split_and_normalize_authors
 
 # Common release junk suffixes
 JUNK_SUFFIXES = [
-    r"[.\s_-]*(?:pdf|epub|mobi|azw3|chm)?[.\s_-]*ebook-[a-z0-9]+$",
-    r"[.\s_-]+(?:pdf|epub|mobi|azw3)$",
+    r"[.\s_-]*(?:pdf|epub|mobi|azw3?|chm)?[.\s_-]*ebook-[a-z0-9]+$",
+    r"[.\s_-]+(?:pdf|epub|mobi|azw3?)$",
     r"_(?:no)?drm$",
     r"\.(?:no)?drm$",
     r"\s+(?:no)?drm$",

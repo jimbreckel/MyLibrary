@@ -1,0 +1,696 @@
+{% extends "catalog/base.html" %}
+{% load static %}
+{% load humanize %}
+
+{% block title %}MyLibrary — NAS Backup Activity{% endblock %}
+
+{% block extra_css %}
+<style>
+    .bk-header-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        margin-bottom: 1.25rem;
+    }
+    .bk-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 1.05rem 1.35rem;
+        border-radius: 14px;
+        margin-bottom: 1.3rem;
+        backdrop-filter: blur(12px);
+    }
+    .bk-banner-ok {
+        background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(15, 23, 42, 0.88));
+        border: 1px solid rgba(52, 211, 153, 0.42);
+    }
+    .bk-banner-run {
+        background: linear-gradient(135deg, rgba(168, 85, 247, 0.18), rgba(15, 23, 42, 0.9));
+        border: 1px solid rgba(192, 132, 252, 0.52);
+    }
+    .bk-banner-warn {
+        background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(15, 23, 42, 0.9));
+        border: 1px solid rgba(251, 191, 36, 0.48);
+    }
+    .bk-banner-left {
+        display: flex;
+        align-items: center;
+        gap: 0.9rem;
+    }
+    .bk-status-dot {
+        width: 14px;
+        height: 14px;
+        border-radius: 999px;
+        flex-shrink: 0;
+    }
+    .bk-dot-ok { background: #22c55e; box-shadow: 0 0 12px rgba(34, 197, 94, 0.85); }
+    .bk-dot-run { background: #a855f7; box-shadow: 0 0 12px rgba(168, 85, 247, 0.9); }
+    .bk-dot-warn { background: #f59e0b; box-shadow: 0 0 12px rgba(245, 158, 11, 0.85); }
+
+    .bk-btn {
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 9px;
+        padding: 0.54rem 1.02rem;
+        font-size: 0.82rem;
+        font-weight: 700;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        transition: all 0.15s ease;
+        color: #fff;
+        background: rgba(30, 41, 59, 0.85);
+    }
+    .bk-btn:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.12); }
+    .bk-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .bk-btn-primary { background: linear-gradient(135deg, #0284c7, #0369a1); border-color: rgba(56, 189, 248, 0.55); }
+    .bk-btn-purple { background: linear-gradient(135deg, #7c3aed, #5b21b6); border-color: rgba(192, 132, 252, 0.55); }
+
+    .bk-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+        gap: 1rem;
+        margin-bottom: 1.35rem;
+    }
+    .bk-kpi-card {
+        background: rgba(15, 23, 42, 0.82);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 14px;
+        padding: 1.05rem 1.2rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
+    }
+    .bk-kpi-label {
+        font-size: 0.74rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #94a3b8;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.4rem;
+    }
+    .bk-kpi-val {
+        font-size: 1.55rem;
+        font-weight: 800;
+        color: #f8fafc;
+        font-variant-numeric: tabular-nums;
+    }
+    .bk-kpi-sub {
+        font-size: 0.76rem;
+        color: #94a3b8;
+        line-height: 1.35;
+    }
+
+    .bk-two-col {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+        gap: 1.2rem;
+        margin-bottom: 1.35rem;
+    }
+    .bk-panel {
+        background: rgba(15, 23, 42, 0.8);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 14px;
+        padding: 1.15rem 1.3rem;
+        margin-bottom: 1.3rem;
+    }
+    .bk-panel-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem;
+        margin-bottom: 0.95rem;
+        padding-bottom: 0.75rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .bk-panel-head h3 {
+        margin: 0;
+        font-size: 1rem;
+        color: #f8fafc;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+    }
+    .bk-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.2rem 0.6rem;
+        border-radius: 999px;
+        font-size: 0.73rem;
+        font-weight: 700;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.36);
+        color: #7dd3fc;
+    }
+    .bk-snap-card {
+        background: rgba(2, 6, 23, 0.55);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 11px;
+        padding: 0.9rem 1rem;
+        margin-bottom: 0.8rem;
+    }
+    .bk-snap-card:last-child { margin-bottom: 0; }
+    .bk-snap-top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        margin-bottom: 0.5rem;
+    }
+    .bk-snap-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem 1rem;
+        font-size: 0.78rem;
+        color: #cbd5e1;
+        margin-bottom: 0.55rem;
+    }
+    .bk-file-table, .bk-hist-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.8rem;
+    }
+    .bk-file-table th, .bk-hist-table th {
+        text-align: left;
+        padding: 0.5rem 0.65rem;
+        font-size: 0.7rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #94a3b8;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .bk-file-table td, .bk-hist-table td {
+        padding: 0.5rem 0.65rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+        color: #e2e8f0;
+        font-variant-numeric: tabular-nums;
+    }
+    .bk-log-box {
+        background: #020617;
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        border-radius: 10px;
+        padding: 0.9rem 1rem;
+        max-height: 360px;
+        overflow-y: auto;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.76rem;
+        line-height: 1.48;
+        color: #cbd5e1;
+        white-space: pre-wrap;
+        margin: 0;
+    }
+    .bk-code-cmd {
+        display: block;
+        background: rgba(2, 6, 23, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 7px;
+        padding: 0.45rem 0.65rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.73rem;
+        color: #7dd3fc;
+        overflow-x: auto;
+        margin-top: 0.3rem;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<header class="glass-header bk-header-row">
+    <div class="brand" id="brand-logo-trigger" style="user-select: none; cursor: pointer;">
+        <div class="logo-wrapper">
+            <i class="fa-solid fa-shield-halved"></i>
+        </div>
+        <div>
+            <h1>NAS Backup Activity{% if vx_unlocked %}<span title="Restricted view active — triple-click to lock" style="display:inline-block; width:7px; height:7px; border-radius:50%; background:#f43f5e; margin-left:8px; vertical-align:middle; box-shadow:0 0 8px #f43f5e;"></span>{% endif %}</h1>
+            <p class="subtitle">Automated Stage-and-Verify Daily (2 Rotating Copies) &amp; Weekly (2 Weeks) NAS Backups</p>
+        </div>
+    </div>
+
+    <div class="stats-bar" style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
+        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Back to Book Catalog">
+            <i class="fa-solid fa-book-open" style="color:#38bdf8;"></i>
+            <span>Catalog</span>
+        </a>
+        <a href="{% url 'catalog:duplicates_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Enriched Duplicates Manager">
+            <i class="fa-solid fa-clone" style="color:#38bdf8;"></i>
+            <span>Duplicates</span>
+        </a>
+        <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn" title="Open Unenriched Books Waterfall">
+            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
+            <span>Unenriched Status</span>
+        </a>
+        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Pipeline Status Dashboard">
+            <i class="fa-solid fa-chart-line"></i>
+            <span>Status Dashboard</span>
+        </a>
+        <a href="{% url 'catalog:ai_usage_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Gemini AI Usage, Costs &amp; Suspend Controls">
+            <i class="fa-solid fa-microchip" style="color:#4ade80;"></i>
+            <span>AI Usage</span>
+        </a>
+        <a href="{% url 'catalog:backup_activity_dashboard' %}" class="stat-badge nav-dashboard-btn nav-active-pill" aria-current="page" title="NAS Backup Activity (Current Page)">
+            <i class="fa-solid fa-shield-halved" style="color:#38bdf8;"></i>
+            <span>Backups</span>
+        </a>
+        <button type="button" class="stat-badge action-badge" onclick="window.openAppHelpModal();" title="Open Help, CLI, REST API &amp; MCP Server Reference">
+            <i class="fa-solid fa-circle-question" style="color:#f472b6;"></i>
+            <span>Help &amp; CLI/MCP</span>
+        </button>
+        {% if user.is_authenticated %}
+        <a href="{% url 'catalog:logout' %}" class="stat-badge nav-dashboard-btn" title="Sign out ({{ user.username }})">
+            <i class="fa-solid fa-right-from-bracket" style="color:#94a3b8;"></i>
+            <span>Logout</span>
+        </a>
+        {% endif %}
+    </div>
+</header>
+
+<!-- Live Backup Status & Manual Run Banner -->
+<section id="bk-live-banner" class="bk-banner {% if report.is_running %}bk-banner-run{% elif report.backup_ok %}bk-banner-ok{% else %}bk-banner-warn{% endif %}">
+    <div class="bk-banner-left">
+        <span id="bk-status-dot" class="bk-status-dot {% if report.is_running %}bk-dot-run{% elif report.backup_ok %}bk-dot-ok{% else %}bk-dot-warn{% endif %}"></span>
+        <div>
+            <div style="font-weight:800; font-size:1rem; color:#f8fafc; display:flex; flex-wrap:wrap; align-items:center; gap:0.55rem;">
+                <span id="bk-status-headline">
+                    {% if report.is_running %}
+                        NAS Backup Running Now
+                    {% elif report.backup_ok %}
+                        Latest NAS Backup Verified &amp; Healthy
+                    {% else %}
+                        Backup Attention Needed
+                    {% endif %}
+                </span>
+                <span class="bk-pill" id="bk-next-pill" data-next-iso="{{ report.schedule.next_daily_iso }}">
+                    <i class="fa-regular fa-clock"></i> Next Scheduled: <strong>{{ report.schedule.next_daily_at }}</strong> (<span id="bk-next-cd">{{ report.schedule.next_daily_countdown }}</span>)
+                </span>
+            </div>
+            <div style="font-size:0.81rem; color:#cbd5e1; margin-top:0.25rem;" id="bk-status-detail">
+                {{ report.status_message }} &middot; Last Verified: <strong id="bk-last-completed">{{ report.last_completed_est }}</strong> &middot; Storage: <code>{{ report.storage.backup_root }}</code>{% if report.storage.disk_free_human %} (<strong>{{ report.storage.disk_free_human }}</strong> free of {{ report.storage.disk_total_human }}){% endif %}
+            </div>
+            {% if report.active_stage %}
+            <div style="font-size:0.77rem; color:#e9d5ff; margin-top:0.35rem;" id="bk-stage-line">
+                <i class="fa-solid fa-spinner fa-spin"></i> Active Stage: <code>{{ report.active_stage.stage_name }}</code> &middot; Staged: <strong>{{ report.active_stage.staged_size_human }}</strong> &middot; Elapsed: <strong>{{ report.active_stage.elapsed_human }}</strong> (existing backups untouched until verification passes)
+            </div>
+            {% else %}
+            <div style="font-size:0.77rem; color:#e9d5ff; margin-top:0.35rem; display:none;" id="bk-stage-line"></div>
+            {% endif %}
+        </div>
+    </div>
+
+    <div style="display:flex; flex-wrap:wrap; gap:0.55rem; align-items:center;">
+        <button type="button" class="bk-btn bk-btn-primary" id="btn-run-daily" onclick="triggerNasBackup('run_daily')" {% if report.is_running %}disabled{% endif %} title="Stage, verify, and rotate a fresh Daily backup now (replaces only same-day snapshot if run today; never evicts yesterday's backup)">
+            <i class="fa-solid fa-play"></i> Run Daily Backup Now
+        </button>
+        <button type="button" class="bk-btn bk-btn-purple" id="btn-run-weekly" onclick="triggerNasBackup('run_weekly')" {% if report.is_running %}disabled{% endif %} title="Run a verified Daily backup and immediately hardlink-promote it into the Weekly snapshot slot">
+            <i class="fa-solid fa-calendar-week"></i> Run &amp; Promote Weekly
+        </button>
+        <button type="button" class="bk-btn" onclick="refreshBackupData()" title="Refresh backup inventory and live log">
+            <i class="fa-solid fa-arrows-rotate" id="bk-refresh-icon"></i> Refresh
+        </button>
+    </div>
+</section>
+
+<div id="bk-action-toast" style="display:none; margin-bottom:1rem; padding:0.7rem 1rem; border-radius:10px; background:rgba(14,165,233,0.16); border:1px solid rgba(56,189,248,0.45); color:#e0f2fe; font-size:0.82rem; font-weight:600;"></div>
+
+<!-- KPI Cards -->
+<section class="bk-kpi-grid">
+    <div class="bk-kpi-card">
+        <div class="bk-kpi-label">
+            <span>Latest Verified Snapshot</span>
+            <i class="fa-solid fa-circle-check" style="color:#4ade80;"></i>
+        </div>
+        <div class="bk-kpi-val" id="kpi-bk-size">{{ report.latest_size_human }}</div>
+        <div class="bk-kpi-sub">
+            Completed in <strong id="kpi-bk-dur">{{ report.latest_duration_human }}</strong><br>
+            <code>pg_restore --list</code> + SQLite <code>quick_check</code> + <code>SHA-256</code>
+        </div>
+    </div>
+
+    <div class="bk-kpi-card">
+        <div class="bk-kpi-label">
+            <span>Daily Rotation (2 Copies)</span>
+            <i class="fa-solid fa-rotate" style="color:#38bdf8;"></i>
+        </div>
+        <div class="bk-kpi-val"><span id="kpi-bk-daily-cnt">{{ report.daily_count }}</span> / {{ report.daily_retention_target }}</div>
+        <div class="bk-kpi-sub">
+            Scheduled daily at <strong>{{ report.schedule.daily_time_est }}</strong><br>
+            Stage-first ensures at least 1–2 known-good daily copies
+        </div>
+    </div>
+
+    <div class="bk-kpi-card">
+        <div class="bk-kpi-label">
+            <span>Weekly Rotation (2 Weeks)</span>
+            <i class="fa-solid fa-calendar-check" style="color:#c084fc;"></i>
+        </div>
+        <div class="bk-kpi-val"><span id="kpi-bk-weekly-cnt">{{ report.weekly_count }}</span> / {{ report.weekly_retention_target }}</div>
+        <div class="bk-kpi-sub">
+            Next Sunday promotion: <strong>{{ report.schedule.next_weekly_at }}</strong><br>
+            Hardlinked (<code>cp -al</code>) for zero duplicate disk usage
+        </div>
+    </div>
+
+    <div class="bk-kpi-card">
+        <div class="bk-kpi-label">
+            <span>Protected BookDB State</span>
+            <i class="fa-solid fa-database" style="color:#fbbf24;"></i>
+        </div>
+        <div class="bk-kpi-val" id="kpi-bk-items">{{ report.latest_catalog_items|intcomma }}</div>
+        <div class="bk-kpi-sub">
+            Catalog Items &middot; <strong id="kpi-bk-proc">{{ report.latest_processed_files|intcomma }}</strong> Processed Files<br>
+            Includes <code>BookDB</code>, <code>scanner_state</code>, App &amp; DevStack configs
+        </div>
+    </div>
+</section>
+
+<!-- Daily & Weekly Snapshots Two-Column Inventory -->
+<div class="bk-two-col">
+    <!-- Daily Snapshots -->
+    <section class="bk-panel" style="margin-bottom:0;">
+        <div class="bk-panel-head">
+            <h3><i class="fa-solid fa-sun" style="color:#38bdf8;"></i> Daily Verified Snapshots</h3>
+            <span class="bk-pill">{{ report.daily_count }} / {{ report.daily_retention_target }} Slots Filled</span>
+        </div>
+        <div id="bk-daily-list">
+            {% for snap in report.daily_snapshots %}
+            <div class="bk-snap-card">
+                <div class="bk-snap-top">
+                    <div style="font-weight:800; color:#f8fafc; font-size:0.9rem; display:flex; align-items:center; gap:0.45rem;">
+                        <i class="fa-solid fa-box-archive" style="color:#38bdf8;"></i>
+                        <code>{{ snap.name }}</code>
+                        {% if snap.is_latest %}
+                        <span class="bk-pill" style="background:rgba(34,197,94,0.18); border-color:rgba(74,222,128,0.45); color:#86efac;">LATEST</span>
+                        {% endif %}
+                    </div>
+                    {% if snap.verified %}
+                    <span class="bk-pill" style="background:rgba(16,185,129,0.14); border-color:rgba(52,211,153,0.4); color:#6ee7b7;">
+                        <i class="fa-solid fa-shield-check"></i> SHA-256 Verified ({{ snap.checksum_count }} files)
+                    </span>
+                    {% endif %}
+                </div>
+                <div class="bk-snap-meta">
+                    <span><i class="fa-regular fa-calendar"></i> {{ snap.created_at_est }}</span>
+                    <span><i class="fa-solid fa-hard-drive"></i> <strong>{{ snap.total_size_human }}</strong></span>
+                    <span><i class="fa-solid fa-stopwatch"></i> {{ snap.duration_human }}</span>
+                    {% if snap.catalog_items %}
+                    <span><i class="fa-solid fa-book"></i> {{ snap.catalog_items|intcomma }} items</span>
+                    {% endif %}
+                </div>
+                <div style="font-size:0.73rem; color:#94a3b8; margin-bottom:0.5rem;">NAS Path: <code>{{ snap.host_path }}</code></div>
+                {% if snap.files %}
+                <details>
+                    <summary style="cursor:pointer; font-size:0.77rem; font-weight:700; color:#7dd3fc; user-select:none;">
+                        View Archive Contents, SHA-256 Checksums &amp; Restore Commands ({{ snap.files|length }} files)
+                    </summary>
+                    <div style="margin-top:0.6rem; overflow-x:auto;">
+                        <table class="bk-file-table">
+                            <thead>
+                                <tr>
+                                    <th>Archive File</th>
+                                    <th style="text-align:right;">Size</th>
+                                    <th>SHA-256 Checksum</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for f in snap.files %}
+                                <tr>
+                                    <td><code>{{ f.name }}</code></td>
+                                    <td style="text-align:right;">{{ f.size_human }}</td>
+                                    <td><code title="{{ f.sha256 }}" style="color:#94a3b8; font-size:0.72rem;">{% if f.sha256 %}{{ f.sha256_short }}…{% else %}manifest{% endif %}</code></td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                        {% if snap.restore_examples.restore_bookdb %}
+                        <div style="margin-top:0.65rem; font-size:0.74rem; color:#94a3b8;">
+                            <strong>Verify / Restore Commands (from <code>{{ snap.host_path }}</code>):</strong>
+                            <code class="bk-code-cmd">{{ snap.restore_examples.verify_bookdb }}</code>
+                            <code class="bk-code-cmd">{{ snap.restore_examples.restore_bookdb }}</code>
+                        </div>
+                        {% endif %}
+                    </div>
+                </details>
+                {% endif %}
+            </div>
+            {% empty %}
+            <div style="color:#94a3b8; font-size:0.84rem; padding:0.8rem 0;">No daily snapshots recorded yet.</div>
+            {% endfor %}
+        </div>
+    </section>
+
+    <!-- Weekly Snapshots -->
+    <section class="bk-panel" style="margin-bottom:0;">
+        <div class="bk-panel-head">
+            <h3><i class="fa-solid fa-calendar-week" style="color:#c084fc;"></i> Weekly Verified Snapshots</h3>
+            <span class="bk-pill" style="background:rgba(168,85,247,0.16); border-color:rgba(192,132,252,0.4); color:#e9d5ff;">{{ report.weekly_count }} / {{ report.weekly_retention_target }} Weeks Retained</span>
+        </div>
+        <div id="bk-weekly-list">
+            {% for snap in report.weekly_snapshots %}
+            <div class="bk-snap-card">
+                <div class="bk-snap-top">
+                    <div style="font-weight:800; color:#f8fafc; font-size:0.9rem; display:flex; align-items:center; gap:0.45rem;">
+                        <i class="fa-solid fa-vault" style="color:#c084fc;"></i>
+                        <code>{{ snap.name }}</code>
+                        {% if snap.is_latest %}
+                        <span class="bk-pill" style="background:rgba(168,85,247,0.2); border-color:rgba(192,132,252,0.48); color:#e9d5ff;">LATEST</span>
+                        {% endif %}
+                    </div>
+                    {% if snap.verified %}
+                    <span class="bk-pill" style="background:rgba(16,185,129,0.14); border-color:rgba(52,211,153,0.4); color:#6ee7b7;">
+                        <i class="fa-solid fa-shield-check"></i> SHA-256 Verified ({{ snap.checksum_count }} files)
+                    </span>
+                    {% endif %}
+                </div>
+                <div class="bk-snap-meta">
+                    <span><i class="fa-regular fa-calendar"></i> {{ snap.created_at_est }}</span>
+                    {% if snap.iso_week %}<span><i class="fa-solid fa-hashtag"></i> {{ snap.iso_week }}</span>{% endif %}
+                    <span><i class="fa-solid fa-hard-drive"></i> <strong>{{ snap.total_size_human }}</strong></span>
+                    {% if snap.catalog_items %}
+                    <span><i class="fa-solid fa-book"></i> {{ snap.catalog_items|intcomma }} items</span>
+                    {% endif %}
+                </div>
+                <div style="font-size:0.73rem; color:#94a3b8; margin-bottom:0.5rem;">NAS Path: <code>{{ snap.host_path }}</code></div>
+                {% if snap.files %}
+                <details>
+                    <summary style="cursor:pointer; font-size:0.77rem; font-weight:700; color:#d8b4fe; user-select:none;">
+                        View Archive Contents &amp; SHA-256 Checksums ({{ snap.files|length }} files)
+                    </summary>
+                    <div style="margin-top:0.6rem; overflow-x:auto;">
+                        <table class="bk-file-table">
+                            <thead>
+                                <tr>
+                                    <th>Archive File</th>
+                                    <th style="text-align:right;">Size</th>
+                                    <th>SHA-256 Checksum</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for f in snap.files %}
+                                <tr>
+                                    <td><code>{{ f.name }}</code></td>
+                                    <td style="text-align:right;">{{ f.size_human }}</td>
+                                    <td><code title="{{ f.sha256 }}" style="color:#94a3b8; font-size:0.72rem;">{% if f.sha256 %}{{ f.sha256_short }}…{% else %}manifest{% endif %}</code></td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </details>
+                {% endif %}
+            </div>
+            {% empty %}
+            <div style="color:#94a3b8; font-size:0.84rem; padding:0.8rem 0;">No weekly snapshots recorded yet.</div>
+            {% endfor %}
+        </div>
+    </section>
+</div>
+
+<!-- Backup Execution History Table -->
+<section class="bk-panel">
+    <div class="bk-panel-head">
+        <h3><i class="fa-solid fa-clock-rotate-left" style="color:#4ade80;"></i> Backup Run History</h3>
+        <span class="bk-pill" style="background:rgba(148,163,184,0.14); border-color:rgba(148,163,184,0.3); color:#cbd5e1;">{{ report.schedule.task_name }}</span>
+    </div>
+    <div style="overflow-x:auto;">
+        <table class="bk-hist-table">
+            <thead>
+                <tr>
+                    <th>Started</th>
+                    <th>Finished</th>
+                    <th>Status</th>
+                    <th>Stage / Verification</th>
+                    <th style="text-align:right;">Catalog Items</th>
+                    <th style="text-align:right;">Processed Files</th>
+                    <th style="text-align:right;">Duration</th>
+                    <th style="text-align:right;">Archive Size</th>
+                    <th>Weekly Slot</th>
+                </tr>
+            </thead>
+            <tbody id="bk-history-tbody">
+                {% for run in report.run_history %}
+                <tr>
+                    <td><code>{{ run.started_at }}</code></td>
+                    <td><code>{{ run.finished_at|default:"—" }}</code></td>
+                    <td>
+                        {% if run.status == 'SUCCESS' %}
+                            <span class="bk-pill" style="background:rgba(34,197,94,0.18); border-color:rgba(74,222,128,0.45); color:#86efac;"><i class="fa-solid fa-check"></i> SUCCESS</span>
+                        {% elif run.status == 'RUNNING' %}
+                            <span class="bk-pill" style="background:rgba(168,85,247,0.2); border-color:rgba(192,132,252,0.5); color:#e9d5ff;"><i class="fa-solid fa-spinner fa-spin"></i> RUNNING</span>
+                        {% elif run.status == 'INTERRUPTED' %}
+                            <span class="bk-pill" style="background:rgba(148,163,184,0.16); border-color:rgba(148,163,184,0.35); color:#cbd5e1;">SUPERSEDED</span>
+                        {% else %}
+                            <span class="bk-pill" style="background:rgba(239,68,68,0.2); border-color:rgba(248,113,113,0.5); color:#fca5a5;"><i class="fa-solid fa-triangle-exclamation"></i> {{ run.status }}</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        <div style="font-weight:600;">{{ run.last_step }}</div>
+                        <div style="font-size:0.73rem; color:#94a3b8;">{{ run.summary }}</div>
+                    </td>
+                    <td style="text-align:right;">{% if run.catalog_items %}{{ run.catalog_items|intcomma }}{% else %}—{% endif %}</td>
+                    <td style="text-align:right;">{% if run.processed_files %}{{ run.processed_files|intcomma }}{% else %}—{% endif %}</td>
+                    <td style="text-align:right;">{{ run.duration_human }}</td>
+                    <td style="text-align:right; font-weight:700;">{{ run.size_human }}</td>
+                    <td>
+                        {% if run.promoted_weekly %}
+                            <span class="bk-pill" style="background:rgba(168,85,247,0.18); border-color:rgba(192,132,252,0.42); color:#e9d5ff;">Promoted ({{ run.iso_week }})</span>
+                        {% else %}
+                            <span style="color:#64748b;">Daily only</span>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% empty %}
+                <tr>
+                    <td colspan="9" style="text-align:center; color:#94a3b8; padding:1.2rem;">No backup runs logged yet.</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<!-- Live Backup Log Viewer -->
+<section class="bk-panel">
+    <div class="bk-panel-head">
+        <h3><i class="fa-solid fa-terminal" style="color:#38bdf8;"></i> Backup Log (<code>/volume1/syspool_backup/MyLibrary/logs/backup.log</code>)</h3>
+        <span class="bk-pill">Snapshot: <span id="bk-gen-at">{{ report.generated_at }}</span></span>
+    </div>
+    <pre class="bk-log-box" id="bk-log-pre">{% for ln in report.log_lines %}{{ ln }}
+{% empty %}No backup.log output available yet.{% endfor %}</pre>
+</section>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    const backupApiUrl = "{% url 'catalog:api_backup_activity' %}";
+    let bkIsRunning = {% if report.is_running %}true{% else %}false{% endif %};
+
+    function scrollLogBottom() {
+        const pre = document.getElementById('bk-log-pre');
+        if (pre) pre.scrollTop = pre.scrollHeight;
+    }
+
+    async function triggerNasBackup(actionName) {
+        const btnD = document.getElementById('btn-run-daily');
+        const btnW = document.getElementById('btn-run-weekly');
+        const toast = document.getElementById('bk-action-toast');
+        if (btnD) btnD.disabled = true;
+        if (btnW) btnW.disabled = true;
+        try {
+            const resp = await fetch(backupApiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: actionName })
+            });
+            const data = await resp.json();
+            if (toast) {
+                toast.style.display = 'block';
+                toast.textContent = (data.trigger && (data.trigger.message || data.trigger.error)) || 'Backup request submitted.';
+            }
+            if (data.report) {
+                applyLiveBackupReport(data.report);
+            }
+        } catch (err) {
+            if (toast) {
+                toast.style.display = 'block';
+                toast.textContent = 'Error triggering backup: ' + err.message;
+            }
+            if (btnD) btnD.disabled = false;
+            if (btnW) btnW.disabled = false;
+        }
+    }
+
+    function applyLiveBackupReport(rep) {
+        if (!rep) return;
+        bkIsRunning = Boolean(rep.is_running);
+        const banner = document.getElementById('bk-live-banner');
+        const dot = document.getElementById('bk-status-dot');
+        const head = document.getElementById('bk-status-headline');
+        const stageLn = document.getElementById('bk-stage-line');
+        const genAt = document.getElementById('bk-gen-at');
+        const logPre = document.getElementById('bk-log-pre');
+        const btnD = document.getElementById('btn-run-daily');
+        const btnW = document.getElementById('btn-run-weekly');
+
+        if (genAt && rep.generated_at) genAt.textContent = rep.generated_at;
+        if (btnD) btnD.disabled = bkIsRunning;
+        if (btnW) btnW.disabled = bkIsRunning;
+
+        if (banner && dot && head) {
+            banner.className = 'bk-banner ' + (rep.is_running ? 'bk-banner-run' : (rep.backup_ok ? 'bk-banner-ok' : 'bk-banner-warn'));
+            dot.className = 'bk-status-dot ' + (rep.is_running ? 'bk-dot-run' : (rep.backup_ok ? 'bk-dot-ok' : 'bk-dot-warn'));
+            head.textContent = rep.is_running ? 'NAS Backup Running Now' : (rep.backup_ok ? 'Latest NAS Backup Verified & Healthy' : 'Backup Attention Needed');
+        }
+        if (stageLn) {
+            if (rep.active_stage) {
+                stageLn.style.display = 'block';
+                stageLn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Active Stage: <code>${rep.active_stage.stage_name}</code> &middot; Staged: <strong>${rep.active_stage.staged_size_human}</strong> &middot; Elapsed: <strong>${rep.active_stage.elapsed_human}</strong> (existing backups untouched until verification passes)`;
+            } else if (rep.trigger_pending) {
+                stageLn.style.display = 'block';
+                stageLn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Trigger queued — host backup daemon starting within 60 seconds...`;
+            } else {
+                stageLn.style.display = 'none';
+            }
+        }
+        if (logPre && Array.isArray(rep.log_lines) && rep.log_lines.length) {
+            logPre.textContent = rep.log_lines.join('\n');
+            scrollLogBottom();
+        }
+    }
+
+    async function refreshBackupData() {
+        const icon = document.getElementById('bk-refresh-icon');
+        if (icon) icon.classList.add('fa-spin');
+        try {
+            const resp = await fetch(backupApiUrl);
+            if (resp.ok) {
+                const rep = await resp.json();
+                const wasRunning = bkIsRunning;
+                applyLiveBackupReport(rep);
+                if (wasRunning && !rep.is_running) {
+                    window.location.reload();
+                }
+            }
+        } catch (_e) {
+        } finally {
+            if (icon) setTimeout(() => icon.classList.remove('fa-spin'), 350);
+        }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        scrollLogBottom();
+        setInterval(() => {
+            refreshBackupData();
+        }, bkIsRunning ? 10000 : 30000);
+    });
+</script>
+{% endblock %}

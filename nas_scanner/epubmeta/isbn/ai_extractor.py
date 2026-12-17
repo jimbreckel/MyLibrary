@@ -244,11 +244,13 @@ class GeminiBookExtractor:
                 if not isinstance(ep, dict):
                     continue
                 if ep.get("daily_cost_bypass_until") and ep.get("daily_cost_bypass_until_full_conversion", False):
-                    ep["daily_cost_bypass_until"] = None
+                    ep["daily_cost_bypass_until"] = ""
                     ep["daily_cost_bypass_until_full_conversion"] = False
-                    tmp_p = cfg_p.with_suffix(".json.tmp")
-                    tmp_p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-                    os.replace(tmp_p, cfg_p)
+                    serialized = json.dumps(data, indent=2) + "\n"
+                    with open(cfg_p, "w", encoding="utf-8") as fh:
+                        fh.write(serialized)
+                        fh.flush()
+                        os.fsync(fh.fileno())
                     cleared = True
             except Exception as exc:
                 logger.warning("Could not clear daily_cost_bypass_until in %s: %s", cfg_p, exc)
@@ -266,8 +268,12 @@ class GeminiBookExtractor:
 
         if self.state_tracker and hasattr(self.state_tracker, "get_daily_ai_usage"):
             usage = self.state_tracker.get_daily_ai_usage()
-            spent = float(usage.get("estimated_cost_usd") or 0.0)
-            reqs = int(usage.get("requests_count") or 0)
+            if "auto_cost_usd" in usage:
+                spent = float(usage.get("auto_cost_usd") or 0.0)
+                reqs = int(usage.get("auto_requests") or 0)
+            else:
+                spent = max(0.0, float(usage.get("estimated_cost_usd") or 0.0) - float(usage.get("manual_cost_usd") or 0.0))
+                reqs = int(usage.get("requests_count") or 0)
         else:
             spent = self._session_cost_usd
             reqs = self._session_requests
@@ -302,14 +308,23 @@ class GeminiBookExtractor:
         self._session_cost_usd += cost_usd
         self._session_requests += 1
 
+        is_man = bool(getattr(self, "bypass_daily_budget", False))
         if self.state_tracker and hasattr(self.state_tracker, "record_ai_usage"):
-            daily = self.state_tracker.record_ai_usage(
-                input_tokens=int(in_tokens),
-                output_tokens=total_out_tokens,
-                cost_usd=cost_usd,
-            )
-            spent = float(daily.get("estimated_cost_usd") or self._session_cost_usd)
-            reqs = int(daily.get("requests_count") or self._session_requests)
+            try:
+                daily = self.state_tracker.record_ai_usage(
+                    input_tokens=int(in_tokens),
+                    output_tokens=total_out_tokens,
+                    cost_usd=cost_usd,
+                    is_manual=is_man,
+                )
+            except TypeError:
+                daily = self.state_tracker.record_ai_usage(
+                    input_tokens=int(in_tokens),
+                    output_tokens=total_out_tokens,
+                    cost_usd=cost_usd,
+                )
+            spent = float(daily.get("auto_cost_usd") if not is_man and "auto_cost_usd" in daily else (daily.get("estimated_cost_usd") or self._session_cost_usd))
+            reqs = int(daily.get("auto_requests") if not is_man and "auto_requests" in daily else (daily.get("requests_count") or self._session_requests))
             try:
                 with self.state_tracker._get_connection() as _ev_conn:
                     _ev_conn.execute(
@@ -652,8 +667,7 @@ class GeminiBookExtractor:
                 )
                 is_rpm_429 = (
                     ("429" in err_str or "resource_exhausted" in err_low)
-                    and "perday" not in err_low
-                    and "free_tier" not in err_low
+                    and not any(tok in err_low for tok in ("perday", "free_tier", "spending cap", "spend cap", "ai.studio/spend", "prepayment credits"))
                 )
                 if (is_transient or is_rpm_429) and attempt < len(backoffs):
                     time.sleep(backoffs[attempt])
@@ -666,27 +680,60 @@ class GeminiBookExtractor:
                         retry_match = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str, re.IGNORECASE)
                         retry_sec = float(retry_match.group(1)) if retry_match else None
                         raise RateLimitExceededError("Gemini AI", err_str, retry_after=retry_sec) from exc
-                    logger.warning("Gemini AI quota reached (429 RESOURCE_EXHAUSTED). Cooling down AI for 15m.")
+                    if "spending cap" in err_low or "spend cap" in err_low:
+                        logger.warning("Gemini AI monthly spending cap exceeded (429 RESOURCE_EXHAUSTED). Cooling down AI for 15m.")
+                    else:
+                        logger.warning("Gemini AI quota reached (429 RESOURCE_EXHAUSTED). Cooling down AI for 15m.")
                 else:
                     logger.warning("Gemini AI description generation failed: %s", exc)
                 return {}
         return {}
 
-    def submit_queued_batch_jobs(self, chunk_size: int = 250) -> List[str]:
+    def execute_queued_prompt_now(self, prompt_text: str) -> Dict[str, Any]:
+        """
+        Execute a stored `gemini_batch_items.prompt_text` synchronously on demand (manual queue push).
+        Records usage under manual AI spend when `self.bypass_daily_budget` is True.
+        """
+        if not prompt_text or self.is_ai_suspended(is_manual=bool(getattr(self, "bypass_daily_budget", False))):
+            return {}
+        self._check_daily_budget()
+        if not self.is_available:
+            return {}
+        try:
+            candidate_keys = self._discover_live_api_keys()
+            client = self._get_client(api_key_override=candidate_keys[0] if candidate_keys else None)
+            from google.genai import types
+            config = types.GenerateContentConfig(
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+            )
+            response = client.models.generate_content(
+                model=self.model,
+                contents=[prompt_text],
+                config=config,
+            )
+            self._record_call_usage(response, fallback_chars=len(prompt_text))
+            return self.parse_ai_response_text(response.text or "")
+        except Exception as exc:
+            logger.warning("Manual immediate execution of queued prompt failed: %s", exc)
+            return {}
+
+    def submit_queued_batch_jobs(self, chunk_size: int = 250, manual_push: bool = False) -> List[str]:
         """
         Submit any QUEUED items in `gemini_batch_items` via the Gemini Batch API (50% cost reduction).
-        Enforces `max_daily_cost_usd` at half-price token rates and leaves any excess items queued for tomorrow.
-        Automatically prefers live paid keys from config.json and retries on 400 FAILED_PRECONDITION / 429.
+        Enforces `max_daily_cost_usd` at half-price token rates (unless `manual_push=True` or
+        `self.bypass_daily_budget=True`, in which case it is exempt from the daily auto cap and
+        recorded under manual AI spend).
         Returns list of created batch job names (e.g. `['batches/...']`).
         """
-        if self.is_ai_suspended(is_manual=False):
+        is_manual = bool(manual_push or getattr(self, "bypass_daily_budget", False))
+        if self.is_ai_suspended(is_manual=is_manual):
             logger.info("Gemini AI is suspended; skipping Batch API submission.")
             return []
         candidate_keys = self._discover_live_api_keys()
         if not candidate_keys or not self.state_tracker or not hasattr(self.state_tracker, "get_queued_ai_batch_items"):
             return []
 
-        bypassed = self._is_daily_budget_bypassed()
+        bypassed = is_manual or self._is_daily_budget_bypassed()
         queued = self.state_tracker.get_queued_ai_batch_items(limit=30000 if bypassed else 10000)
         if not queued:
             return []
@@ -697,16 +744,13 @@ class GeminiBookExtractor:
         est_out_tokens_per_item = 120
 
         usage = self.state_tracker.get_daily_ai_usage()
-        spent_today = float(usage.get("estimated_cost_usd") or 0.0)
-        # Reserve $0.75 of daily budget headroom (when max_daily_cost_usd >= $1.50) so live Auto-Loop / UI AI calls are never starved
-        if bypassed:
-            batch_daily_cap = None
-        else:
-            batch_daily_cap = (
-                max(0.50, self.max_daily_cost_usd - 0.75)
-                if (self.max_daily_cost_usd is not None and self.max_daily_cost_usd >= 1.50)
-                else self.max_daily_cost_usd
-            )
+        spent_today = float(
+            usage.get("auto_cost_usd")
+            if "auto_cost_usd" in usage
+            else max(0.0, float(usage.get("estimated_cost_usd") or 0.0) - float(usage.get("manual_cost_usd") or 0.0))
+        )
+        # Manual UI AI spend is tracked separately and never counts against the automated daily cap
+        batch_daily_cap = None if bypassed else self.max_daily_cost_usd
 
         eligible_items: List[Tuple[Dict[str, Any], int, float]] = []
         running_cost = spent_today
@@ -803,12 +847,21 @@ class GeminiBookExtractor:
                 estimated_input_tokens=chunk_in_tokens,
                 estimated_cost_usd=chunk_cost,
             )
-            self.state_tracker.record_ai_usage(
-                input_tokens=chunk_in_tokens,
-                output_tokens=chunk_out_tokens,
-                cost_usd=chunk_cost,
-                requests_increment=len(file_paths),
-            )
+            try:
+                self.state_tracker.record_ai_usage(
+                    input_tokens=chunk_in_tokens,
+                    output_tokens=chunk_out_tokens,
+                    cost_usd=chunk_cost,
+                    requests_increment=len(file_paths),
+                    is_manual=is_manual,
+                )
+            except TypeError:
+                self.state_tracker.record_ai_usage(
+                    input_tokens=chunk_in_tokens,
+                    output_tokens=chunk_out_tokens,
+                    cost_usd=chunk_cost,
+                    requests_increment=len(file_paths),
+                )
             created_jobs.append(job_name)
             logger.info(
                 "Submitted Gemini Batch API job %s (%d books, est. 50%%-off cost $%.4f)",

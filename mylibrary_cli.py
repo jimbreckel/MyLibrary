@@ -377,10 +377,12 @@ class MyLibraryClient:
         page_size: int = 25,
         refresh: bool = False,
     ) -> Dict[str, Any]:
+        mode_map = {"exact_hash": "exact", "same_isbn": "all"}
+        norm_mode = mode_map.get(mode, mode)
         return self._request(
             "/api/duplicates/",
             params={
-                "mode": mode,
+                "mode": norm_mode,
                 "format": file_format,
                 "q": query,
                 "exclude_bm": "1" if exclude_unfinished_bookmarks else "0",
@@ -477,6 +479,29 @@ class MyLibraryClient:
             "/api/logs/",
             params={"source": source, "lines": lines, "grep": grep},
         )
+
+    # --- AI Usage & Cost Control ---
+    def get_ai_usage(self, days: int = 30) -> Dict[str, Any]:
+        return self._request("/api/ai-usage/", params={"days": days})
+
+    def update_ai_usage_settings(
+        self,
+        suspend_mode: Optional[str] = None,
+        daily_cap_usd: Optional[float] = None,
+        gemini_model: Optional[str] = None,
+        bypass_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if suspend_mode is not None:
+            body["action"] = "set_suspend"
+            body["mode"] = suspend_mode
+        if daily_cap_usd is not None:
+            body["max_daily_cost_usd"] = daily_cap_usd
+        if gemini_model is not None:
+            body["gemini_model"] = gemini_model
+        if bypass_days is not None:
+            body["bypass_days"] = bypass_days
+        return self._request("/api/ai-usage/", method="POST", json_body=body)
 
 
 # ==============================================================================
@@ -721,6 +746,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--publisher", help="New publisher")
     p_upd.add_argument("--isbn", help="New ISBN")
     p_upd.add_argument("--asin", help="New ASIN")
+    p_upd.add_argument("--pub-date", dest="pub_date", help="New publication date (YYYY-MM-DD or YYYY, or empty to clear)")
     p_upd.add_argument("--description", help="New description/synopsis")
 
     # 4. suggest
@@ -773,7 +799,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 7. duplicates & wishlist-check
     p_dup = sub.add_parser("duplicates", help="List or resolve Enriched Duplicate book groups")
-    p_dup.add_argument("--mode", default="all", choices=["all", "exact_hash", "same_isbn"], help="Duplicate grouping mode")
+    p_dup.add_argument("--mode", default="all", choices=["all", "exact", "suffix", "dir_fit", "bookmarked", "exact_hash", "same_isbn"], help="Duplicate grouping mode (all, exact, suffix, dir_fit, bookmarked)")
     p_dup.add_argument("--format", dest="file_format", default="", help="Filter by format (EPUB, PDF, MOBI, AZW3)")
     p_dup.add_argument("--search", "-q", default="", help="Search duplicate title/author/ISBN")
     p_dup.add_argument("--page", type=int, default=1, help="Page number (default: 1)")
@@ -793,7 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_enr.add_argument(
         "--status",
         default="NEEDS_REVIEW",
-        choices=["ALL", "SUCCESS", "NEEDS_REVIEW", "NO_ISBN", "NOT_FOUND", "QUARANTINED", "FAILED", "IGNORED"],
+        choices=["ALL", "SUCCESS", "NEEDS_REVIEW", "PENDING_AI_BATCH", "NO_ISBN", "NOT_FOUND", "QUARANTINED", "FAILED", "IGNORED"],
         help="Status filter (default: NEEDS_REVIEW)",
     )
     p_enr.add_argument("--search", "-q", default="", help="Search filename, title, author, ISBN, or error note")
@@ -843,6 +869,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--status", action="store_true", help="Check current/last batch status without starting a new run")
     p_sw.add_argument("--stop", action="store_true", help="Request a running batch to stop cleanly")
     p_sw.add_argument("--wait", action="store_true", help="Poll and display live progress until batch finishes")
+
+    p_ai_use = sub.add_parser("ai-usage", help="Inspect Gemini AI usage/costs and configure suspend mode, daily budget cap, or model")
+    p_ai_use.add_argument("--days", type=int, default=30, help="Lookback window in days (default: 30)")
+    p_ai_use.add_argument("--suspend", choices=["all", "auto", "none"], default=None, help="Set AI suspend mode: all, auto (Auto-Only), or none (Resume)")
+    p_ai_use.add_argument("--daily-cap", type=float, default=None, help="Set max daily automated Gemini budget in USD")
+    p_ai_use.add_argument("--model", default=None, help="Set active Gemini model (e.g. gemini-3.5-flash-lite, gemini-3.5-flash)")
 
     sub.add_parser("help", help="Show complete CLI, REST API, and MCP Server guide with examples")
 
@@ -989,7 +1021,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         elif args.command == "update-book":
             updates = {}
-            for k in ("title", "authors", "publisher", "isbn", "asin", "description"):
+            for k in ("title", "authors", "publisher", "isbn", "asin", "pub_date", "description"):
                 val = getattr(args, k, None)
                 if val is not None:
                     updates[k] = val
@@ -1060,7 +1092,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
-                st_lbl = "RUNNING" if res.get("running") else ("FINISHED" if res.get("finished") else "IDLE")
+                st_lbl = (
+                    "RUNNING"
+                    if res.get("running")
+                    else ("PAUSED (QUOTA)" if res.get("quota_paused") else ("FINISHED" if res.get("finished") else "IDLE"))
+                )
                 print(f"Batch AI Expand & Synopsis — State: {st_lbl}")
                 print(
                     f"  Processed : {res.get('checked', 0):,} / {res.get('candidates_total', 0):,} | "
@@ -1070,6 +1106,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"  Upgrades  : New ISBNs: {res.get('isbn_found_count', 0):,} | "
                     f"Catalog Matches: {res.get('catalog_upgraded_count', 0):,} | Covers: {res.get('cover_upgraded_count', 0):,}"
                 )
+                if res.get("quota_message"):
+                    print(f"  Quota     : {res.get('quota_message')}")
                 if res.get("current_item"):
                     print(f"  Status    : {res.get('current_item')}")
 
@@ -1081,10 +1119,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 entries = res.get("toc_entries") or []
                 print(f"Table of Contents ({len(entries)} entries) for {args.item_id}:")
                 for idx, e in enumerate(entries, 1):
-                    pg = f" (p. {e['page_label']})" if e.get("page_label") else ""
+                    pg_v = e.get("page") or e.get("page_label")
+                    tit_v = e.get("title") or e.get("entry_title")
+                    pg = f" (p. {pg_v})" if pg_v else ""
                     au = f" — {e['authors']}" if e.get("authors") else ""
                     sec = f"[{e['section']}] " if e.get("section") else ""
-                    print(f"  {idx:>2}. {sec}{e.get('entry_title')}{au}{pg}")
+                    print(f"  {idx:>2}. {sec}{tit_v}{au}{pg}")
 
         elif args.command == "batch-toc":
             sub_act = "stop" if args.stop else ("status" if args.status else "start")
@@ -1146,16 +1186,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "author": args.author,
                 "isbn": args.isbn,
                 "asin": args.asin,
+                "pub_year": args.year,
                 "year": args.year,
             }])
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
                 r0 = (res.get("results") or [{}])[0]
-                owned = r0.get("owned") or r0.get("in_library")
+                owned = r0.get("in_library") or r0.get("owned") or bool(r0.get("owned_sources"))
                 print(f"{'IN MYLIBRARY' if owned else 'NOT IN MYLIBRARY'}: {args.title or args.isbn or args.asin}")
-                if r0.get("matched_title"):
+                matches = r0.get("matches") or []
+                if matches:
+                    m0 = matches[0]
+                    print(f"  Matched: {m0.get('title')} — {m0.get('authors')} (ID: {m0.get('id')})")
+                elif r0.get("matched_title"):
                     print(f"  Matched: {r0.get('matched_title')} — {r0.get('matched_authors')} (ID: {r0.get('item_id')})")
+                if r0.get("owned_sources"):
+                    print(f"  Owned Sources: {', '.join(r0.get('owned_sources') or [])}")
 
         elif args.command == "enrichments":
             res = client.list_enrichments(
@@ -1179,7 +1226,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.json:
                 print(json.dumps(res, indent=2))
             else:
-                print(f"Approved: {res.get('file_path')} -> status={res.get('status')} (title='{res.get('title')}', author='{res.get('author')}', isbn='{res.get('isbn')}')")
+                st_out = res.get("action") or res.get("status")
+                au_out = res.get("authors") or res.get("author")
+                print(f"Approved: {res.get('file_path')} -> action={st_out} (title='{res.get('title')}', authors='{au_out}', isbn='{res.get('isbn')}')")
 
         elif args.command == "ignore":
             res = client.ignore_enrichment(args.file_path)
@@ -1201,6 +1250,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps(res, indent=2))
             else:
                 _print_history(res, series=args.series)
+
+        elif args.command == "ai-usage":
+            if any(x is not None for x in (args.suspend, args.daily_cap, args.model)):
+                res = client.update_ai_usage_settings(
+                    suspend_mode=args.suspend,
+                    daily_cap_usd=args.daily_cap,
+                    gemini_model=args.model,
+                )
+            else:
+                res = client.get_ai_usage(days=args.days)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                cfg = res.get("config") or {}
+                susp = res.get("suspend_state") or {}
+                totals = res.get("totals") or {}
+                print("=" * 72)
+                print(f" GEMINI AI USAGE & CONTROLS (Model: {cfg.get('gemini_model', '—')} | Cap: ${cfg.get('max_daily_cost_usd', 0):.2f}/day)")
+                print("=" * 72)
+                print(f" Suspend Mode : {susp.get('mode', 'none')} | Active Requests: {totals.get('calls', 0):,} | Est. Cost: ${totals.get('cost_usd', 0):.4f}")
+                print("=" * 72)
 
         elif args.command == "logs":
             res = client.get_logs(source=args.source, lines=args.lines, grep=args.grep)

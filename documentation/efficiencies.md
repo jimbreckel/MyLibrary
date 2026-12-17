@@ -1,63 +1,42 @@
-# MyLibrary - Sync Scanner Performance & Efficiencies
+# MyLibrary — Sync Scanner Performance & Efficiencies
 
-This document outlines the performance optimizations implemented in the MyLibrary Off-Webpage Sync Scanner ([sync_files.py](file:///p:/Documents/GitHub/MyLibrary/scanner/sync_files.py)) to process thousands of books, magazines, and digital publications rapidly and reliably.
+This document outlines the performance optimizations implemented in [`nas_scanner/sync_files.py`](../nas_scanner/sync_files.py) (and [`scanner/sync_files.py`](../scanner/sync_files.py)) to scan, organize, enrich, and synchronize **1.7M+ files** efficiently on the Synology NAS without saturating disk I/O or memory.
 
 ---
 
-## 1. Core Architecture Optimizations
+## 1. Core Single-Walk & PostgreSQL `BookDB` Architecture
 
-To handle large libraries (15,000+ files) across network drives, the sync scanner divides its execution into three distinct, specialized phases to resolve separate processing bottlenecks:
+Rather than scanning directories twice (once to index files and again to find enrichment candidates), `sync_files.py` performs a single walk per root library and tracks all file state directly in PostgreSQL `BookDB` (`file_states`, `processed_files`, `metadata_cache`, `gemini_batch_jobs`).
 
 ```mermaid
 graph TD
-    A[Sequential Directory Walk & Cache Filter] -->|Fast stat lookups| B(CPU-Bound Process Pool)
-    B -->|Parallel XML/PDF Parsing| C(Network I/O Thread Pool)
-    C -->|Concurrent HTTP uploads| D[Sequential SQLite Cache Writer]
-    D -->|Updates synced_at| E[(scanner_state.db)]
+    A["1. Drop-Folder Sync (/toBooks, /toMags, /xtoAdult)"] --> B["2. Single os.walk() + BookDB file_states Filter"]
+    B -->|"Adaptive [IO-THROTTLE] Guard"| C["3. Priority Enrichment (new_enrich_candidates -> backfill up to max_files=4000)"]
+    C -->|"ProcessPoolExecutor + Chunked 250-File Sync"| D["4. Concurrent /api/sync/file/ & /api/sync/cleanup/"]
+    D --> E[("PostgreSQL BookDB")]
 ```
 
 ---
 
-## 2. Phase Breakdown
+## 2. Key Optimization Phases
 
-### Phase 1: Rapid Walk & Cache Filtering (Sequential)
-* **Bottleneck**: Crawling directories over network mounts (e.g., `P:\`) can have high metadata latency.
-* **Optimization**: The walk performs a minimal sequential directory crawl checking file sizes and modification timestamps against the SQLite cache. Unchanged files are filtered out immediately without opening or hashing them.
-* **Benefit**: Reduces disk read operations to the absolute minimum.
+### Phase 1: Drop-Folder Organization First
+* `/toBooks`, `/toMags`, and `/xtoAdult` are organized at the start of every 4-hour cycle, immediately synced to `BookDB`, and pruned so newly added periodicals appear in the catalog right away without waiting behind large `/books` backfill batches.
 
-### Phase 2: Parallel Metadata Extraction (CPU-Bound)
-* **Bottleneck**: Hashing files (SHA-256) and parsing structural details (decompressing EPUB zips, parsing PDF encryption/metadata structures) is highly CPU-bound. In a single-threaded scanner, this is the slowest part of the pipeline.
-* **Optimization**: Uses a `ProcessPoolExecutor` to spin up parallel worker processes (one per CPU core) to hash and extract metadata.
-* **Why Multiprocessing?**: Python's Global Interpreter Lock (GIL) limits performance on multi-threaded CPU tasks. Using separate processes bypasses the GIL and utilizes all available CPU cores.
-* **Resilience**: Falls back gracefully to sequential single-process parsing if a process execution error occurs.
+### Phase 2: Indexed State Filtering & `[IO-THROTTLE]` Disk Contention Guard
+* **Minimal Stat Filtering**: Compares path, size, and `mtime` against PostgreSQL `file_states` to skip unchanged files in memory without reading or SHA-256 hashing them.
+* **Adaptive `[IO-THROTTLE]` Pause/Yield (`_maybe_yield_for_nas_io`)**: Monitors directory-walk and deleted-path stat latency. When Synology volume contention spikes (e.g., during Synology Drive indexing, Btrfs defragmentation, or Data Scrubbing), the scanner logs `[IO-THROTTLE]` and briefly pauses/yields until disk latency returns to normal so Nginx and web UI queries remain responsive.
 
-### Phase 3: Concurrent Network Uploads (I/O-Bound)
-* **Bottleneck**: Submitting metadata via HTTP POST to the central Django web application requires waiting for network handshakes, database writes, and fuzzy matching calculations. Sequential requests waste CPU time waiting on network latency.
-* **Optimization**: Employs a `ThreadPoolExecutor` (configured with `max_workers=8`) to execute HTTP posts concurrently.
-* **Benefit**: Keeps the connection pipeline fully saturated, drastically reducing total sync duration.
+### Phase 3: Parallel Metadata Extraction & Chunked Concurrent Uploads
+* **CPU-Bound Parsing**: Uses a `ProcessPoolExecutor` to parse EPUB/PDF/MOBI headers and hashes in parallel (with sequential fallback).
+* **Bounded Chunks & Concurrent HTTP**: Extracts and uploads changed files in 250-file chunks via `ThreadPoolExecutor(max_workers=8)`, keeping peak container memory well inside `mylibrary_scanner`'s `3584m` ceiling.
 
----
-
-## 3. Database Integrity & Locking Prevention
-
-* **Problem**: SQLite does not support high-concurrency writes. Writing to `scanner_state.db` concurrently from multiple threads would cause database lock contention (`database is locked` operational errors).
-* **Solution**: While HTTP uploads are performed concurrently across background threads, the resulting state writes are processed **sequentially in the main thread** as tasks finish:
-  ```python
-  for future in as_completed(upload_tasks):
-      abspath, modified_at, size, file_hash, success = future.result()
-      if success:
-          # Safe sequential write back to SQLite in the main thread
-          update_cached_state(abspath, modified_at, size, file_hash)
-  ```
+### Phase 4: Prioritized Enrichment & Gemini 50%-Off Batch API
+* New/modified files jump ahead of the backfill queue (`new_enrich_candidates` before `backfill_enrich_candidates`, capped at `max_files: 4000` per cycle).
+* Unknown-ISBN/ambiguous candidates can be queued asynchronously into `PENDING_AI_BATCH` (`gemini_batch_jobs` / `gemini_batch_items` in `BookDB`) and harvested in memory-safe 700-item waves at 50% batch pricing within `max_daily_cost_usd`.
 
 ---
 
-## 4. Shared Caching Drive with Graceful Fallback
-* **Unified State**: Storing the `scanner_state.db` on the shared drive (e.g., `P:\scanner_state.db`) allows different scanning machines to share the sync cache.
-* **Fault Tolerance**: If the configured drive path is offline or unmounted, the script automatically catches the missing directory and falls back to a local cache within the scanner repository directory to prevent execution failure:
-  ```python
-  if not db_dir or os.path.exists(db_dir):
-      DB_PATH = configured_path
-  else:
-      print("Warning: Directory does not exist. Falling back to local state DB.")
-  ```
+## 3. PostgreSQL `BookDB` Sharing & Failover
+* Both `mylibrary-web` and `mylibrary_scanner` read and write the shared `BookDB` tables over `devstack-net`, eliminating multi-writer SQLite lock contention.
+* If `BookDB` is temporarily unavailable during a restart, [`catalog/pg_scanner_db.py`](../catalog/pg_scanner_db.py) retries automatically after a 30-second cooldown instead of permanently latching fallback state.

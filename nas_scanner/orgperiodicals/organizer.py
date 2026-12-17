@@ -6,7 +6,7 @@ from typing import Tuple, Optional, Dict, Any
 
 from .parser import clean_title, parse_filename, extract_pdf_metadata, extract_epub_metadata
 from .cover import extract_cover
-from .gemini import analyze_cover
+from .gemini import PeriodicalAIBudgetDeferred, analyze_cover
 from .classifier import PeriodicalClassifier
 
 
@@ -140,6 +140,8 @@ def identify_and_organize_periodical(
     move_file: bool = False,
     force_adult: bool = False,
     force_standard: bool = False,
+    defer_on_ai_budget: bool = False,
+    is_manual: bool = False,
 ) -> Dict[str, Any]:
     """
     Unified pipeline for identifying a periodical's series title, publication year,
@@ -231,7 +233,24 @@ def identify_and_organize_periodical(
             if not extracted_year and gemini_key:
                 cover_bytes = extract_cover(file_path)
                 if cover_bytes:
-                    _, c_year = analyze_cover(cover_bytes, gemini_key)
+                    try:
+                        _, c_year = analyze_cover(
+                            cover_bytes,
+                            gemini_key,
+                            is_manual=is_manual,
+                            raise_on_budget=defer_on_ai_budget,
+                        )
+                    except PeriodicalAIBudgetDeferred as defer_exc:
+                        return {
+                            "series_title": title or "Queued",
+                            "year": None,
+                            "bucket": bucket_name,
+                            "method": "deferred_ai_budget",
+                            "cover_bytes": cover_bytes,
+                            "target_path": file_path,
+                            "status_msg": f"QUEUED FOR AI BUDGET: {defer_exc}",
+                            "deferred_ai_budget": True,
+                        }
                     extracted_year = c_year
             year = extracted_year
     else:
@@ -261,7 +280,24 @@ def identify_and_organize_periodical(
         if (not (detected_title and detected_year) or force_cover) and gemini_key:
             cover_bytes = extract_cover(file_path)
             if cover_bytes:
-                c_title, c_year = analyze_cover(cover_bytes, gemini_key)
+                try:
+                    c_title, c_year = analyze_cover(
+                        cover_bytes,
+                        gemini_key,
+                        is_manual=is_manual,
+                        raise_on_budget=defer_on_ai_budget,
+                    )
+                except PeriodicalAIBudgetDeferred as defer_exc:
+                    return {
+                        "series_title": detected_title or "Queued",
+                        "year": detected_year,
+                        "bucket": bucket_name,
+                        "method": "deferred_ai_budget",
+                        "cover_bytes": cover_bytes,
+                        "target_path": file_path,
+                        "status_msg": f"QUEUED FOR AI BUDGET: {defer_exc}",
+                        "deferred_ai_budget": True,
+                    }
                 detected_title = c_title or detected_title
                 detected_year = c_year or detected_year
                 method = "Gemini cover analysis"

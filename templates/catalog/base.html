@@ -10,7 +10,7 @@
     
     {% load static %}
     <!-- Custom glassmorphic styling -->
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=20261110b">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=20261213b">
     
     {% block extra_css %}{% endblock %}
 </head>
@@ -22,6 +22,104 @@
     <div class="container">
         {% block content %}{% endblock %}
     </div>
+
+    {% if request.resolver_match.url_name != 'login' %}
+        {% include 'catalog/_help_modal.html' %}
+    {% endif %}
+
+    <!-- Global Toast Notification Region -->
+    <div id="global-toast-container" class="global-toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Back to Top Button -->
+    <button type="button" id="back-to-top-btn" aria-label="Back to top" title="Back to top"
+        onclick="window.scrollTo({ top: 0, behavior: 'smooth' });">
+        <i class="fa-solid fa-arrow-up"></i>
+    </button>
+
+    <script>
+        (function () {
+            window.showToast = function (message, type = 'info', durationMs = 3500) {
+                const container = document.getElementById('global-toast-container');
+                if (!container) return;
+                const toast = document.createElement('div');
+                toast.className = 'global-toast global-toast-' + (type || 'info');
+                toast.textContent = String(message || '');
+                container.appendChild(toast);
+                requestAnimationFrame(() => toast.classList.add('visible'));
+                setTimeout(() => {
+                    toast.classList.remove('visible');
+                    setTimeout(() => toast.remove(), 250);
+                }, Math.max(1200, durationMs));
+            };
+
+            const backBtn = document.getElementById('back-to-top-btn');
+            if (backBtn) {
+                const syncBackBtn = () => {
+                    backBtn.classList.toggle('visible', window.scrollY > 400);
+                };
+                window.addEventListener('scroll', syncBackBtn, { passive: true });
+                syncBackBtn();
+            }
+
+            document.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape') {
+                    const helpModal = document.getElementById('app-help-modal');
+                    if (helpModal && (helpModal.style.display === 'flex' || helpModal.classList.contains('open'))) {
+                        if (typeof window.closeAppHelpModal === 'function') window.closeAppHelpModal();
+                        return;
+                    }
+                    document.querySelectorAll('.conv-modal-backdrop.open').forEach(el => el.classList.remove('open'));
+                } else if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    const active = document.activeElement;
+                    const tag = active ? active.tagName : '';
+                    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (active && active.isContentEditable)) {
+                        return;
+                    }
+                    const searchInput = document.getElementById('search-input');
+                    if (searchInput) {
+                        e.preventDefault();
+                        searchInput.focus();
+                        searchInput.select();
+                    }
+                }
+            });
+
+            const basePrefix = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';
+            try {
+                const curUrl = new URL(window.location.href);
+                if (curUrl.searchParams.has('v')) {
+                    curUrl.searchParams.delete('v');
+                    window.history.replaceState({}, document.title, curUrl.pathname + (curUrl.search ? curUrl.search : '') + curUrl.hash);
+                }
+            } catch (_) {}
+
+            const brandTrigger = document.getElementById('brand-logo-trigger') || document.querySelector('header .logo-section');
+            if (brandTrigger && !brandTrigger.dataset.vxBound) {
+                brandTrigger.dataset.vxBound = '1';
+                let clickTimestamps = [];
+                brandTrigger.addEventListener('click', function () {
+                    const now = Date.now();
+                    clickTimestamps = clickTimestamps.filter(t => (now - t) < 850);
+                    clickTimestamps.push(now);
+                    if (clickTimestamps.length >= 3) {
+                        clickTimestamps = [];
+                        fetch(`${basePrefix}/api/vx-toggle/`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({})
+                        })
+                            .then(r => r.json())
+                            .then(() => {
+                                const cleanUrl = new URL(window.location.href);
+                                cleanUrl.searchParams.delete('v');
+                                window.location.href = cleanUrl.pathname + (cleanUrl.search ? cleanUrl.search : '');
+                            })
+                            .catch(() => {});
+                    }
+                });
+            }
+        })();
+    </script>
 
     {% block extra_js %}{% endblock %}
 </body>

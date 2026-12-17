@@ -575,8 +575,14 @@ def extract_metadata(filepath, item_type=None):
         meta, cover_bytes = parse_epub(filepath, include_cover=True)
     elif ext == '.pdf':
         meta, cover_bytes = parse_pdf(filepath, include_cover=True)
-    elif ext == '.mobi' or ext == '.azw3':
+    elif ext in ('.mobi', '.azw', '.azw3', '.prc', '.pdb'):
         meta = parse_mobi(filepath)
+        try:
+            from pathlib import Path as _MobiPath
+            from epubmeta.readers.mobi import MobiReader
+            cover_bytes = MobiReader(_MobiPath(filepath)).extract_cover_bytes()
+        except Exception:
+            pass
     else:
         meta = {
             'title': os.path.splitext(os.path.basename(filepath))[0],

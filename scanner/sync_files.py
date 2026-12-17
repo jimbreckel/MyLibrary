@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import time
 import sqlite3
 import argparse
 import requests
@@ -8,6 +9,117 @@ from utils.metadata_parser import extract_metadata
 from utils.lock import ScannerLock, LockError
 
 DB_PATH = 'scanner_state.db'
+
+# Auto-backoff thresholds so NAS Btrfs defragmentation / RAID scrubbing is never fought for IOPS,
+# normalized by actual filesystem stat/readdir operations so dense 3-letter Fiction shards
+# (with thousands of files across 25 folders) never trigger false-positive pauses:
+_IO_WINDOW_DIRS = 25
+_IO_MODERATE_SEC = 2.5
+_IO_SEVERE_SEC = 5.5
+_IO_MODERATE_MS_PER_OP = 40.0
+_IO_SEVERE_MS_PER_OP = 85.0
+_IO_PAUSE_STEP_SEC = 45.0
+_IO_MAX_PAUSE_STEPS = 12
+
+
+def _read_loadavg_1m() -> float:
+    try:
+        with open('/proc/loadavg', 'r', encoding='utf-8') as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return 0.0
+
+
+def _probe_dir_io_seconds(probe_dir: str, max_entries: int = 12) -> float:
+    """Measure wall-clock time to stat up to `max_entries` entries in an adjacent directory."""
+    t0 = time.monotonic()
+    target = probe_dir
+    try:
+        parent = os.path.dirname(probe_dir.rstrip('/\\'))
+        if parent and os.path.isdir(parent):
+            # Pick a sibling directory not just walked so we don't only hit hot dentry cache
+            with os.scandir(parent) as pit:
+                for p_ent in pit:
+                    if p_ent.is_dir(follow_symlinks=False) and p_ent.path > probe_dir:
+                        target = p_ent.path
+                        break
+        os.stat(target)
+        with os.scandir(target) as it:
+            for idx, entry in enumerate(it):
+                if idx >= max_entries:
+                    break
+                try:
+                    entry.stat(follow_symlinks=False)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return time.monotonic() - t0
+
+
+def _maybe_yield_for_nas_io(
+    probe_dir: str,
+    window_count: int,
+    window_elapsed: float,
+    was_throttled: bool,
+    label: str = 'dirs',
+    stat_ops: int = 0,
+) -> bool:
+    """
+    Automatically pause or throttle directory/stat scanning ONLY when per-operation NAS latency
+    actually spikes (e.g. during Btrfs filesystem defragmentation or RAID data scrubbing),
+    not merely when 25 large directories contain thousands of files at healthy ~3-10ms/stat speed.
+    Emits periodic log lines during pauses so `docker_scanner_loop.py`'s 15m watchdog stays alive.
+    """
+    eff_ops = max(1, int(stat_ops or window_count))
+    ms_per_op = (window_elapsed * 1000.0) / eff_ops
+    load_1m = _read_loadavg_1m()
+
+    is_severe = window_elapsed >= _IO_SEVERE_SEC and (
+        ms_per_op >= _IO_SEVERE_MS_PER_OP
+        or (load_1m >= 10.0 and ms_per_op >= _IO_MODERATE_MS_PER_OP)
+    )
+    if is_severe:
+        print(
+            f"  [IO-THROTTLE] Severe NAS disk I/O contention detected "
+            f"({window_count} {label} / {eff_ops} stats took {window_elapsed:.1f}s = {ms_per_op:.1f}ms/op, load={load_1m:.1f} at {probe_dir}). "
+            f"Pausing scanner for {int(_IO_PAUSE_STEP_SEC)}s to yield IOPS to NAS maintenance & Web UI...",
+            flush=True,
+        )
+        for step in range(1, _IO_MAX_PAUSE_STEPS + 1):
+            time.sleep(_IO_PAUSE_STEP_SEC)
+            probe_dt = _probe_dir_io_seconds(probe_dir)
+            cur_load = _read_loadavg_1m()
+            if probe_dt < 0.35 and cur_load < 12.0:
+                print(
+                    f"  [IO-THROTTLE] NAS disk probe recovered ({probe_dt:.2f}s, load={cur_load:.1f} after {int(step * _IO_PAUSE_STEP_SEC)}s pause) — resuming walk.",
+                    flush=True,
+                )
+                return True
+            if step < _IO_MAX_PAUSE_STEPS:
+                print(
+                    f"  [IO-THROTTLE] NAS disk I/O still saturated (probe={probe_dt:.2f}s, load={cur_load:.1f}, step {step}/{_IO_MAX_PAUSE_STEPS}); "
+                    f"sleeping another {int(_IO_PAUSE_STEP_SEC)}s...",
+                    flush=True,
+                )
+        return True
+
+    is_moderate = window_elapsed >= _IO_MODERATE_SEC and ms_per_op >= _IO_MODERATE_MS_PER_OP
+    if is_moderate:
+        if not was_throttled:
+            print(
+                f"  [IO-THROTTLE] Elevated NAS disk latency ({window_count} {label} / {eff_ops} stats took {window_elapsed:.2f}s = {ms_per_op:.1f}ms/op); throttling walk pace...",
+                flush=True,
+            )
+        time.sleep(1.5)
+        return True
+
+    if was_throttled:
+        print(
+            f"  [IO-THROTTLE] NAS disk I/O latency back to normal ({window_count} {label} / {eff_ops} stats in {window_elapsed:.2f}s = {ms_per_op:.1f}ms/op) — full speed resumed.",
+            flush=True,
+        )
+    return False
 
 
 def _connect_db():
@@ -50,7 +162,15 @@ def process_tobooks_drop_folder():
         print(f"Warning: OrgBooks check failed: {e_tb}", flush=True)
 
 
-def process_periodicals_drop_folder(drop_path_str='/toMags', force_adult=False, epubmeta_config=None, server_url=None, api_token=None):
+def process_periodicals_drop_folder(
+    drop_path_str='/toMags',
+    force_adult=False,
+    epubmeta_config=None,
+    server_url=None,
+    api_token=None,
+    defer_on_ai_budget=True,
+    is_manual=False,
+):
     """
     Priority 2/3 Pre-Stage: Organize incoming periodicals from `/toMags` into `/periodicals`
     (or `/xtoAdult` into `/xAdult` when `force_adult=True`), and immediately sync newly
@@ -63,7 +183,13 @@ def process_periodicals_drop_folder(drop_path_str='/toMags', force_adult=False, 
         from orgperiodicals.organizer import identify_and_organize_periodical
         from orgperiodicals.cli import clean_empty_dirs
 
-        gemini_key = (epubmeta_config or {}).get('gemini_api_key') or os.environ.get('GEMINI_API_KEY')
+        # Automated scanner runs strictly without AI on magazines ($0.00 Gemini spend);
+        # manual UI queue pushes (`is_manual=True`) may still use Gemini cover analysis on demand.
+        gemini_key = (
+            ((epubmeta_config or {}).get('gemini_api_key') or os.environ.get('GEMINI_API_KEY'))
+            if is_manual
+            else None
+        )
         periodicals_dir = Path('/periodicals')
         adult_dir = Path('/xAdult')
 
@@ -74,6 +200,7 @@ def process_periodicals_drop_folder(drop_path_str='/toMags', force_adult=False, 
         if not files:
             return organized_targets
         moved_old_paths = []
+        deferred_budget_cnt = 0
         print(f"\n[OrgPeriodicals] Organizing {len(files)} incoming file(s) from {drop_dir}...", flush=True)
         for fp in files:
             old_abspath = os.path.abspath(str(fp))
@@ -85,7 +212,13 @@ def process_periodicals_drop_folder(drop_path_str='/toMags', force_adult=False, 
                     gemini_key=gemini_key,
                     move_file=True,
                     force_adult=force_adult,
+                    defer_on_ai_budget=defer_on_ai_budget,
+                    is_manual=is_manual,
                 )
+                if res.get('deferred_ai_budget'):
+                    deferred_budget_cnt += 1
+                    print(f"  [OrgPeriodicals] QUEUED (daily $3 AI budget reached, keeping in {drop_dir.name} for tomorrow): {fp.name}", flush=True)
+                    continue
                 status_msg = str(res.get('status_msg') or '')
                 print(f"  [OrgPeriodicals] {status_msg}", flush=True)
                 target_path = res.get('target_path')
@@ -100,6 +233,8 @@ def process_periodicals_drop_folder(drop_path_str='/toMags', force_adult=False, 
             clean_empty_dirs(drop_dir, adult_dir if force_adult else periodicals_dir)
         except Exception:
             pass
+        if deferred_budget_cnt:
+            print(f"[OrgPeriodicals] Left {deferred_budget_cnt} ambiguous file(s) queued in {drop_dir} to process on next daily AI budget cycle.", flush=True)
 
         if organized_targets and server_url and api_token:
             init_local_db()
@@ -318,9 +453,9 @@ def scan_directory(
     if item_type == 'AUDIOBOOK':
         supported_extensions = {'.mp3', '.m4b', '.m4a'}
     elif item_type == 'MAGAZINE':
-        supported_extensions = {'.epub', '.pdf', '.mobi', '.azw3', '.cbr', '.cbz'}
+        supported_extensions = {'.epub', '.pdf', '.mobi', '.azw', '.azw3', '.cbr', '.cbz'}
     else:
-        supported_extensions = {'.epub', '.pdf', '.mobi', '.azw3'}
+        supported_extensions = {'.epub', '.pdf', '.mobi', '.azw', '.azw3'}
 
     print(f"\nScanning: {directory} (Type: {item_type}, Recursive: {recursive})", flush=True)
 
@@ -330,9 +465,9 @@ def scan_directory(
     failed_files = 0
 
     want_enrich = bool(item_type == 'BOOK' and epubmeta_config and epubmeta_config.get('enabled', False))
-    enrich_allowed_exts = {'.epub', '.pdf'}
+    enrich_allowed_exts = {'.epub', '.pdf', '.mobi', '.azw', '.azw3'}
     if epubmeta_config:
-        if epubmeta_config.get('ignore_pdfs', True):
+        if epubmeta_config.get('ignore_pdfs', False):
             enrich_allowed_exts.discard('.pdf')
         if epubmeta_config.get('pdf_only', False):
             enrich_allowed_exts = {'.pdf'}
@@ -383,6 +518,10 @@ def scan_directory(
             if os.path.isdir(path):
                 _inspect_entry(os.path.abspath(path), name)
     else:
+        io_win_start = time.monotonic()
+        io_win_dirs = 0
+        io_win_ops = 0
+        io_was_throttled = False
         for root, dirs, files in os.walk(directory):
             # Prioritize pure book folders ahead of magazine-like subfolders inside /books
             dirs[:] = sorted(
@@ -390,6 +529,8 @@ def scan_directory(
                 key=lambda d: (1 if ('mag' in d.lower() or 'periodical' in d.lower()) else 0, d.lower()),
             )
             dirs_walked_count += 1
+            io_win_dirs += 1
+            io_win_ops += 1
             if dirs_walked_count <= 5 or root.count('/') <= 2 or dirs_walked_count % 100 == 0:
                 print(f"  Walking directory: {root} [dirs_walked={dirs_walked_count}]", flush=True)
             if not recursive:
@@ -401,17 +542,38 @@ def scan_directory(
                 if ext not in supported_extensions:
                     continue
                 filepath = os.path.join(root, file)
+                io_win_ops += 1
                 _inspect_entry(os.path.abspath(filepath), file)
+            if io_win_dirs >= _IO_WINDOW_DIRS:
+                win_dt = time.monotonic() - io_win_start
+                io_was_throttled = _maybe_yield_for_nas_io(
+                    root, io_win_dirs, win_dt, io_was_throttled, label='dirs', stat_ops=io_win_ops
+                )
+                io_win_dirs = 0
+                io_win_ops = 0
+                io_win_start = time.monotonic()
         print(f"  Finished walking {directory} [dirs_walked={dirs_walked_count}] (discovered {total_files} files)", flush=True)
 
     # Compute deleted paths now from remaining cache entries and free 1.48M-entry cache BEFORE EnrichmentSession loads
     norm_dir = os.path.abspath(directory)
     dir_prefix = norm_dir if norm_dir.endswith(os.sep) else norm_dir + os.sep
-    deleted_paths = [
-        cached_path for cached_path in cache.keys()
-        if (cached_path == norm_dir or cached_path.startswith(dir_prefix))
-        and not os.path.exists(cached_path)
-    ]
+    deleted_paths = []
+    del_check_cnt = 0
+    del_win_start = time.monotonic()
+    del_was_throttled = False
+    for cached_path in cache.keys():
+        if not (cached_path == norm_dir or cached_path.startswith(dir_prefix)):
+            continue
+        del_check_cnt += 1
+        if not os.path.exists(cached_path):
+            deleted_paths.append(cached_path)
+        if del_check_cnt >= 50:
+            del_dt = time.monotonic() - del_win_start
+            del_was_throttled = _maybe_yield_for_nas_io(
+                directory, del_check_cnt, del_dt, del_was_throttled, label='deleted-path checks', stat_ops=del_check_cnt
+            )
+            del_check_cnt = 0
+            del_win_start = time.monotonic()
     del cache
     import gc
     gc.collect()
@@ -503,6 +665,7 @@ def scan_directory(
                 print(f"\n--- Processing Chunk {chunk_idx}/{total_chunks} ({len(chunk)} files) ---", flush=True)
 
                 parsed_metadata = {}
+                chunk_timeouts = 0
                 for item in chunk:
                     abspath, modified_at, size, file_name = item
                     file_pool = ThreadPoolExecutor(max_workers=1)
@@ -515,6 +678,7 @@ def scan_directory(
                         else:
                             parsed_metadata[res_path] = (meta, modified_at, size)
                     except FuturesTimeoutError:
+                        chunk_timeouts += 1
                         print(f"  Timeout (20s) extracting metadata for {file_name}; using filename fallback.", flush=True)
                         fallback_meta = {
                             'file_name': file_name,
@@ -534,6 +698,9 @@ def scan_directory(
                         failed_files += 1
                     finally:
                         file_pool.shutdown(wait=False, cancel_futures=True)
+                    if chunk_timeouts >= 2:
+                        _maybe_yield_for_nas_io(directory, 25, _IO_SEVERE_SEC, True, label='timed-out file reads')
+                        chunk_timeouts = 0
 
                 if not parsed_metadata:
                     continue
@@ -642,40 +809,36 @@ if __name__ == '__main__':
         with ScannerLock(lock_file):
             print(f"Connecting to central server: {server_url}")
 
-            # Strictly prioritize scan folders: 1. Books (/books) -> 2. Magazines (/periodicals) -> 3. Adult (/xAdult) -> 4. Audiobooks
+            # Strictly prioritize scan folders: 1. Books (/books) -> 2. Audiobooks (/audiobooks) -> 3. Magazines (/periodicals) -> 4. Adult (/xAdult)
             def _folder_priority_key(f_cfg):
                 p_str = str(f_cfg.get('path') or '').lower()
                 f_type = str(f_cfg.get('type') or 'BOOK').upper()
                 if f_type == 'BOOK' and 'adult' not in p_str:
                     return 0
-                if f_type == 'MAGAZINE' and 'adult' not in p_str and 'xadult' not in p_str:
+                if f_type == 'AUDIOBOOK':
                     return 1
-                if 'adult' in p_str or 'xadult' in p_str:
+                if f_type == 'MAGAZINE' and 'adult' not in p_str and 'xadult' not in p_str:
                     return 2
-                return 3
+                if 'adult' in p_str or 'xadult' in p_str:
+                    return 3
+                return 4
 
             folders_to_scan = sorted(folders_to_scan, key=_folder_priority_key)
             did_tobooks = False
-
-            # Pre-stage all fast drop folders (`/toBooks`, `/toMags`, `/xtoAdult`) up front so daily
-            # newspapers/magazines are organized & synced immediately instead of waiting behind `/books` AI batches.
-            if not args.dir:
-                process_tobooks_drop_folder()
-                did_tobooks = True
-                process_periodicals_drop_folder(
-                    '/toMags', force_adult=False, epubmeta_config=epubmeta_config,
-                    server_url=server_url, api_token=api_token,
-                )
-                process_periodicals_drop_folder(
-                    '/xtoAdult', force_adult=True, epubmeta_config=epubmeta_config,
-                    server_url=server_url, api_token=api_token,
-                )
+            did_audiobooks_api = False
+            did_tomags = False
+            did_xtoadult = False
 
             total_dis = 0
             total_sync = 0
             total_skip = 0
             total_fail = 0
 
+            # Strict sequential processing order:
+            #   1. New Books  (/toBooks -> /books + epubmeta enrichment/queueing)
+            #   2. Audiobooks (/audiobooks + full M4B metadata/cover/chapter TOC sync)
+            #   3. Magazines  (/toMags -> /periodicals)
+            #   4. Adult      (/xtoAdult -> /xAdult)
             for folder in folders_to_scan:
                 path = folder.get('path')
                 item_type = folder.get('type', 'BOOK')
@@ -685,22 +848,23 @@ if __name__ == '__main__':
                 if not path:
                     continue
 
-                # Also re-check corresponding drop folder right before scanning its target library tier
                 if not args.dir:
                     p_low = str(path).lower()
                     if item_type == 'BOOK' and not did_tobooks:
                         process_tobooks_drop_folder()
                         did_tobooks = True
-                    elif item_type == 'MAGAZINE' and 'adult' not in p_low:
+                    elif item_type == 'MAGAZINE' and 'adult' not in p_low and not did_tomags:
                         process_periodicals_drop_folder(
                             '/toMags', force_adult=False, epubmeta_config=epubmeta_config,
                             server_url=server_url, api_token=api_token,
                         )
-                    elif ('adult' in p_low or 'xadult' in p_low):
+                        did_tomags = True
+                    elif ('adult' in p_low or 'xadult' in p_low) and not did_xtoadult:
                         process_periodicals_drop_folder(
                             '/xtoAdult', force_adult=True, epubmeta_config=epubmeta_config,
                             server_url=server_url, api_token=api_token,
                         )
+                        did_xtoadult = True
 
                 if not os.path.exists(path):
                     print(f"Error: Directory path does not exist: {path}. Skipping.")
@@ -721,6 +885,40 @@ if __name__ == '__main__':
                 total_sync += sync
                 total_skip += skip
                 total_fail += fail
+
+                if item_type == 'AUDIOBOOK' and not did_audiobooks_api:
+                    did_audiobooks_api = True
+                    try:
+                        from sync_audiobooks import trigger_audiobook_sync
+                        print(f"\n[Audiobooks] Syncing M4B covers, chapters, and pruning removed folders via {server_url}...", flush=True)
+                        ab_res = trigger_audiobook_sync(server_url, force=args.force)
+                        ab_dis = int(ab_res.get('total_dirs') or 0)
+                        ab_sync = int(ab_res.get('created') or 0) + int(ab_res.get('updated') or 0)
+                        ab_skip = int(ab_res.get('skipped') or 0)
+                        ab_pruned = int(ab_res.get('pruned') or 0)
+                        ab_ch = int(ab_res.get('chapters_indexed') or 0)
+                        print(
+                            f"GLOBAL AUDIOBOOKS SYNC SUMMARY: Discovered: {ab_dis} | Synced: {ab_sync} | "
+                            f"Skipped: {ab_skip} | Pruned: {ab_pruned} | Chapters Indexed: {ab_ch}",
+                            flush=True,
+                        )
+                    except Exception as ab_err:
+                        print(f"Warning: M4B Audiobook API sync failed: {ab_err}", flush=True)
+
+                elif item_type == 'MAGAZINE' and not args.no_enrich:
+                    try:
+                        from orgperiodicals.non_ai_enricher import enrich_periodicals_without_ai
+                        is_adult_scan = ('adult' in str(path).lower() or 'xadult' in str(path).lower())
+                        default_batch = 1000 if is_adult_scan else 1500
+                        per_batch = int((epubmeta_config or {}).get('periodicals_non_ai_batch_size') or default_batch)
+                        enrich_periodicals_without_ai(
+                            directory_prefix=path,
+                            batch_limit=per_batch,
+                            db_path=DB_PATH,
+                            io_throttle_fn=_maybe_yield_for_nas_io,
+                        )
+                    except Exception as per_enr_err:
+                        print(f"Warning: Periodicals Non-AI enrichment pass failed for {path}: {per_enr_err}", flush=True)
 
             print("\n==================================")
             print("GLOBAL SYNC SUMMARY:")

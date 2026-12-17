@@ -264,8 +264,8 @@
 
 {% block content %}
 <header class="dashboard-header" style="margin-bottom:1.25rem;">
-    <div class="logo-section">
-        <h1><i class="fa-solid fa-clone" style="color:#38bdf8;"></i> Enriched Duplicates Manager</h1>
+    <div class="logo-section" id="brand-logo-trigger" style="user-select:none; cursor:pointer;">
+        <h1><i class="fa-solid fa-clone" style="color:{% if vx_unlocked %}#f43f5e; filter:drop-shadow(0 0 6px rgba(244,63,94,0.45)){% else %}#38bdf8{% endif %};"></i> Enriched Duplicates Manager{% if vx_unlocked %}<span style="color:#f43f5e; font-size:0.55em; vertical-align:super; margin-left:3px;">&bull;</span>{% endif %}</h1>
         <span>Same Format &amp; Verified Book Content • Auto-Selects Best Category Dir (Above 3-Letter Dir), Oldest Date &amp; No <code>(#)</code> Suffix</span>
     </div>
 
@@ -274,7 +274,19 @@
             <i class="fa-solid fa-arrows-rotate cyan"></i>
             <span>Rescan Duplicates</span>
         </a>
-        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Conversion & Import Status Dashboard">
+        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Book Catalog Search">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>Catalog Search</span>
+        </a>
+        <a href="{% url 'catalog:duplicates_dashboard' %}" class="stat-badge nav-dashboard-btn nav-active-pill" aria-current="page" title="Enriched Duplicates Manager (Current Page)">
+            <i class="fa-solid fa-clone" style="color:#38bdf8;"></i>
+            <span>Duplicates</span>
+        </a>
+        <a href="{% url 'catalog:unenriched_status' %}" class="stat-badge nav-dashboard-btn" title="Open Unenriched Books Waterfall Breakdown">
+            <i class="fa-solid fa-stairs" style="color:#c084fc;"></i>
+            <span>Unenriched Status</span>
+        </a>
+        <a href="{% url 'catalog:status_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open Conversion &amp; Import Status Dashboard">
             <i class="fa-solid fa-chart-line"></i>
             <span>Status Dashboard</span>
         </a>
@@ -282,16 +294,26 @@
             <i class="fa-solid fa-microchip" style="color:#4ade80;"></i>
             <span>AI Usage</span>
         </a>
-        <a href="{% url 'catalog:dashboard' %}" class="stat-badge nav-dashboard-btn" title="Return to Book Catalog Search">
-            <i class="fa-solid fa-magnifying-glass"></i>
-            <span>Book Catalog</span>
+        <a href="{% url 'catalog:backup_activity_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Open NAS Backup Activity, Snapshots &amp; Run Controls">
+            <i class="fa-solid fa-shield-halved" style="color:#38bdf8;"></i>
+            <span>Backups</span>
         </a>
+        <button type="button" class="stat-badge action-badge" onclick="window.openAppHelpModal();" title="Open Help, CLI, REST API &amp; MCP Server Reference">
+            <i class="fa-solid fa-circle-question" style="color:#f472b6;"></i>
+            <span>Help &amp; CLI/MCP</span>
+        </button>
+        {% if user.is_authenticated %}
+        <a href="{% url 'catalog:logout' %}" class="stat-badge nav-dashboard-btn" title="Sign out ({{ user.username }})">
+            <i class="fa-solid fa-right-from-bracket" style="color:#94a3b8;"></i>
+            <span>Logout</span>
+        </a>
+        {% endif %}
     </div>
 </header>
 
 <!-- Summary Cards -->
 <section class="dup-summary-grid">
-    <a href="?mode=all&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}" class="dup-stat-card {% if dup_data.filter_mode == 'all' %}active-card{% endif %}">
+    <a href="?mode=all&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}&exclude_bm={{ dup_data.exclude_unfinished_bookmarks|yesno:'1,0' }}&all_enr={{ dup_data.require_all_files_enriched|yesno:'1,0' }}" class="dup-stat-card {% if dup_data.filter_mode == 'all' %}active-card{% endif %}">
         <div class="dup-stat-label"><i class="fa-solid fa-layer-group" style="color:#38bdf8;"></i> Enriched Duplicate Groups</div>
         <div class="dup-stat-val" id="stat-total-groups">{{ summary.total_groups|default:0|intcomma }}</div>
         <div class="dup-stat-sub"><strong id="stat-total-redundant">{{ summary.total_redundant_files|default:0|intcomma }}</strong> redundant copies to remove</div>
@@ -305,19 +327,19 @@
         <div class="dup-stat-sub">Quarantined safely to <code>/books_bad/duplicates/</code></div>
     </div>
 
-    <a href="?mode=exact&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}" class="dup-stat-card {% if dup_data.filter_mode == 'exact' %}active-card{% endif %}">
+    <a href="?mode=exact&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}&exclude_bm={{ dup_data.exclude_unfinished_bookmarks|yesno:'1,0' }}&all_enr={{ dup_data.require_all_files_enriched|yesno:'1,0' }}" class="dup-stat-card {% if dup_data.filter_mode == 'exact' %}active-card{% endif %}">
         <div class="dup-stat-label"><i class="fa-solid fa-fingerprint" style="color:#a855f7;"></i> 100% Exact Hash / Size</div>
         <div class="dup-stat-val">{{ summary.exact_match_groups|default:0|intcomma }}</div>
         <div class="dup-stat-sub">Byte-for-byte or SHA-256 identical</div>
     </a>
 
-    <a href="?mode=suffix&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}" class="dup-stat-card {% if dup_data.filter_mode == 'suffix' %}active-card{% endif %}">
+    <a href="?mode=suffix&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}&exclude_bm={{ dup_data.exclude_unfinished_bookmarks|yesno:'1,0' }}&all_enr={{ dup_data.require_all_files_enriched|yesno:'1,0' }}" class="dup-stat-card {% if dup_data.filter_mode == 'suffix' %}active-card{% endif %}">
         <div class="dup-stat-label"><i class="fa-solid fa-copy" style="color:#f59e0b;"></i> Has <code>(#)</code> Splitfiles Suffix</div>
         <div class="dup-stat-val" style="color:#fbbf24;">{{ summary.splitfiles_suffix_groups|default:0|intcomma }}</div>
         <div class="dup-stat-sub">Contains <code>(1)</code>, <code>(2)</code>, etc. duplicate suffix</div>
     </a>
 
-    <a href="?mode=dir_fit&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}" class="dup-stat-card {% if dup_data.filter_mode == 'dir_fit' %}active-card{% endif %}">
+    <a href="?mode=dir_fit&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}&exclude_bm={{ dup_data.exclude_unfinished_bookmarks|yesno:'1,0' }}&all_enr={{ dup_data.require_all_files_enriched|yesno:'1,0' }}" class="dup-stat-card {% if dup_data.filter_mode == 'dir_fit' %}active-card{% endif %}">
         <div class="dup-stat-label"><i class="fa-solid fa-folder-tree" style="color:#22d3ee;"></i> Best Category Winner</div>
         <div class="dup-stat-val">{{ summary.dir_diff_groups|default:0|intcomma }}</div>
         <div class="dup-stat-sub">Copies across different category dirs (above 3-letter dir)</div>
@@ -346,7 +368,7 @@
                     <i class="fa-solid fa-hashtag"></i> Has (#) Suffix ({{ summary.splitfiles_suffix_groups|default:0 }})
                 </a>
                 <a href="?mode=dir_fit&format={{ dup_data.format_filter }}&q={{ dup_data.search_q|urlencode }}&exclude_bm={{ dup_data.exclude_unfinished_bookmarks|yesno:'1,0' }}&all_enr={{ dup_data.require_all_files_enriched|yesno:'1,0' }}" class="dup-pill {% if dup_data.filter_mode == 'dir_fit' %}active{% endif %}">
-                    <i class="fa-solid fa-folder-check"></i> Different Category Dirs ({{ summary.dir_diff_groups|default:0 }})
+                    <i class="fa-solid fa-folder-open"></i> Different Category Dirs ({{ summary.dir_diff_groups|default:0 }})
                 </a>
             </div>
 
@@ -413,7 +435,7 @@
         <div class="dup-group-header">
             <div class="dup-book-meta">
                 <input type="checkbox" class="group-select-cb" data-group-key="{{ grp.group_key }}" checked onchange="updateSelectedGroupsCount();" style="width:17px; height:17px; margin-top:0.35rem; accent-color:#10b981; cursor:pointer; flex-shrink:0;">
-                <img src="{{ grp.cover_url }}" alt="{{ grp.title }}" class="dup-cover-thumb" onerror="this.src='https://via.placeholder.com/58x84/1e293b/94a3b8?text=Book';">
+                <img src="{{ grp.cover_url }}" alt="{{ grp.title }}" class="dup-cover-thumb" onerror="this.onerror=null; this.src='data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2258%22 height=%2284%22 viewBox=%220 0 58 84%22><rect width=%2258%22 height=%2284%22 fill=%22%231e293b%22 rx=%224%22/><text x=%2229%22 y=%2245%22 fill=%22%2394a3b8%22 font-family=%22sans-serif%22 font-size=%2211%22 text-anchor=%22middle%22>Book</text></svg>';">
                 <div style="min-width:0; flex:1;">
                     <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.45rem; margin-bottom:0.25rem;">
                         <span style="background:rgba(99,102,241,0.25); border:1px solid rgba(129,140,248,0.55); color:#c7d2fe; font-size:0.7rem; font-weight:800; padding:0.15rem 0.5rem; border-radius:6px;">{{ grp.file_format }}</span>
@@ -769,39 +791,46 @@ function openDuplicatePeekModal(fileId, fileName) {
     bodyEl.innerHTML = '<div style="padding:1.5rem; text-align:center;"><i class="fa-solid fa-spinner fa-spin"></i> Extracting pages &amp; cover images...</div>';
     modal.style.display = 'flex';
 
+    const escDupHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     fetch(`${BASE_PREFIX}/api/book-preview/?file_id=${encodeURIComponent(fileId)}`)
         .then(r => r.json())
         .then(data => {
             if (!data || !data.ok) {
-                bodyEl.innerHTML = `<div style="color:#fb7185;">${(data && data.error) || 'Preview unavailable.'}</div>`;
+                bodyEl.innerHTML = `<div style="color:#fb7185;">${escDupHtml((data && data.error) || 'Preview unavailable.')}</div>`;
                 return;
             }
+            const isbnsHtml = (data.detected_isbns && data.detected_isbns.length)
+                ? ' • Detected ISBNs: <code>' + escDupHtml(data.detected_isbns.join(', ')) + '</code>'
+                : '';
             let html = `<div style="margin-bottom:0.75rem; font-size:0.8rem; color:#94a3b8;">
-                <strong>${data.file_ext}</strong> • ${data.file_size_mb} MB • ${data.total_sections || 0} sections/pages
-                ${data.detected_isbns && data.detected_isbns.length ? ' • Detected ISBNs: <code>' + data.detected_isbns.join(', ') + '</code>' : ''}
+                <strong>${escDupHtml(data.file_ext)}</strong> • ${escDupHtml(data.file_size_mb)} MB • ${Number(data.total_sections || 0)} sections/pages${isbnsHtml}
             </div>`;
             if (data.images && data.images.length) {
                 html += '<div style="display:flex; gap:0.75rem; overflow-x:auto; padding-bottom:0.75rem; margin-bottom:0.85rem;">';
                 data.images.forEach(img => {
-                    html += `<div style="flex-shrink:0; text-align:center; background:rgba(30,41,59,0.7); padding:0.4rem; border-radius:8px;">
-                        <img src="${img.data_uri}" style="height:170px; border-radius:6px; object-fit:contain;">
-                        <div style="font-size:0.7rem; color:#94a3b8; margin-top:0.25rem;">${img.label || ''}</div>
-                    </div>`;
+                    const srcUri = String(img.data_uri || '');
+                    const safeSrc = (srcUri.startsWith('data:image/') || srcUri.startsWith('/')) ? escDupHtml(srcUri) : '';
+                    if (safeSrc) {
+                        html += `<div style="flex-shrink:0; text-align:center; background:rgba(30,41,59,0.7); padding:0.4rem; border-radius:8px;">
+                            <img src="${safeSrc}" style="height:170px; border-radius:6px; object-fit:contain;">
+                            <div style="font-size:0.7rem; color:#94a3b8; margin-top:0.25rem;">${escDupHtml(img.label || '')}</div>
+                        </div>`;
+                    }
                 });
                 html += '</div>';
             }
             if (data.pages && data.pages.length) {
                 data.pages.slice(0, 4).forEach(p => {
                     html += `<div style="margin-bottom:0.65rem; background:rgba(2,6,23,0.6); border:1px solid rgba(255,255,255,0.07); border-radius:8px; padding:0.65rem 0.85rem;">
-                        <div style="font-size:0.73rem; font-weight:700; color:#38bdf8; margin-bottom:0.3rem;">${p.label || 'Section'}</div>
-                        <div style="white-space:pre-wrap; font-size:0.79rem; max-height:150px; overflow-y:auto;">${(p.text || '').replace(/</g, '&lt;')}</div>
+                        <div style="font-size:0.73rem; font-weight:700; color:#38bdf8; margin-bottom:0.3rem;">${escDupHtml(p.label || 'Section')}</div>
+                        <div style="white-space:pre-wrap; font-size:0.79rem; max-height:150px; overflow-y:auto;">${escDupHtml(p.text || '')}</div>
                     </div>`;
                 });
             }
             bodyEl.innerHTML = html;
         })
         .catch(err => {
-            bodyEl.innerHTML = `<div style="color:#fb7185;">Error loading preview: ${err.message}</div>`;
+            bodyEl.innerHTML = `<div style="color:#fb7185;">Error loading preview: ${escDupHtml(err && err.message ? err.message : 'failed')}</div>`;
         });
 }
 </script>

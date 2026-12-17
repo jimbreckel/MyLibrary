@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Tuple, Optional
 from pydantic import BaseModel, Field
@@ -11,6 +12,10 @@ try:
     HAS_GENAI = True
 except ImportError:
     HAS_GENAI = False
+
+
+class PeriodicalAIBudgetDeferred(Exception):
+    """Raised when automated periodical Gemini cover analysis is deferred due to daily AI cap or suspension."""
 
 
 class PeriodicalMetadata(BaseModel):
@@ -33,8 +38,7 @@ def get_image_mime_type(data: bytes) -> str:
     return 'image/png'
 
 
-def _is_ai_suspended_for_periodicals(is_manual: bool = False) -> bool:
-    """Check global ai_suspended flag in config.json (zero restart required)."""
+def _load_live_epubmeta_cfg() -> dict:
     for cfg_p in (
         Path("/config/config.json"),
         Path("/app/nas_scanner/config.json"),
@@ -44,20 +48,65 @@ def _is_ai_suspended_for_periodicals(is_manual: bool = False) -> bool:
         try:
             if cfg_p.exists():
                 d = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore")) or {}
-                ep = d.get("epubmeta") or {}
-                if bool(ep.get("ai_suspended", False)):
-                    mode = str(ep.get("ai_suspend_mode") or "all").strip().lower()
-                    if mode == "auto_only":
-                        return not is_manual
-                    return True
-                return False
+                return d.get("epubmeta") or {}
         except Exception:
             continue
+    return {}
+
+
+def _is_ai_suspended_for_periodicals(is_manual: bool = False) -> bool:
+    """Check global ai_suspended flag in config.json (zero restart required)."""
+    ep = _load_live_epubmeta_cfg()
+    if bool(ep.get("ai_suspended", False)):
+        mode = str(ep.get("ai_suspend_mode") or "all").strip().lower()
+        if mode == "auto_only":
+            return not is_manual
+        return True
     return False
 
 
-def _record_periodical_ai_usage(response, model_used: str) -> None:
-    """Best-effort log of periodical cover Gemini tokens/cost into BookDB ai_usage_daily."""
+def _is_auto_budget_exhausted_for_periodicals(is_manual: bool = False) -> bool:
+    """Enforce max_daily_cost_usd on automated periodical cover calls (manual calls are exempt)."""
+    if is_manual:
+        return False
+    ep = _load_live_epubmeta_cfg()
+    bypass_raw = str(ep.get("daily_cost_bypass_until") or "").strip()
+    if bypass_raw:
+        try:
+            b_dt = datetime.fromisoformat(bypass_raw.replace("Z", "+00:00"))
+            if b_dt.tzinfo is None:
+                b_dt = b_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) < b_dt.astimezone(timezone.utc):
+                return False
+        except Exception:
+            pass
+    if bool(ep.get("daily_cost_bypass_until_full_conversion", False)):
+        return False
+    raw_cap = ep.get("max_daily_cost_usd")
+    if raw_cap is None:
+        return False
+    max_cap = float(raw_cap)
+    if max_cap <= 0.0:
+        return True
+    try:
+        try:
+            from epubmeta.state import StateTracker
+        except ImportError:
+            from nas_scanner.epubmeta.state import StateTracker
+        tracker = StateTracker(Path("/app/scanner_state.db"))
+        usage = tracker.get_daily_ai_usage()
+        auto_spent = float(
+            usage.get("auto_cost_usd")
+            if "auto_cost_usd" in usage
+            else max(0.0, float(usage.get("estimated_cost_usd") or 0.0) - float(usage.get("manual_cost_usd") or 0.0))
+        )
+        return (auto_spent + 0.001) >= max_cap
+    except Exception:
+        return False
+
+
+def _record_periodical_ai_usage(response, model_used: str, is_manual: bool = False) -> None:
+    """Best-effort log of periodical cover Gemini tokens/cost into BookDB ai_usage_daily & ai_usage_events."""
     try:
         usage = getattr(response, "usage_metadata", None)
         in_tok = int((getattr(usage, "prompt_token_count", None) if usage else None) or 600)
@@ -72,7 +121,32 @@ def _record_periodical_ai_usage(response, model_used: str) -> None:
         except ImportError:
             from nas_scanner.epubmeta.state import StateTracker
         tracker = StateTracker(Path("/app/scanner_state.db"))
-        tracker.record_ai_usage(input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost)
+        try:
+            tracker.record_ai_usage(input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost, is_manual=is_manual)
+        except TypeError:
+            tracker.record_ai_usage(input_tokens=in_tok, output_tokens=out_tok, cost_usd=cost)
+        try:
+            with tracker._get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO ai_usage_events (
+                        source, trigger_type, model, input_tokens, output_tokens,
+                        estimated_cost_usd, status, detail
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "orgperiodicals_cover",
+                        "manual" if is_manual else "auto",
+                        str(model_used or ""),
+                        in_tok,
+                        out_tok,
+                        float(cost),
+                        "ok",
+                        "periodical cover analysis",
+                    ),
+                )
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -82,21 +156,28 @@ def analyze_cover(
     api_key: str,
     model_name: str = "gemini-3.5-flash-lite",
     is_manual: bool = False,
+    raise_on_budget: bool = False,
 ) -> Tuple[Optional[str], Optional[int]]:
     """
     Calls the Gemini Multimodal API to analyze the cover image.
-    Respects global AI suspension and automatically falls back across candidate models
-    (`gemini-3.5-flash-lite` -> `gemini-3.5-flash`) on 429 rate limits or 404 model name changes.
-
-    Returns:
-        Tuple[title, year]
+    Respects global AI suspension and automated daily USD budget cap (manual calls are exempt).
     """
     if not HAS_GENAI:
         print("Warning: 'google-genai' library is not installed. Gemini cover analysis skipped.")
         return None, None
 
     if _is_ai_suspended_for_periodicals(is_manual=is_manual):
-        print("Gemini AI is currently suspended; skipping periodical cover analysis.")
+        msg = "Gemini AI is currently suspended; deferring periodical cover analysis."
+        if raise_on_budget and not is_manual:
+            raise PeriodicalAIBudgetDeferred(msg)
+        print(msg)
+        return None, None
+
+    if _is_auto_budget_exhausted_for_periodicals(is_manual=is_manual):
+        msg = "Daily automated Gemini AI budget cap reached; leaving periodical queued for next day."
+        if raise_on_budget and not is_manual:
+            raise PeriodicalAIBudgetDeferred(msg)
+        print(msg)
         return None, None
 
     client = genai.Client(api_key=api_key)
@@ -120,7 +201,7 @@ def analyze_cover(
                     temperature=0.1,
                 ),
             )
-            _record_periodical_ai_usage(response, cur_model)
+            _record_periodical_ai_usage(response, cur_model, is_manual=is_manual)
 
             if not response.text:
                 continue

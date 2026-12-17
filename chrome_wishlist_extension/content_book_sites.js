@@ -11,11 +11,32 @@
 
   let currentSettings = {
     mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary',
-    annasBaseUrl: 'https://annas-archive.pk',
+    annasBaseUrl: '',
     zlibBaseUrl: 'https://singlelogin.re',
     showZlibButton: false,
     customSites: []
   };
+
+  function normalizeAnnasUrl(raw) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) {
+      return `https://${s}`;
+    }
+    return s;
+  }
+
+  function isCurrentPageConfiguredAnnasHost() {
+    const clean = normalizeAnnasUrl(currentSettings.annasBaseUrl);
+    if (!clean) return false;
+    try {
+      const wantHost = new URL(clean).hostname.toLowerCase().replace(/^www\./, '');
+      const curHost = String(window.location.hostname || '').toLowerCase().replace(/^www\./, '');
+      return Boolean(wantHost && curHost && (curHost === wantHost || curHost.endsWith(`.${wantHost}`)));
+    } catch (_) {
+      return false;
+    }
+  }
 
   let currentBookState = null;
   let dismissedKeys = new Set();
@@ -166,7 +187,7 @@
         chrome.storage.sync.get(
           {
             mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary',
-            annasBaseUrl: 'https://annas-archive.pk',
+            annasArchiveUrl: '',
             zlibBaseUrl: 'https://singlelogin.re',
             showZlibButton: false,
             customSites: []
@@ -180,7 +201,7 @@
             const safeSync = syncItems || {};
             currentSettings = {
               mylibraryBaseUrl: String(safeSync.mylibraryBaseUrl || 'http://192.168.1.43:8080/mylibrary').replace(/\/+$/, ''),
-              annasBaseUrl: String(safeSync.annasBaseUrl || 'https://annas-archive.pk').replace(/\/+$/, ''),
+              annasBaseUrl: normalizeAnnasUrl(safeSync.annasArchiveUrl),
               zlibBaseUrl: String(safeSync.zlibBaseUrl || 'https://singlelogin.re').replace(/\/+$/, ''),
               showZlibButton: Boolean(safeSync.showZlibButton),
               customSites: Array.isArray(safeSync.customSites) ? safeSync.customSites : []
@@ -310,13 +331,16 @@
       ? `${currentSettings.mylibraryBaseUrl}/?q=${encodeURIComponent('author:"' + firstAuthor + '"')}`
       : '';
 
-    const annasIsbnUrl = isbnForAnnas
+    const hasAnnas = Boolean(currentSettings.annasBaseUrl);
+    const annasIsbnUrl = hasAnnas && isbnForAnnas
       ? `${currentSettings.annasBaseUrl}/search?index=&page=1&q=${encodeURIComponent(isbnForAnnas)}`
       : '';
-    const annasTitleUrl = titleForAnnas
-      ? `${currentSettings.annasBaseUrl}/search?index=&page=1&q=${encodeURIComponent(titleForAnnas)}`
-      : `${currentSettings.annasBaseUrl}/`;
-    const annasAuthorUrl = authorForAnnas
+    const annasTitleUrl = hasAnnas
+      ? (titleForAnnas
+        ? `${currentSettings.annasBaseUrl}/search?index=&page=1&q=${encodeURIComponent(titleForAnnas)}`
+        : `${currentSettings.annasBaseUrl}/`)
+      : '';
+    const annasAuthorUrl = hasAnnas && authorForAnnas
       ? `${currentSettings.annasBaseUrl}/search?index=&page=1&q=${encodeURIComponent(authorForAnnas)}`
       : '';
     const zlibUrl = isbnForAnnas
@@ -404,32 +428,34 @@
       }
     }
 
-    // 2. Action Buttons from the User's Tampermonkey Scripts + Live Anna's Archive Checker
+    // 2. Action Buttons + Optional Anna's Archive Live Checker (hidden when Anna's Archive URL parameter is blank)
     let annasLiveHtml = '';
-    if (annas) {
-      if (annas.checking) {
-        annasLiveHtml = `<span class="mylib-bp-btn mylib-bp-btn-checking">⏳ Checking Anna's Archive...</span>`;
-      } else if (annas.ok && annas.found) {
-        const fmtStr = (annas.formats && annas.formats.length) ? ` (${annas.formats.join('/')})` : '';
-        const topHref = (annas.topMatch && annas.topMatch.url) ? annas.topMatch.url : (annas.searchUrl || annasIsbnUrl || annasTitleUrl);
+    if (hasAnnas) {
+      if (annas) {
+        if (annas.checking) {
+          annasLiveHtml = `<span class="mylib-bp-btn mylib-bp-btn-checking">⏳ Checking Anna's Archive...</span>`;
+        } else if (annas.ok && annas.found) {
+          const fmtStr = (annas.formats && annas.formats.length) ? ` (${annas.formats.join('/')})` : '';
+          const topHref = (annas.topMatch && annas.topMatch.url) ? annas.topMatch.url : (annas.searchUrl || annasIsbnUrl || annasTitleUrl);
+          annasLiveHtml = `
+            <a href="${escapeHtml(topHref)}" target="_blank" rel="noopener" class="mylib-bp-btn mylib-bp-btn-annas-hit" title="Found on Anna's Archive via ${escapeHtml(annas.matchedBy || 'ISBN/Title')}">
+              ✅ Anna's: ${annas.count} match${annas.count === 1 ? '' : 'es'}${escapeHtml(fmtStr)} ⬇
+            </a>
+          `;
+        } else if (annas.ok && !annas.found) {
+          annasLiveHtml = `
+            <span class="mylib-bp-btn mylib-bp-btn-annas-miss" title="0 automatic matches on Anna's Archive">
+              Anna's: 0 matches
+            </span>
+          `;
+        }
+      } else {
         annasLiveHtml = `
-          <a href="${escapeHtml(topHref)}" target="_blank" rel="noopener" class="mylib-bp-btn mylib-bp-btn-annas-hit" title="Found on Anna's Archive via ${escapeHtml(annas.matchedBy || 'ISBN/Title')}">
-            ✅ Anna's: ${annas.count} match${annas.count === 1 ? '' : 'es'}${escapeHtml(fmtStr)} ⬇
-          </a>
-        `;
-      } else if (annas.ok && !annas.found) {
-        annasLiveHtml = `
-          <span class="mylib-bp-btn mylib-bp-btn-annas-miss" title="0 automatic matches on Anna's Archive">
-            Anna's: 0 matches
-          </span>
+          <button type="button" class="mylib-bp-btn mylib-bp-btn-annas-check" id="mylib-bp-btn-check-annas" title="Check Anna's Archive in background by ISBN and Title">
+            🔍 Check Anna's Live
+          </button>
         `;
       }
-    } else {
-      annasLiveHtml = `
-        <button type="button" class="mylib-bp-btn mylib-bp-btn-annas-check" id="mylib-bp-btn-check-annas" title="Check Anna's Archive in background by ISBN and Title">
-          🔍 Check Anna's Live
-        </button>
-      `;
     }
 
     const isbnBtnText = isbnForAnnas
@@ -440,16 +466,8 @@
       ? (firstAuthor.length > 24 ? `${firstAuthor.slice(0, 22)}…` : firstAuthor)
       : 'Author';
 
-    container.innerHTML = `
-      <div class="mylib-bp-header">
-        <span class="mylib-bp-site-tag">📚 MyLibrary · ${escapeHtml(book.siteName)}</span>
-        ${authorForAnnas ? `<span class="mylib-bp-meta-pill" title="Detected Author(s)">👤 ${escapeHtml(authorForAnnas)}</span>` : ''}
-        ${book.pub_year ? `<span class="mylib-bp-meta-pill">📅 ${escapeHtml(book.pub_year)}</span>` : ''}
-        ${book.edition ? `<span class="mylib-bp-meta-pill">${escapeHtml(book.edition)}</span>` : ''}
-      </div>
-      ${libStatusHtml}
-      ${detailsHtml}
-      <div class="mylib-bp-buttons-row">
+    const annasButtonsHtml = hasAnnas
+      ? `
         <button type="button" class="mylib-bp-btn mylib-bp-btn-annas-isbn" id="mylib-bp-open-isbn" title="${isbnForAnnas ? `Open ${escapeHtml(annasIsbnUrl)}` : 'No ISBN-13 found on this page'}">
           ${escapeHtml(isbnBtnText)}
         </button>
@@ -459,18 +477,34 @@
         <button type="button" class="mylib-bp-btn mylib-bp-btn-annas-author" id="mylib-bp-open-author" title="${authorForAnnas ? `Search Author (${escapeHtml(authorForAnnas)}) on ${escapeHtml(currentSettings.annasBaseUrl)}` : 'No Author found on this page'}">
           👤 Search Author in Anna's (${escapeHtml(shortAuthorLabel)})
         </button>
-        ${mylibAuthorUrl ? `
-          <button type="button" class="mylib-bp-btn mylib-bp-btn-mylib-author" id="mylib-bp-open-author-mylib" title="Search Author (${escapeHtml(firstAuthor)}) in MyLibrary">
-            📚 Author in MyLibrary (${escapeHtml(shortAuthorLabel)})
-          </button>
-        ` : ''}
-        ${annasLiveHtml}
-        ${currentSettings.showZlibButton ? `
-          <button type="button" class="mylib-bp-btn mylib-bp-btn-zlib" id="mylib-bp-open-zlib" title="Open in Z-Library (${escapeHtml(zlibUrl)})">
-            Open in Z-Library
-          </button>
-        ` : ''}
+      `
+      : '';
+    const mylibAuthorBtnHtml = mylibAuthorUrl
+      ? `
+        <button type="button" class="mylib-bp-btn mylib-bp-btn-mylib-author" id="mylib-bp-open-author-mylib" title="Search Author (${escapeHtml(firstAuthor)}) in MyLibrary">
+          📚 Author in MyLibrary (${escapeHtml(shortAuthorLabel)})
+        </button>
+      `
+      : '';
+    const zlibBtnHtml = currentSettings.showZlibButton
+      ? `
+        <button type="button" class="mylib-bp-btn mylib-bp-btn-zlib" id="mylib-bp-open-zlib" title="Open in Z-Library (${escapeHtml(zlibUrl)})">
+          Open in Z-Library
+        </button>
+      `
+      : '';
+    const buttonsRowInner = `${annasButtonsHtml}${mylibAuthorBtnHtml}${annasLiveHtml}${zlibBtnHtml}`.trim();
+
+    container.innerHTML = `
+      <div class="mylib-bp-header">
+        <span class="mylib-bp-site-tag">📚 MyLibrary · ${escapeHtml(book.siteName)}</span>
+        ${authorForAnnas ? `<span class="mylib-bp-meta-pill" title="Detected Author(s)">👤 ${escapeHtml(authorForAnnas)}</span>` : ''}
+        ${book.pub_year ? `<span class="mylib-bp-meta-pill">📅 ${escapeHtml(book.pub_year)}</span>` : ''}
+        ${book.edition ? `<span class="mylib-bp-meta-pill">${escapeHtml(book.edition)}</span>` : ''}
       </div>
+      ${libStatusHtml}
+      ${detailsHtml}
+      ${buttonsRowInner ? `<div class="mylib-bp-buttons-row">${buttonsRowInner}</div>` : ''}
     `;
 
     // Wire button click handlers (matching the user's Tampermonkey scripts)
@@ -582,7 +616,7 @@
         return;
       }
       if (resp.mylibraryBaseUrl) currentSettings.mylibraryBaseUrl = resp.mylibraryBaseUrl;
-      if (resp.annasBaseUrl) currentSettings.annasBaseUrl = resp.annasBaseUrl;
+      if (typeof resp.annasBaseUrl === 'string') currentSettings.annasBaseUrl = normalizeAnnasUrl(resp.annasBaseUrl);
       if (Array.isArray(resp.enrichedBooks) && resp.enrichedBooks[0]) {
         const eb = resp.enrichedBooks[0];
         if (!book.title && eb.title) book.title = eb.title;
@@ -596,6 +630,7 @@
   }
 
   function checkBookOnAnnasLive(book) {
+    if (!currentSettings.annasBaseUrl) return;
     book.annasResult = { checking: true };
     renderBookPageWidget(book);
 
@@ -626,17 +661,18 @@
 
     const lib = card.libResult;
     const annasBase = currentSettings.annasBaseUrl;
+    const hasAnnas = Boolean(annasBase);
     const mylibBase = currentSettings.mylibraryBaseUrl;
     const searchQ = (lib && lib.search_query) || card.isbnDigits || card.title;
     const mylibUrl = `${mylibBase}/?q=${encodeURIComponent(searchQ)}`;
     const isbnQuery = card.isbnRaw || card.isbnDigits || '';
     const annasQuery = isbnQuery || card.title;
-    const annasUrl = `${annasBase}/search?q=${encodeURIComponent(annasQuery)}`;
-    const annasTitleUrl = (isbnQuery && card.title)
+    const annasUrl = hasAnnas ? `${annasBase}/search?q=${encodeURIComponent(annasQuery)}` : '';
+    const annasTitleUrl = (hasAnnas && isbnQuery && card.title)
       ? `${annasBase}/search?q=${encodeURIComponent(card.title)}`
       : '';
     const firstAuthor = card.author ? card.author.split(/\s*(?:,|;|&|\band\b)\s*/i)[0].trim() : '';
-    const annasAuthorUrl = firstAuthor ? `${annasBase}/search?q=${encodeURIComponent(firstAuthor)}` : '';
+    const annasAuthorUrl = (hasAnnas && firstAuthor) ? `${annasBase}/search?q=${encodeURIComponent(firstAuthor)}` : '';
     const mylibAuthorUrl = firstAuthor ? `${mylibBase}/?q=${encodeURIComponent('author:"' + firstAuthor + '"')}` : '';
 
     let statusHtml = `<span style="color:#94a3b8; font-weight:600;">⏳ Checking MyLibrary...</span>`;
@@ -665,14 +701,18 @@
     }
 
     const annasBtnLabel = isbnQuery ? `🔍 Anna's (${escapeHtml(isbnQuery)}) ↗` : `🔍 Anna's ↗`;
-    const annasBtnHtml = `<button type="button" data-open-url="${escapeHtml(annasUrl)}" title="Search ${escapeHtml(annasQuery)} on Anna's Archive" style="cursor:pointer; border:1px solid rgba(56,189,248,0.45); background:rgba(56,189,248,0.18); color:#7dd3fc; border-radius:4px; padding:2px 6px; font-size:10.5px; font-weight:700;">${annasBtnLabel}</button>`;
+    const annasBtnHtml = hasAnnas
+      ? `<button type="button" data-open-url="${escapeHtml(annasUrl)}" title="Search ${escapeHtml(annasQuery)} on Anna's Archive" style="cursor:pointer; border:1px solid rgba(56,189,248,0.45); background:rgba(56,189,248,0.18); color:#7dd3fc; border-radius:4px; padding:2px 6px; font-size:10.5px; font-weight:700;">${annasBtnLabel}</button>`
+      : '';
     const annasTitleBtnHtml = annasTitleUrl
       ? `<button type="button" data-open-url="${escapeHtml(annasTitleUrl)}" title="Search Title (${escapeHtml(card.title)}) on Anna's Archive" style="cursor:pointer; border:1px solid rgba(56,189,248,0.35); background:rgba(14,165,233,0.14); color:#bae6fd; border-radius:4px; padding:2px 6px; font-size:10.5px; font-weight:700;">📖 Title in Anna's ↗</button>`
       : '';
     const shortAuthor = firstAuthor ? (firstAuthor.length > 18 ? firstAuthor.slice(0, 16) + '…' : firstAuthor) : '';
     const authorBtnHtml = firstAuthor
-      ? `<button type="button" data-open-url="${escapeHtml(annasAuthorUrl)}" title="Search Author (${escapeHtml(firstAuthor)}) on Anna's Archive" style="cursor:pointer; border:1px solid rgba(192,132,252,0.45); background:rgba(168,85,247,0.18); color:#d8b4fe; border-radius:4px; padding:2px 6px; font-size:10.5px; font-weight:700;">👤 ${escapeHtml(shortAuthor)} (Anna's) ↗</button>` +
-      `<button type="button" data-open-url="${escapeHtml(mylibAuthorUrl)}" title="Search Author (${escapeHtml(firstAuthor)}) in MyLibrary" style="cursor:pointer; border:1px solid rgba(129,140,248,0.45); background:rgba(99,102,241,0.18); color:#c7d2fe; border-radius:4px; padding:2px 6px; font-size:10.5px; font-weight:700;">📚 ${escapeHtml(shortAuthor)} (MyLib) ↗</button>`
+      ? (annasAuthorUrl
+        ? `<button type="button" data-open-url="${escapeHtml(annasAuthorUrl)}" title="Search Author (${escapeHtml(firstAuthor)}) on Anna's Archive" style="cursor:pointer; border:1px solid rgba(192,132,252,0.45); background:rgba(168,85,247,0.18); color:#d8b4fe; border-radius:4px; padding:2px 6px; font-size:10.5px; font-weight:700;">👤 ${escapeHtml(shortAuthor)} (Anna's) ↗</button>`
+        : '') +
+        `<button type="button" data-open-url="${escapeHtml(mylibAuthorUrl)}" title="Search Author (${escapeHtml(firstAuthor)}) in MyLibrary" style="cursor:pointer; border:1px solid rgba(129,140,248,0.45); background:rgba(99,102,241,0.18); color:#c7d2fe; border-radius:4px; padding:2px 6px; font-size:10.5px; font-weight:700;">📚 ${escapeHtml(shortAuthor)} (MyLib) ↗</button>`
       : '';
 
     const badgeBoxClass = 'mylib-search-card-bar';
@@ -781,7 +821,7 @@
             return;
           }
           if (resp.mylibraryBaseUrl) currentSettings.mylibraryBaseUrl = resp.mylibraryBaseUrl;
-          if (resp.annasBaseUrl) currentSettings.annasBaseUrl = resp.annasBaseUrl;
+          if (typeof resp.annasBaseUrl === 'string') currentSettings.annasBaseUrl = normalizeAnnasUrl(resp.annasBaseUrl);
 
           resp.data.results.forEach((r, idx) => {
             const cardEntry = searchCardStateMap.get(String(r.key));
@@ -1048,6 +1088,9 @@
       teardownInvalidatedContext();
       return;
     }
+    if (isCurrentPageConfiguredAnnasHost()) {
+      return;
+    }
     if (!window.MyLibSiteAdapters) return;
     const url = new URL(window.location.href);
 
@@ -1114,6 +1157,7 @@
               } else {
                 tryMountBookPage();
               }
+              searchCardStateMap.forEach((card) => renderSearchCardBadge(card));
             });
           }
         });

@@ -1,25 +1,50 @@
 const DEFAULT_SETTINGS = {
   mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary',
-  annasBaseUrl: 'https://annas-archive.pk',
+  annasArchiveUrl: '',
   zlibBaseUrl: 'https://singlelogin.re',
   showZlibButton: false,
   customSites: []
 };
 
-function updatePresetHighlight(annasUrl) {
-  const clean = String(annasUrl || '').trim().replace(/\/+$/, '').toLowerCase();
-  document.querySelectorAll('#annas-presets .preset-chip').forEach((chip) => {
-    const chipUrl = String(chip.getAttribute('data-url') || '').toLowerCase();
-    chip.classList.toggle('active', chipUrl === clean);
-  });
+function normalizeAnnasUrl(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s)) {
+    return `https://${s}`;
+  }
+  return s;
+}
+
+function updateAnnasUiVisibility(annasUrl) {
+  const clean = normalizeAnnasUrl(annasUrl);
+  const headingEl = document.getElementById('popup-heading');
+  if (headingEl) {
+    headingEl.textContent = clean ? "📚 MyLibrary + Anna's Archive" : '📚 MyLibrary Companion';
+  }
+  const clearBtn = document.getElementById('btn-clear-annas');
+  if (clearBtn) {
+    clearBtn.style.display = clean ? '' : 'none';
+  }
   const quickAnnas = document.getElementById('quick-annas-link');
-  if (quickAnnas && clean) {
-    quickAnnas.href = `${clean}/`;
-    quickAnnas.textContent = `↗ Open Anna's Archive (${clean.replace(/^https?:\/\//, '')})`;
+  if (quickAnnas) {
+    if (clean) {
+      quickAnnas.style.display = '';
+      quickAnnas.href = `${clean}/`;
+      quickAnnas.textContent = `↗ Open Anna's Archive (${clean.replace(/^https?:\/\//i, '')})`;
+    } else {
+      quickAnnas.style.display = 'none';
+      quickAnnas.removeAttribute('href');
+    }
   }
   const badgeAnnas = document.getElementById('badge-annas-site');
-  if (badgeAnnas && clean) {
-    badgeAnnas.href = `${clean}/`;
+  if (badgeAnnas) {
+    if (clean) {
+      badgeAnnas.style.display = 'inline-flex';
+      badgeAnnas.href = `${clean}/`;
+    } else {
+      badgeAnnas.style.display = 'none';
+      badgeAnnas.removeAttribute('href');
+    }
   }
 }
 
@@ -68,18 +93,23 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function saveAllSettings(customStatusMsg) {
     const mylibraryBaseUrl = libInput.value.trim().replace(/\/+$/, '');
-    const annasBaseUrl = annasInput.value.trim().replace(/\/+$/, '');
+    const annasArchiveUrl = normalizeAnnasUrl(annasInput.value);
+    annasInput.value = annasArchiveUrl;
     const zlibBaseUrl = zlibInput.value.trim().replace(/\/+$/, '');
     const showZlibButton = Boolean(showZlibCheckbox.checked);
 
     chrome.storage.sync.set(
-      { mylibraryBaseUrl, annasBaseUrl, zlibBaseUrl, showZlibButton },
+      { mylibraryBaseUrl, annasArchiveUrl, annasBaseUrl: annasArchiveUrl, zlibBaseUrl, showZlibButton },
       () => {
-        updatePresetHighlight(annasBaseUrl);
+        updateAnnasUiVisibility(annasArchiveUrl);
         if (quickMylib && mylibraryBaseUrl) {
           quickMylib.href = `${mylibraryBaseUrl}/`;
         }
-        statusEl.textContent = customStatusMsg || `✅ Saved! Anna's Archive set to ${annasBaseUrl}`;
+        statusEl.textContent =
+          customStatusMsg ||
+          (annasArchiveUrl
+            ? `✅ Saved! Anna's Archive set to ${annasArchiveUrl}`
+            : "✅ Saved! Anna's Archive URL is blank (all Anna's Archive features hidden).");
         statusEl.style.color = '#4ade80';
       }
     );
@@ -87,11 +117,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
   chrome.storage.sync.get(DEFAULT_SETTINGS, (items) => {
     libInput.value = items.mylibraryBaseUrl || DEFAULT_SETTINGS.mylibraryBaseUrl;
-    annasInput.value = items.annasBaseUrl || DEFAULT_SETTINGS.annasBaseUrl;
+    annasInput.value = normalizeAnnasUrl(items.annasArchiveUrl);
     zlibInput.value = items.zlibBaseUrl || DEFAULT_SETTINGS.zlibBaseUrl;
     showZlibCheckbox.checked = Boolean(items.showZlibButton);
     zlibWrap.style.display = showZlibCheckbox.checked ? 'block' : 'none';
-    updatePresetHighlight(annasInput.value);
+    updateAnnasUiVisibility(annasInput.value);
+    if (statusEl) {
+      statusEl.textContent = annasInput.value
+        ? `Ready. Automatically checks MyLibrary & adds Anna's Archive buttons (${annasInput.value}).`
+        : "Ready. Automatically checks MyLibrary on book pages and wishlists. (Anna's Archive hidden)";
+    }
     renderCustomSitesList(items.customSites || []);
   });
 
@@ -119,19 +154,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // One-click Anna's Archive domain preset buttons
-  document.querySelectorAll('#annas-presets .preset-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      const targetUrl = chip.getAttribute('data-url');
-      if (targetUrl) {
-        annasInput.value = targetUrl;
-        saveAllSettings(`✅ Switched Anna's Archive URL to ${targetUrl}`);
-      }
+  const clearAnnasBtn = document.getElementById('btn-clear-annas');
+  if (clearAnnasBtn) {
+    clearAnnasBtn.addEventListener('click', () => {
+      annasInput.value = '';
+      saveAllSettings("✅ Cleared Anna's Archive URL — all Anna's Archive features are now hidden.");
     });
-  });
+  }
+
+  const exampleAnnasEl = document.getElementById('annas-example-url');
+  if (exampleAnnasEl) {
+    exampleAnnasEl.addEventListener('click', () => {
+      annasInput.value = (exampleAnnasEl.textContent || '').trim();
+      updateAnnasUiVisibility(annasInput.value);
+      annasInput.focus();
+    });
+  }
 
   annasInput.addEventListener('input', () => {
-    updatePresetHighlight(annasInput.value);
+    updateAnnasUiVisibility(annasInput.value);
   });
 
   showZlibCheckbox.addEventListener('change', () => {

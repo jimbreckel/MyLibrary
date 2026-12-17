@@ -65,7 +65,7 @@ class Command(BaseCommand):
             is_recursive = False
             supported_extensions = {'.mp3', '.m4b', '.m4a'}
         else:
-            supported_extensions = {'.epub', '.pdf', '.mobi', '.azw3'}
+            supported_extensions = {'.epub', '.pdf', '.mobi', '.azw', '.azw3'}
             
         total_discovered = 0
         total_synced = 0

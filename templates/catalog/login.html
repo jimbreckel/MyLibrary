@@ -116,7 +116,14 @@
             </div>
             <div class="login-field">
                 <label for="id_password">Password</label>
-                <input type="password" id="id_password" name="password" required autocomplete="current-password">
+                <div style="position:relative; display:flex; align-items:center;">
+                    <input type="password" id="id_password" name="password" required autocomplete="current-password" style="padding-right:2.6rem;">
+                    <button type="button" id="toggle-password-btn" aria-label="Show password" title="Show password"
+                        onclick="var p=document.getElementById('id_password'),i=this.querySelector('i'); if(p.type==='password'){p.type='text'; i.className='fa-regular fa-eye-slash'; this.setAttribute('aria-label','Hide password'); this.title='Hide password';}else{p.type='password'; i.className='fa-regular fa-eye'; this.setAttribute('aria-label','Show password'); this.title='Show password';}"
+                        style="position:absolute; right:0.55rem; background:none; border:none; color:#94a3b8; cursor:pointer; padding:0.35rem; font-size:0.95rem;">
+                        <i class="fa-regular fa-eye"></i>
+                    </button>
+                </div>
             </div>
             <button type="submit" class="login-submit-btn">
                 <i class="fa-solid fa-right-to-bracket"></i> Sign In

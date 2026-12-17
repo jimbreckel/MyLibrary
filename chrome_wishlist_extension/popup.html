@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8">
-  <title>MyLibrary — Book Sites & Anna's Archive Checker</title>
+  <title>MyLibrary — Book Sites &amp; Wishlist Checker</title>
   <style>
     body {
       width: 390px;
@@ -210,19 +210,18 @@
 </head>
 
 <body>
-  <h2>📚 MyLibrary + Anna's Archive</h2>
+  <h2 id="popup-heading">📚 MyLibrary Companion</h2>
 
   <label for="mylibrary-url">MyLibrary Base URL</label>
   <input type="text" id="mylibrary-url" value="http://192.168.1.43:8080/mylibrary" />
 
-  <label for="annas-url">Anna's Archive URL (click a mirror or type any URL)</label>
-  <input type="text" id="annas-url" value="https://annas-archive.pk" />
-  <div class="preset-row" id="annas-presets">
-    <button type="button" class="preset-chip" data-url="https://annas-archive.pk">.pk</button>
-    <button type="button" class="preset-chip" data-url="https://annas-archive.gl">.gl</button>
-    <button type="button" class="preset-chip" data-url="https://annas-archive.li">.li</button>
-    <button type="button" class="preset-chip" data-url="https://annas-archive.se">.se</button>
-    <button type="button" class="preset-chip" data-url="https://annas-archive.org">.org</button>
+  <label for="annas-url">Anna's Archive URL (optional — leave blank to hide Anna's Archive)</label>
+  <div style="display:flex; gap:6px; align-items:center;">
+    <input type="text" id="annas-url" value="" placeholder="Leave blank to disable &amp; hide Anna's Archive" />
+    <button type="button" id="btn-clear-annas" class="custom-site-del" style="white-space:nowrap; padding:6px 8px;" title="Clear Anna's Archive URL and hide all Anna's Archive features">✕ Clear</button>
+  </div>
+  <div style="margin-top:4px; font-size:10.5px; color:#64748b;">
+    Example: <code id="annas-example-url" style="color:#94a3b8; background:rgba(30,41,59,0.8); padding:1px 5px; border-radius:4px; cursor:pointer;" title="Click to fill example URL into the box">https://annas-archive.pk</code>
   </div>
 
   <div class="checkbox-row">
@@ -241,7 +240,7 @@
   </div>
 
   <div id="status-msg" class="status-box">
-    Ready. Automatically checks MyLibrary &amp; adds Anna's Archive buttons on book pages and wishlists.
+    Ready. Automatically checks MyLibrary on book pages and wishlists.
   </div>
 
   <div class="section-title">
@@ -272,7 +271,7 @@
   <div class="sites-pill-list">
     <a href="https://www.amazon.com/hz/wishlist/ls" target="_blank" rel="noopener" class="site-badge"
       title="Open Amazon Wishlists &amp; Books in a new tab">✓ Amazon Books &amp; Wishlists ↗</a>
-    <a href="https://annas-archive.pk/" target="_blank" rel="noopener" class="site-badge" id="badge-annas-site"
+    <a href="#" target="_blank" rel="noopener" class="site-badge" id="badge-annas-site" style="display:none;"
       title="Open Anna's Archive (/md5/ &amp; /search pages checked against MyLibrary)">✓ Anna's Archive ↗</a>
     <a href="https://www.barnesandnoble.com/b/books/_/N-29Z8q8" target="_blank" rel="noopener" class="site-badge"
       title="Open Barnes &amp; Noble Books in a new tab">✓ Barnes &amp; Noble ↗</a>
@@ -328,7 +327,7 @@
   <div class="quick-links">
     <a href="https://www.amazon.com/hz/wishlist/ls" target="_blank" rel="noopener">↗ Open Amazon Wishlists (Books
       (Kindle) / Print Books)</a>
-    <a href="https://annas-archive.pk/" id="quick-annas-link" target="_blank" rel="noopener">↗ Open Anna's Archive</a>
+    <a href="#" id="quick-annas-link" style="display:none;" target="_blank" rel="noopener">↗ Open Anna's Archive</a>
     <a href="http://192.168.1.43:8080/mylibrary/" id="quick-mylib-link" target="_blank" rel="noopener">↗ Open MyLibrary
       Dashboard</a>
   </div>
