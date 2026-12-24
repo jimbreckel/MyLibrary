@@ -8,7 +8,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import BasePermission
 from django.utils.dateparse import parse_date, parse_datetime
-from .models import CatalogItem, FileLocation
+from .models import CatalogItem, FileLocation, clean_html_description
 from .search import find_similar_item
 
 def clean_val(val):
@@ -110,7 +110,8 @@ class FileSyncAPIView(APIView):
             asin = asin or str(isbn).strip().upper()
             isbn = None
         publisher = truncate_str(data.get('publisher'), 256)
-        description = data.get('description')
+        raw_desc = data.get('description')
+        description = (clean_html_description(raw_desc, preserve_newlines=True) or None) if raw_desc else None
         item_type = truncate_str(data.get('item_type', 'BOOK'), 16)
         fp_norm = str(file_path or '').replace('\\', '/')
         if (
@@ -246,7 +247,9 @@ class FileSyncAPIView(APIView):
             return Response({"status": "updated_content", "id": file_loc.id}, status=status.HTTP_200_OK)
 
         # 3. Completely new file instance. Try to find a matching CatalogItem (fuzzy match)
-        item = find_similar_item(title=title, authors=authors, isbn=isbn, asin=asin)
+        if str(file_path or '').startswith('/audiobooks/'):
+            item_type = 'AUDIOBOOK'
+        item = find_similar_item(title=title, authors=authors, isbn=isbn, asin=asin, item_type=item_type)
         if item and item_type == 'MAGAZINE' and item.item_type != 'MAGAZINE':
             existing_paths = list(item.files.values_list('file_path', flat=True))
             if not existing_paths or all(
@@ -325,6 +328,15 @@ class FileSyncAPIView(APIView):
             library_path=library_path
         )
 
+        if not is_invalid and item_type == 'AUDIOBOOK':
+            try:
+                from .opds import _is_read_to_me_audio
+                if not _is_read_to_me_audio(file_path=file_path or '', publisher=publisher or ''):
+                    from .read_to_me import auto_cancel_queued_read_to_me_jobs_with_real_audiobook
+                    auto_cancel_queued_read_to_me_jobs_with_real_audiobook()
+            except Exception:
+                pass
+
         if not is_invalid and item_type == 'BOOK':
             try:
                 from .opds import _QUARANTINED_MISSING_SHELF_CACHE, get_quarantined_missing_shelf
@@ -373,7 +385,8 @@ class MediaSyncAPIView(APIView):
         asin = truncate_str(data.get('asin'), 32)
         isbn = truncate_str(data.get('isbn'), 32)
         publisher = truncate_str(data.get('publisher'), 256)
-        description = data.get('description')
+        raw_desc = data.get('description')
+        description = (clean_html_description(raw_desc, preserve_newlines=True) or None) if raw_desc else None
         cover_image_url = truncate_str(data.get('cover_image_url'), 1024)
         cover_thumbnail = data.get('cover_thumbnail')
 
@@ -732,9 +745,22 @@ class AmazonBatchSyncAPIView(APIView):
 
     def post(self, request):
         from .opds import save_and_link_amazon_items
+        from .store_availability import save_matchmaker_deals_to_availability
         from .views import _MAIN_DASHBOARD_CACHE
 
         body = clean_val(request.data or {})
+        mm_deals = body.get("matchmaker_deals")
+        mm_res = None
+        if isinstance(mm_deals, list):
+            mm_res = save_matchmaker_deals_to_availability(
+                mm_deals,
+                reset_existing=bool(body.get("reset_matchmaker", False)),
+                is_final_chunk=bool(body.get("is_final_matchmaker_chunk", True)),
+            )
+            if "items" not in body:
+                _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
+                return Response({"ok": True, "matchmaker_sync": mm_res}, status=status.HTTP_200_OK)
+
         items = body.get("items") or []
         if not isinstance(items, list):
             return Response({"error": "'items' must be a list."}, status=status.HTTP_400_BAD_REQUEST)
@@ -771,6 +797,8 @@ class AmazonBatchSyncAPIView(APIView):
         res = save_and_link_amazon_items(items, synced_types=synced_types, is_final_chunk=is_final_chunk)
         if isinstance(res, dict):
             res["excluded_podcasts_count"] = excluded_podcasts
+            if mm_res is not None:
+                res["matchmaker_sync"] = mm_res
         _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
         return Response(res, status=status.HTTP_200_OK)
 
@@ -1511,6 +1539,7 @@ class KUBorrowedHistoryAPIView(APIView):
     def get(self, request):
         from django.http import HttpResponse
         from .opds import (
+            compute_ku_24h_velocity_snapshot,
             format_ku_history_semicolon_csv,
             get_dynamic_ku_history_shelf,
             get_next_missing_ku_audiobooks,
@@ -1522,11 +1551,27 @@ class KUBorrowedHistoryAPIView(APIView):
                 lim = max(1, min(int(next_audio), 200))
             except ValueError:
                 lim = 30
+            src_mode = (request.GET.get("source") or "").strip().lower()
+            if src_mode in ("avail_ku_audio", "avail_ku"):
+                from .store_availability import get_next_avail_ku_audio_candidates
+                raw_pref = (request.GET.get("prefer_ids") or "").strip()
+                pref_ids = [x.strip() for x in raw_pref.split(",") if x.strip()] if raw_pref else []
+                return Response(
+                    get_next_avail_ku_audio_candidates(limit=lim, mode=src_mode, prefer_item_ids=pref_ids),
+                    status=status.HTTP_200_OK,
+                )
             order_mode = (request.GET.get("order") or "oldest").strip().lower()
             return Response(get_next_missing_ku_audiobooks(limit=lim, order=order_mode), status=status.HTTP_200_OK)
 
         force_ref = request.GET.get("refresh") == "1"
         ku = get_dynamic_ku_history_shelf(force_refresh=force_ref)
+        if request.GET.get("current_only") == "1":
+            return Response({
+                "ok": True,
+                "counts": ku.get("counts") or {},
+                "velocity": compute_ku_24h_velocity_snapshot(ku),
+                "current_items": ku.get("ku_current_items") or [],
+            }, status=status.HTTP_200_OK)
         fmt = (request.GET.get("export") or request.GET.get("output") or "").strip().lower()
         if fmt in ("csv", "audiolist", "semicolon"):
             csv_text = format_ku_history_semicolon_csv(ku.get("items") or [])
@@ -1538,6 +1583,7 @@ class KUBorrowedHistoryAPIView(APIView):
         payload = {
             "ok": True,
             "counts": ku.get("counts") or {},
+            "velocity": compute_ku_24h_velocity_snapshot(ku),
             "known_keys": ku.get("known_keys") or [],
             "known_asins": ku.get("known_asins") or [],
         }
@@ -1547,6 +1593,9 @@ class KUBorrowedHistoryAPIView(APIView):
 
     def post(self, request):
         from .opds import (
+            clear_ku_oops_penalty_event,
+            compute_ku_24h_velocity_snapshot,
+            record_ku_oops_penalty_event,
             reconcile_ku_borrowed_with_mylibrary,
             save_and_reconcile_ku_borrowed_items,
             get_dynamic_ku_history_shelf,
@@ -1556,19 +1605,47 @@ class KUBorrowedHistoryAPIView(APIView):
 
         body = clean_val(request.data or {})
         action = str(body.get("action") or "").strip().lower()
+        if action == "record_oops":
+            st = record_ku_oops_penalty_event(
+                asin=str(body.get("asin") or ""),
+                title=str(body.get("title") or ""),
+            )
+            ku = get_dynamic_ku_history_shelf(force_refresh=False)
+            return Response({
+                "ok": True,
+                "penalty_box": st,
+                "velocity": compute_ku_24h_velocity_snapshot(ku),
+            }, status=status.HTTP_200_OK)
+        if action == "clear_oops":
+            st = clear_ku_oops_penalty_event()
+            ku = get_dynamic_ku_history_shelf(force_refresh=False)
+            return Response({
+                "ok": True,
+                "penalty_box": st,
+                "velocity": compute_ku_24h_velocity_snapshot(ku),
+            }, status=status.HTTP_200_OK)
         if action == "reconcile":
             rec = reconcile_ku_borrowed_with_mylibrary()
             ku = get_dynamic_ku_history_shelf(force_refresh=True)
+            avail_cnts = {}
+            try:
+                from .store_availability import get_store_availability_counts
+                avail_cnts = get_store_availability_counts(force_refresh=True)
+            except Exception:
+                pass
             _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
             return Response({
                 "ok": True,
                 "reconcile": rec,
                 "counts": ku.get("counts") or {},
+                "store_avail_counts": avail_cnts,
             }, status=status.HTTP_200_OK)
         if action == "update_status":
             res_st = update_ku_borrowed_statuses(
                 returned_asins=body.get("returned_asins") or [],
                 borrowed_asins=body.get("borrowed_asins") or [],
+                return_all=bool(body.get("return_all", False)),
+                borrowed_items=body.get("borrowed_items") or [],
             )
             _MAIN_DASHBOARD_CACHE["expires_at"] = 0.0
             return Response(res_st, status=status.HTTP_200_OK)

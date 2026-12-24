@@ -1,5 +1,6 @@
 package com.mylibrary.audiobook.ui
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +25,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.mylibrary.audiobook.data.*
 import com.mylibrary.audiobook.player.AudiobookPlayerController
 import com.mylibrary.audiobook.player.PlayerUiState
@@ -40,17 +42,81 @@ fun NowPlayingScreen(
     onCollapse: () -> Unit,
     onSyncBookmarksNow: () -> Unit,
     onOpenPdf: (CompanionPdf) -> Unit,
+    onRefreshBookSync: () -> Unit = {},
+    onRunBookSync: (String) -> Unit = {},
+    onRevertBookSync: (Int) -> Unit = {},
+    linkSearchResults: EbookLinkSearchResult? = null,
+    linkSearchLoading: Boolean = false,
+    onSearchEbooksForLink: (String) -> Unit = {},
+    onSetBookEbookLink: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onDeleteBookEbookLink: () -> Unit = {},
+    onAutoDetectBookEbookLink: () -> Unit = {},
+    readToMeConverting: ReadToMeJob? = null,
+    readToMeWaitingCount: Int = 0,
+    onOpenReadToMeQueue: () -> Unit = {},
+    showMoonSync: Boolean = true,
+    showReadToMe: Boolean = true,
+    showCarBedsideMode: Boolean = true,
+    showSceneIllustrations: Boolean = true,
 ) {
     val book = playerState.currentBook ?: return
     var showSleepSheet by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
     var showChaptersSheet by remember { mutableStateOf(false) }
     var showAudioSheet by remember { mutableStateOf(false) }
+    var showBookSyncSheet by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
     var carBedsideMode by remember { mutableStateOf(false) }
+    var preferSceneArt by remember(book.id) { mutableStateOf(true) }
+    var showSceneLightbox by remember { mutableStateOf(false) }
+    var lightboxSceneId by remember(book.id) { mutableStateOf<String?>(null) }
 
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubValueSec by remember { mutableStateOf(0f) }
+    val unlockedScenes = remember(
+        book.sceneIllustrations,
+        playerState.chapterIndex,
+        playerState.positionSec,
+        playerState.totalElapsedSec,
+        playerState.totalDurationSec,
+        showSceneIllustrations,
+    ) {
+        if (!showSceneIllustrations || book.sceneIllustrations.isEmpty()) {
+            emptyList()
+        } else {
+            val useGlobalSec = playerState.totalDurationSec > 0.0 &&
+                book.sceneIllustrations.any { it.totalElapsedSec > 0.0 }
+            book.sceneIllustrations.filter { sc ->
+                if (useGlobalSec && sc.totalElapsedSec > 0.0) {
+                    sc.totalElapsedSec <= playerState.totalElapsedSec + 1.0
+                } else {
+                    sc.chapterIndex < playerState.chapterIndex ||
+                        (sc.chapterIndex == playerState.chapterIndex && sc.positionSec <= playerState.positionSec + 1.0)
+                }
+            }
+        }
+    }
+    val activeScene = unlockedScenes.lastOrNull()
+    val firstSceneHint = remember(book.sceneIllustrations, book.chapters) {
+        val first = book.sceneIllustrations.firstOrNull() ?: return@remember null
+        if (book.chapters.size > 1 && first.chapterIndex == 0 && first.totalElapsedSec > (book.chapters.first().durationSec + 1.0)) {
+            var rem = first.totalElapsedSec
+            var chIdx = 0
+            for (i in book.chapters.indices) {
+                val dur = book.chapters[i].durationSec.coerceAtLeast(0.0)
+                if (rem <= dur || i == book.chapters.lastIndex) {
+                    chIdx = i
+                    break
+                }
+                rem -= dur
+            }
+            "Ch. ${chIdx + 1} (${formatHms(rem.coerceAtLeast(0.0))})"
+        } else {
+            "Ch. ${first.chapterIndex + 1} (${formatHms(first.positionSec)})"
+        }
+    }
+    val displayedArtUrl = if (preferSceneArt && activeScene != null) activeScene.imageUrl else book.coverUrl
+
+    var isScrubbing by remember(book.id, playerState.chapterIndex) { mutableStateOf(false) }
+    var scrubValueSec by remember(book.id, playerState.chapterIndex) { mutableStateOf(0f) }
 
     val displayPosSec = if (isScrubbing) scrubValueSec.toDouble() else playerState.positionSec
     val chapterDurSec = playerState.chapterDurationSec.coerceAtLeast(1.0)
@@ -107,12 +173,14 @@ fun NowPlayingScreen(
                         )
                     }
                 }
-                IconButton(onClick = { carBedsideMode = !carBedsideMode }) {
-                    Icon(
-                        imageVector = if (carBedsideMode) Icons.Rounded.FullscreenExit else Icons.Rounded.DirectionsCar,
-                        contentDescription = if (carBedsideMode) "Exit Car / Bedside Mode" else "Car / Bedside Mode",
-                        tint = if (carBedsideMode) MyLibColors.Emerald else MyLibColors.TextPrimary,
-                    )
+                if (showCarBedsideMode) {
+                    IconButton(onClick = { carBedsideMode = !carBedsideMode }) {
+                        Icon(
+                            imageVector = if (carBedsideMode) Icons.Rounded.FullscreenExit else Icons.Rounded.DirectionsCar,
+                            contentDescription = if (carBedsideMode) "Exit Car / Bedside Mode" else "Car / Bedside Mode",
+                            tint = if (carBedsideMode) MyLibColors.Emerald else MyLibColors.TextPrimary,
+                        )
+                    }
                 }
                 IconButton(onClick = { showChaptersSheet = true }) {
                     Icon(Icons.Rounded.FormatListNumbered, contentDescription = "Chapters", tint = MyLibColors.TextPrimary)
@@ -120,7 +188,7 @@ fun NowPlayingScreen(
             }
         }
 
-        if (carBedsideMode) {
+        if (showCarBedsideMode && carBedsideMode) {
             CarBedsidePlayerBody(
                 book = book,
                 playerState = playerState,
@@ -143,14 +211,71 @@ fun NowPlayingScreen(
 
         Spacer(Modifier.height(14.dp))
 
-        // Large Cover Art
-        AudiobookCover(
-            coverUrl = book.coverUrl,
-            title = book.title,
-            modifier = Modifier
-                .size(230.dp)
-                .clip(RoundedCornerShape(18.dp)),
-        )
+        // Large Cover Art / Synchronized AI Scene Illustration Crossfade
+        Crossfade(targetState = displayedArtUrl, label = "cover_scene_art") { artUrl ->
+            AudiobookCover(
+                coverUrl = artUrl,
+                title = activeScene?.caption?.ifBlank { book.title } ?: book.title,
+                modifier = Modifier
+                    .size(230.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable(enabled = activeScene != null && showSceneIllustrations) {
+                        lightboxSceneId = activeScene?.id
+                        showSceneLightbox = true
+                    },
+            )
+        }
+        if (showSceneIllustrations && book.sceneIllustrations.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            if (activeScene != null) {
+                val totalSc = book.sceneIllustrations.size
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (preferSceneArt && activeScene.caption.isNotBlank()) {
+                        Text(
+                            text = activeScene.caption,
+                            color = MyLibColors.TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    AssistChip(
+                        onClick = { preferSceneArt = !preferSceneArt },
+                        label = {
+                            Text(
+                                text = if (preferSceneArt) {
+                                    "🎨 Scene #${activeScene.order}/$totalSc • Cover"
+                                } else {
+                                    "📕 Cover • Scene #${activeScene.order}/$totalSc"
+                                },
+                                fontSize = 10.sp,
+                            )
+                        },
+                    )
+                }
+            } else {
+                Surface(
+                    color = MyLibColors.PurplePrimary.copy(alpha = 0.18f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MyLibColors.PurpleLight.copy(alpha = 0.45f)),
+                ) {
+                    Text(
+                        text = buildString {
+                            append("🎨 ${book.sceneIllustrations.size} Scene Illustrations Ready")
+                            if (!firstSceneHint.isNullOrBlank()) append(" • First at $firstSceneHint")
+                        },
+                        color = MyLibColors.PurpleSoft,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
 
         Spacer(Modifier.height(18.dp))
 
@@ -187,11 +312,166 @@ fun NowPlayingScreen(
         )
         Spacer(Modifier.height(3.dp))
         Text(
-            text = "${String.format("%.1f%%", playerState.overallProgressPct)} of book (${formatHms(playerState.totalElapsedSec)} / ${formatHms(playerState.totalDurationSec)})",
-            color = MyLibColors.TextMuted,
+            text = if (playerState.isAtEndOfBook) {
+                "✓ End of Book • 100.0% (${formatHms(playerState.totalDurationSec)})"
+            } else {
+                "${String.format("%.1f%%", playerState.overallProgressPct)} of book (${formatHms(playerState.totalElapsedSec)} / ${formatHms(playerState.totalDurationSec)})"
+            },
+            color = if (playerState.isAtEndOfBook) MyLibColors.Emerald else MyLibColors.TextMuted,
             fontSize = 12.sp,
+            fontWeight = if (playerState.isAtEndOfBook) FontWeight.Bold else FontWeight.Normal,
             fontFamily = FontFamily.Monospace,
         )
+
+        // Prominent "At End of Book" Banner with 1-tap Restart / Replay Final Chapter
+        if (playerState.isAtEndOfBook) {
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MyLibColors.Emerald.copy(alpha = 0.16f))
+                    .border(1.dp, MyLibColors.Emerald.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "End of Book",
+                        tint = MyLibColors.Emerald,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "At End of Book (Ch. ${book.chapters.size}/${book.chapters.size})",
+                        color = MyLibColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { controller.restartBook(autoPlay = true) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MyLibColors.Emerald),
+                    ) {
+                        Icon(Icons.Rounded.Replay, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Restart Ch. 1", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { controller.replayCurrentChapter(autoPlay = true) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "Replay Ch. ${playerState.chapterIndex + 1}",
+                            color = MyLibColors.SkyLight,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Automatic "Moon+ Reader is Ahead" Sync Prompt Banner
+        val bmSync = playerState.bookmarkSync
+        if (showMoonSync && bmSync != null && bmSync.hasPair && bmSync.moonIsAhead && !playerState.moonAheadDismissed) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MyLibColors.Emerald.copy(alpha = 0.18f))
+                    .border(1.dp, MyLibColors.Emerald.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "📖 Moon+ is ahead (${String.format("%.1f%%", bmSync.ebookPct)})",
+                    color = MyLibColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = { onRunBookSync("furthest") },
+                    enabled = !playerState.bookmarkSyncBusy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    if (playerState.bookmarkSyncBusy) {
+                        CircularProgressIndicator(color = MyLibColors.Emerald, strokeWidth = 2.dp, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Syncing...", color = MyLibColors.Emerald, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                    } else {
+                        Text("Sync Furthest", color = MyLibColors.Emerald, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
+                    }
+                }
+                TextButton(
+                    onClick = { onRefreshBookSync(); showBookSyncSheet = true },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text("Options", color = MyLibColors.SkyLight, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                }
+                IconButton(
+                    onClick = { controller.dismissMoonAheadBanner() },
+                    modifier = Modifier.size(24.dp),
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = MyLibColors.TextMuted, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+
+        // Inline Sync Result / Error Banner right on Now Playing (visible even when Options sheet is closed!)
+        if (!playerState.bookmarkSyncFeedback.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            val fbColor = if (playerState.bookmarkSyncFeedbackIsError) Color(0xFFFBBF24) else MyLibColors.Emerald
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(fbColor.copy(alpha = 0.16f))
+                    .border(1.dp, fbColor.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = if (playerState.bookmarkSyncFeedbackIsError) Icons.Rounded.Info else Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = fbColor,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = playerState.bookmarkSyncFeedback,
+                    color = MyLibColors.TextPrimary,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = { controller.setBookmarkSyncFeedback(null, false) },
+                    modifier = Modifier.size(22.dp),
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = MyLibColors.TextMuted, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
 
         // Active Sleep Timer Countdown Banner
         if (playerState.sleepTimer.mode != SleepTimerMode.OFF || playerState.sleepTimer.statusNote.isNotBlank()) {
@@ -273,8 +553,8 @@ fun NowPlayingScreen(
                 scrubValueSec = it
             },
             onValueChangeFinished = {
-                isScrubbing = false
                 controller.seekToSec(scrubValueSec.toDouble())
+                isScrubbing = false
             },
             valueRange = 0f..chapterDurSec.toFloat(),
             colors = SliderDefaults.colors(
@@ -322,8 +602,12 @@ fun NowPlayingScreen(
                     CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
                 } else {
                     Icon(
-                        imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = "Play/Pause",
+                        imageVector = when {
+                            playerState.isPlaying -> Icons.Rounded.Pause
+                            playerState.isAtEndOfBook -> Icons.Rounded.Replay
+                            else -> Icons.Rounded.PlayArrow
+                        },
+                        contentDescription = if (playerState.isAtEndOfBook) "Restart Book" else "Play/Pause",
                         tint = Color.White,
                         modifier = Modifier.size(36.dp),
                     )
@@ -472,6 +756,33 @@ fun NowPlayingScreen(
             }
         }
 
+        if (showMoonSync && book.source != AudiobookSource.LOCAL_DOWNLOADS) {
+            Spacer(Modifier.height(8.dp))
+            val bSync = playerState.bookmarkSync
+            OutlinedButton(
+                onClick = { onRefreshBookSync(); showBookSyncSheet = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (bSync?.moonIsAhead == true) MyLibColors.Emerald else MyLibColors.Emerald.copy(alpha = 0.55f),
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+            ) {
+                Icon(Icons.Rounded.Sync, contentDescription = null, tint = MyLibColors.Emerald, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(6.dp))
+                val syncBtnTxt = when {
+                    bSync?.hasPair == true && bSync.moonIsAhead ->
+                        "Sync Ebook (Moon+ ${String.format("%.1f%%", bSync.ebookPct)} ahead of Audio ${String.format("%.1f%%", bSync.audioPct)})"
+                    bSync?.hasPair == true && bSync.hasEbookPo ->
+                        "Sync Audio (${String.format("%.1f%%", bSync.audioPct)}) ↔ Moon+ (${String.format("%.1f%%", bSync.ebookPct)})"
+                    else ->
+                        "Sync Audio ↔ Moon+ Ebook Bookmark"
+                }
+                Text(syncBtnTxt, color = MyLibColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
         // Inline Recent Bookmarks Card (most recent first, tap any to jump)
         if (playerState.bookmarks.isNotEmpty()) {
             Spacer(Modifier.height(14.dp))
@@ -616,7 +927,84 @@ fun NowPlayingScreen(
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
         )
+        if (showReadToMe && readToMeConverting != null) {
+            Spacer(Modifier.height(10.dp))
+            ReadToMeProgressHintBar(
+                queueState = readToMeConverting,
+                waitingCount = readToMeWaitingCount,
+                onClick = onOpenReadToMeQueue,
+                modifier = Modifier.clip(RoundedCornerShape(10.dp)),
+            )
+        }
         } // end standard player body
+    }
+
+    if (showSceneLightbox && activeScene != null) {
+        val lbList = unlockedScenes.ifEmpty { listOf(activeScene) }
+        val curIdx = lbList.indexOfFirst { it.id == lightboxSceneId }.takeIf { it >= 0 } ?: lbList.lastIndex
+        val viewedScene = lbList[curIdx]
+        Dialog(onDismissRequest = { showSceneLightbox = false }) {
+            Surface(
+                color = MyLibColors.BgSurface,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AudiobookCover(
+                        coverUrl = if (preferSceneArt) viewedScene.imageUrl else book.coverUrl,
+                        title = viewedScene.caption.ifBlank { book.title },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(3f / 4f)
+                            .clip(RoundedCornerShape(12.dp)),
+                    )
+                    Text(
+                        text = if (preferSceneArt) {
+                            "Scene #${viewedScene.order}/${book.sceneIllustrations.size}: ${viewedScene.caption}"
+                        } else {
+                            book.title
+                        },
+                        color = MyLibColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (preferSceneArt && lbList.size > 1) {
+                            TextButton(
+                                onClick = { lightboxSceneId = lbList[(curIdx - 1).coerceAtLeast(0)].id },
+                                enabled = curIdx > 0,
+                            ) {
+                                Text("◀ Prev")
+                            }
+                        } else {
+                            Spacer(Modifier.width(48.dp))
+                        }
+                        TextButton(onClick = { showSceneLightbox = false }) {
+                            Text("Close", color = MyLibColors.SkyLight)
+                        }
+                        if (preferSceneArt && lbList.size > 1) {
+                            TextButton(
+                                onClick = { lightboxSceneId = lbList[(curIdx + 1).coerceAtMost(lbList.lastIndex)].id },
+                                enabled = curIdx < lbList.lastIndex,
+                            ) {
+                                Text("Next ▶")
+                            }
+                        } else {
+                            Spacer(Modifier.width(48.dp))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (showAudioSheet) {
@@ -655,6 +1043,10 @@ fun NowPlayingScreen(
             onJumpToBookmark = { pin -> controller.jumpToBookmark(pin) },
             onDeleteBookmark = { controller.deleteBookmark(it) },
             onSyncNow = onSyncBookmarksNow,
+            bookmarkSync = playerState.bookmarkSync,
+            onOpenEbookSync = if (showMoonSync && book.source != AudiobookSource.LOCAL_DOWNLOADS) {
+                { onRefreshBookSync(); showBookSyncSheet = true }
+            } else null,
         )
     }
 
@@ -667,6 +1059,27 @@ fun NowPlayingScreen(
             onDismiss = { showChaptersSheet = false },
             onSelectChapter = { idx -> controller.jumpToChapter(idx, 0.0, true) },
             onOpenPdf = onOpenPdf,
+        )
+    }
+
+    if (showMoonSync && showBookSyncSheet) {
+        BookmarkSyncSheet(
+            bookTitle = book.title,
+            syncStatus = playerState.bookmarkSync,
+            busy = playerState.bookmarkSyncBusy,
+            feedbackMessage = playerState.bookmarkSyncFeedback,
+            feedbackIsError = playerState.bookmarkSyncFeedbackIsError,
+            onDismiss = { showBookSyncSheet = false },
+            onRefresh = onRefreshBookSync,
+            onSync = onRunBookSync,
+            onRevert = onRevertBookSync,
+            onSyncWebDavAll = onSyncBookmarksNow,
+            linkSearchResults = linkSearchResults,
+            linkSearchLoading = linkSearchLoading,
+            onSearchEbooks = onSearchEbooksForLink,
+            onSetLink = onSetBookEbookLink,
+            onDeleteLink = onDeleteBookEbookLink,
+            onAutoLink = onAutoDetectBookEbookLink,
         )
     }
 }
@@ -742,8 +1155,12 @@ private fun CarBedsidePlayerBody(
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            text = "Ch.${playerState.chapterIndex + 1} • ${formatHms(playerState.positionSec)} / ${formatHms(playerState.chapterDurationSec)} (${String.format("%.1f%%", playerState.overallProgressPct)})",
-            color = MyLibColors.SkyLight,
+            text = if (playerState.isAtEndOfBook) {
+                "✓ AT END OF BOOK (100%)"
+            } else {
+                "Ch.${playerState.chapterIndex + 1} • ${formatHms(playerState.positionSec)} / ${formatHms(playerState.chapterDurationSec)} (${String.format("%.1f%%", playerState.overallProgressPct)})"
+            },
+            color = if (playerState.isAtEndOfBook) MyLibColors.Emerald else MyLibColors.SkyLight,
             fontSize = 15.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
@@ -774,13 +1191,21 @@ private fun CarBedsidePlayerBody(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(
-                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    imageVector = when {
+                        playerState.isPlaying -> Icons.Rounded.Pause
+                        playerState.isAtEndOfBook -> Icons.Rounded.Replay
+                        else -> Icons.Rounded.PlayArrow
+                    },
                     contentDescription = "Play/Pause",
                     tint = Color.White,
                     modifier = Modifier.size(72.dp),
                 )
                 Text(
-                    text = if (playerState.isPlaying) "PAUSE" else "PLAY",
+                    text = when {
+                        playerState.isPlaying -> "PAUSE"
+                        playerState.isAtEndOfBook -> "RESTART BOOK"
+                        else -> "PLAY"
+                    },
                     color = Color.White,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.ExtraBold,

@@ -35,6 +35,11 @@ fun DownloadsScreen(
     onSyncWebDav: () -> Unit,
     onPlayBook: (Audiobook) -> Unit,
     onDeleteAppDownload: (Audiobook) -> Unit,
+    onOpenBookSync: (Audiobook) -> Unit = {},
+    serverChapterCounts: Map<String, Int> = emptyMap(),
+    onUpdateDownload: (Audiobook) -> Unit = {},
+    showMoonSync: Boolean = true,
+    showOfflineChapterBadges: Boolean = true,
 ) {
     Column(
         modifier = Modifier
@@ -57,9 +62,16 @@ fun DownloadsScreen(
                     color = MyLibColors.TextMuted,
                 )
             }
-            Row {
-                IconButton(onClick = onSyncWebDav) {
-                    Icon(Icons.Rounded.CloudSync, contentDescription = "Sync WebDAV", tint = MyLibColors.Emerald)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilledTonalButton(
+                    onClick = onSyncWebDav,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = MyLibColors.Emerald.copy(alpha = 0.16f)),
+                ) {
+                    Icon(Icons.Rounded.CloudSync, contentDescription = "Sync Bookmarks", tint = MyLibColors.Emerald, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Sync", color = MyLibColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                 }
                 IconButton(onClick = onRescan) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Rescan", tint = MyLibColors.SkyAccent)
@@ -153,6 +165,11 @@ fun DownloadsScreen(
                         book = book,
                         onPlay = { onPlayBook(book) },
                         onDelete = { onDeleteAppDownload(book) },
+                        onOpenBookSync = { onOpenBookSync(book) },
+                        knownServerChapters = maxOf(book.serverChapterCount, serverChapterCounts[book.id] ?: 0, book.chapters.size),
+                        onUpdateDownload = { onUpdateDownload(book) },
+                        showMoonSync = showMoonSync,
+                        showOfflineChapterBadges = showOfflineChapterBadges,
                     )
                 }
             }
@@ -184,6 +201,11 @@ private fun DownloadBookCard(
     book: Audiobook,
     onPlay: () -> Unit,
     onDelete: (() -> Unit)?,
+    onOpenBookSync: (() -> Unit)? = null,
+    knownServerChapters: Int = book.chapters.size,
+    onUpdateDownload: (() -> Unit)? = null,
+    showMoonSync: Boolean = true,
+    showOfflineChapterBadges: Boolean = true,
 ) {
     val bm = book.bookmarkState
     val pct = bm?.progressPct ?: 0.0
@@ -219,6 +241,37 @@ private fun DownloadBookCard(
                 color = MyLibColors.TextMuted,
                 fontSize = 11.sp,
             )
+            if (!isLocal && showOfflineChapterBadges) {
+                val localCh = book.chapters.size
+                val needsUpdate = knownServerChapters > localCh
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    Surface(
+                        color = if (needsUpdate) MyLibColors.Amber.copy(alpha = 0.2f) else MyLibColors.Emerald.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(999.dp),
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            if (needsUpdate) MyLibColors.Amber.copy(alpha = 0.65f) else MyLibColors.Emerald.copy(alpha = 0.45f),
+                        ),
+                        modifier = if (needsUpdate && onUpdateDownload != null) {
+                            Modifier.clickable { onUpdateDownload() }
+                        } else {
+                            Modifier
+                        },
+                    ) {
+                        Text(
+                            text = if (needsUpdate) "$localCh/$knownServerChapters Offline • Update" else "✓ $localCh/$localCh Offline",
+                            color = if (needsUpdate) MyLibColors.Amber else MyLibColors.Emerald,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
             if (pct > 0.1) {
                 Text(
                     text = "Resume Ch.${(bm?.chapterIndex ?: 0) + 1} @ ${formatHms(bm?.positionSec ?: 0.0)} (${String.format("%.1f%%", pct)})",
@@ -226,6 +279,11 @@ private fun DownloadBookCard(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
+            }
+        }
+        if (showMoonSync && onOpenBookSync != null && !isLocal) {
+            IconButton(onClick = onOpenBookSync, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Rounded.Sync, contentDescription = "Sync Audio & Moon+ Ebook", tint = MyLibColors.Emerald)
             }
         }
         IconButton(onClick = onPlay) {

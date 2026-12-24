@@ -4,7 +4,7 @@ services:
   web:
     build: .
     container_name: mylibrary-web
-    command: gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 6 --timeout 180 --max-requests 1500 --max-requests-jitter 200 core.wsgi:application
+    command: gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 6 --timeout 180 --max-requests 10000 --max-requests-jitter 1000 core.wsgi:application
     volumes:
       - .:/app
       - /volume1/common/Media/Books:/books
@@ -14,7 +14,7 @@ services:
       - /volume1/common/Media/toBooks:/toBooks
       - /volume1/jims_documents/Media/xAdult:/xAdult
       - /volume1/jims_documents/Media/xtoAdult:/xtoAdult
-      - /volume1/common/Media/Audiobooks:/audiobooks:ro
+      - /volume1/common/Media/Audiobooks:/audiobooks
       - /volume1/common/Media/Videos:/videos:ro
       - /volume1/common/webdav:/webdav
       - /volume1/syspool_backup/MyLibrary:/backups:ro
@@ -23,7 +23,7 @@ services:
     env_file:
       - .env
     environment:
-      - DEBUG=True
+      - DEBUG=False
       - TZ=America/New_York
       - TIME_ZONE=America/New_York
     mem_limit: 6144m

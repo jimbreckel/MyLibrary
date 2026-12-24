@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, List, Optional
 import requests
 
-from ..models import BookMetadata, is_non_english_for_book, is_truncated_description
+from ..models import BookMetadata, clean_html_description, is_non_english_for_book, is_truncated_description
 from ..isbn.validator import normalize_isbn
 from .base import BaseProvider
 
@@ -27,14 +27,7 @@ BROWSER_HEADERS = {
 
 
 def _clean_html_text(raw: Optional[str]) -> Optional[str]:
-    if not raw:
-        return None
-    unescaped = html.unescape(raw)
-    text = re.sub(r"<br\s*/?>", "\n", unescaped, flags=re.IGNORECASE)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
-    return text or None
+    return clean_html_description(raw, preserve_newlines=True)
 
 
 def _upgrade_goodreads_cover(url: Optional[str]) -> Optional[str]:

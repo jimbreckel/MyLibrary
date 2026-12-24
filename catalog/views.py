@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from .models import (
     CatalogItem,
     FileLocation,
     build_author_q_filter,
+    clean_html_description,
     exclude_vx_restricted_queryset,
     format_normalized_authors_str,
     is_vx_restricted_path,
@@ -1084,7 +1086,7 @@ class DashboardView(ListView):
             candidate_ids = [str(x) for x in bm_data.get('item_ids', [])]
         elif shelf == 'amazon_bookmarked':
             candidate_ids = [str(x) for x in amz_data.get('kindle_bookmarked_ids', [])]
-        elif shelf in ('amazon', 'kindle_plus', 'audible', 'amazon_only', 'amazon_matched', 'amazon_all'):
+        elif shelf in ('amazon', 'kindle_plus', 'audible', 'audible_not_downloaded', 'amazon_only', 'amazon_matched', 'amazon_all'):
             # Within an Amazon shelf, consider items that have either Amazon or Moon+ bookmarks
             candidate_ids = [
                 str(x) for x in amz_data.get('all_ids', [])
@@ -1284,7 +1286,7 @@ class DashboardView(ListView):
                     output_field=IntegerField(),
                 )
                 qs = qs.annotate(_bm_order=order_expr).order_by('_bm_order')
-        elif shelf in ('amazon', 'kindle_plus', 'amazon_bookmarked', 'audible', 'amazon_only', 'amazon_matched', 'amazon_newer_edition', 'amazon_all'):
+        elif shelf in ('amazon', 'kindle_plus', 'amazon_bookmarked', 'audible', 'audible_not_downloaded', 'amazon_only', 'amazon_matched', 'amazon_newer_edition', 'amazon_all'):
             amz_data = get_dynamic_amazon_shelf()
             if shelf == 'amazon':
                 amz_ids = amz_data.get('kindle_purchased_ids', [])
@@ -1294,6 +1296,8 @@ class DashboardView(ListView):
                 amz_ids = amz_data.get('kindle_bookmarked_ids', [])
             elif shelf == 'audible':
                 amz_ids = amz_data.get('audible_ids', [])
+            elif shelf == 'audible_not_downloaded':
+                amz_ids = amz_data.get('audible_not_downloaded_ids', [])
             elif shelf == 'amazon_only':
                 amz_ids = amz_data.get('amazon_only_ids', [])
             elif shelf == 'amazon_matched':
@@ -1311,10 +1315,17 @@ class DashboardView(ListView):
                     output_field=IntegerField(),
                 )
                 qs = qs.annotate(_amz_order=order_expr).order_by('_amz_order')
-        elif shelf in ('ku_history', 'ku_audio'):
+        elif shelf in ('ku_history', 'ku_audio', 'ku_missing_audio', 'ku_current'):
             from .opds import get_dynamic_ku_history_shelf
             ku_data = get_dynamic_ku_history_shelf()
-            ku_ids = ku_data.get('ku_audio_matched_ids', []) if shelf == 'ku_audio' else ku_data.get('ku_matched_ids', [])
+            if shelf == 'ku_current':
+                ku_ids = ku_data.get('ku_current_matched_ids', [])
+            elif shelf == 'ku_missing_audio':
+                ku_ids = ku_data.get('ku_missing_audio_matched_ids', [])
+            elif shelf == 'ku_audio':
+                ku_ids = ku_data.get('ku_audio_matched_ids', [])
+            else:
+                ku_ids = ku_data.get('ku_matched_ids', [])
             ku_ids = _filter_bounded_ids(ku_ids)
             qs = qs.filter(id__in=ku_ids)
             if ku_ids and not query and not sort_by:
@@ -1461,6 +1472,10 @@ class DashboardView(ListView):
                     output_field=IntegerField(),
                 )
                 qs = qs.annotate(_int_order=order_expr).order_by('_int_order')
+        elif shelf == 'illustrated':
+            from .illustrations import get_all_illustrated_item_ids
+            ill_ids = _filter_bounded_ids(get_all_illustrated_item_ids(include_inherited_audiobooks=True))
+            qs = qs.filter(id__in=ill_ids)
         elif shelf == 'bad_metadata':
             bad_ids = _filter_bounded_ids(get_bad_metadata_item_ids())
             qs = qs.filter(id__in=bad_ids)
@@ -1519,7 +1534,7 @@ class DashboardView(ListView):
                 qs = qs.annotate(_ra_order=order_expr).order_by('_ra_order')
         elif shelf in ('audiobooks', 'nas_audiobooks'):
             from .opds import auto_sync_nas_audiobooks_if_changed
-            sync_res = auto_sync_nas_audiobooks_if_changed('/audiobooks')
+            sync_res = auto_sync_nas_audiobooks_if_changed('/audiobooks', run_async=True)
             if sync_res and (sync_res.get('created') or sync_res.get('pruned')):
                 _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
             if query:
@@ -1528,6 +1543,24 @@ class DashboardView(ListView):
                 qs = CatalogItem.objects.prefetch_related('files').filter(item_type='AUDIOBOOK')
             if not sort_by:
                 qs = qs.order_by('title')
+        elif shelf in ('avail_ku', 'avail_ku_audio', 'avail_audible', 'matchmaker_deals', 'book_series', 'next_in_series'):
+            import uuid as _uuid_av
+            from django.db.models.expressions import RawSQL
+            from .store_availability import get_store_availability_shelf_ids
+            mm_filter = (self.request.GET.get('mm_filter') or '').strip().lower() if shelf == 'matchmaker_deals' else ''
+            avail_ids = _filter_bounded_ids(get_store_availability_shelf_ids(shelf, mm_filter=mm_filter))
+            if not query and not selected_author and not selected_folders and not selected_series:
+                # Direct primary-key lookup without 1.76M-row catalog_filelocation anti-join scan
+                qs = CatalogItem.objects.prefetch_related('files').filter(item_type='BOOK', id__in=avail_ids)
+                if item_types:
+                    qs = qs.filter(item_type__in=item_types)
+            else:
+                qs = qs.filter(item_type='BOOK', id__in=avail_ids)
+            if avail_ids and not sort_by:
+                avail_uuids = [_uuid_av.UUID(str(x)) for x in avail_ids]
+                qs = qs.annotate(
+                    _avail_ord=RawSQL("array_position(%s::uuid[], catalog_catalogitem.id)", [avail_uuids])
+                ).order_by('_avail_ord', 'title')
 
         # Apply Enrichment Status filter (Needs Enriching / Enriched / Needs Review / Moved to toMags / Missing Cover)
         if enrich_status in ('tomags', 'to_mags'):
@@ -1597,7 +1630,7 @@ class DashboardView(ListView):
                             )
                             qs = qs.annotate(_rev_order=order_expr).order_by('_rev_order', 'title')
                 elif enrich_status == 'needs_enriching':
-                    if not item_types and shelf not in ('amazon', 'kindle_plus', 'amazon_bookmarked', 'audible', 'amazon_only', 'amazon_matched', 'amazon_newer_edition', 'amazon_all'):
+                    if not item_types and shelf not in ('amazon', 'kindle_plus', 'amazon_bookmarked', 'audible', 'audible_not_downloaded', 'amazon_only', 'amazon_matched', 'amazon_newer_edition', 'amazon_all'):
                         qs = qs.filter(item_type='BOOK')
                     if is_waterfall_queue_scope:
                         qs = qs.extra(where=[_SKIP_PRECOMPLETE_BOOK_SQL_WHERE])
@@ -1894,12 +1927,36 @@ class DashboardView(ListView):
             elif shelf in ('recent_added', 'recently_added') and not item_types and not enrich_status:
                 from .opds import get_recently_added_books_shelf_ids
                 precomputed_count = len(get_recently_added_books_shelf_ids(limit=1200))
-            elif shelf in ('ku_history', 'ku_audio') and not item_types and not enrich_status:
+            elif shelf in ('ku_history', 'ku_audio', 'ku_missing_audio', 'ku_current') and not item_types and not enrich_status:
                 from .opds import get_dynamic_ku_history_shelf
                 ku_d = get_dynamic_ku_history_shelf()
-                precomputed_count = len(
-                    ku_d.get('ku_audio_matched_ids', []) if shelf == 'ku_audio' else ku_d.get('ku_matched_ids', [])
-                )
+                if shelf == 'ku_current':
+                    precomputed_count = len(ku_d.get('ku_current_matched_ids', []))
+                elif shelf == 'ku_missing_audio':
+                    precomputed_count = len(ku_d.get('ku_missing_audio_matched_ids', []))
+                elif shelf == 'ku_audio':
+                    precomputed_count = len(ku_d.get('ku_audio_matched_ids', []))
+                else:
+                    precomputed_count = len(ku_d.get('ku_matched_ids', []))
+            elif shelf == 'audible_not_downloaded' and not item_types and not enrich_status:
+                from .opds import get_dynamic_amazon_shelf
+                amz_d = get_dynamic_amazon_shelf()
+                precomputed_count = len(amz_d.get('audible_not_downloaded_ids') or [])
+            elif shelf in ('avail_ku', 'avail_ku_audio', 'avail_audible', 'matchmaker_deals', 'book_series', 'next_in_series') and not item_types and not enrich_status:
+                from .store_availability import get_store_availability_counts
+                av_cnts = get_store_availability_counts()
+                if shelf == 'avail_ku_audio':
+                    precomputed_count = int(av_cnts.get('ku_audio_count') or 0)
+                elif shelf == 'matchmaker_deals':
+                    precomputed_count = None if (self.request.GET.get('mm_filter') or '').strip() else int(av_cnts.get('matchmaker_count') or 0)
+                elif shelf == 'avail_audible':
+                    precomputed_count = int(av_cnts.get('audible_purchasable_count') or 0)
+                elif shelf == 'book_series':
+                    precomputed_count = int(av_cnts.get('series_count') or 0)
+                elif shelf == 'next_in_series':
+                    precomputed_count = int(av_cnts.get('next_in_series_count') or 0)
+                else:
+                    precomputed_count = int(av_cnts.get('ku_any_count') or 0)
             elif shelf in ('packt_owned', 'springer_owned', 'publisher_owned', 'packt_only', 'springer_only', 'publisher_only', 'missing_owned', 'packt_missing_owned', 'springer_missing_owned', 'amazon_missing_owned') and not item_types and not enrich_status:
                 from .opds import get_dynamic_amazon_shelf, get_dynamic_publisher_owned_shelf
                 pub_d = get_dynamic_publisher_owned_shelf()
@@ -2039,8 +2096,9 @@ class DashboardView(ListView):
             raw_sort = 'pubdate_desc'
         context['selected_sort'] = raw_sort
         try:
-            from .opds import sync_tobooks_drop_folder
+            from .opds import auto_sync_nas_audiobooks_if_changed, sync_tobooks_drop_folder
             sync_tobooks_drop_folder(run_async=True)
+            auto_sync_nas_audiobooks_if_changed('/audiobooks', run_async=True)
         except Exception:
             pass
         context['selected_read_status'] = self.request.GET.get('read_status', '').strip().lower()
@@ -2173,6 +2231,11 @@ class DashboardView(ListView):
         # Virtual Bookshelves & Enriched Tags data
         interesting_ids_set = set(get_interesting_item_ids())
         context['interesting_count'] = len(interesting_ids_set)
+        try:
+            from .illustrations import get_all_illustrated_item_ids
+            context['illustrated_count'] = len(get_all_illustrated_item_ids(include_inherited_audiobooks=True))
+        except Exception:
+            context['illustrated_count'] = 0
         bad_metadata_ids_set = set(get_bad_metadata_item_ids())
         context['bad_metadata_count'] = len(bad_metadata_ids_set)
         bm_data = get_dynamic_bookmarked_shelf()
@@ -2184,9 +2247,29 @@ class DashboardView(ListView):
 
         amz_data = get_dynamic_amazon_shelf()
         context['amazon_counts'] = amz_data.get('counts', {})
-        from .opds import get_dynamic_ku_history_shelf, lookup_ku_info_for_item
+        from .opds import compute_ku_24h_velocity_snapshot, get_dynamic_ku_history_shelf, lookup_ku_info_for_item
         ku_data = get_dynamic_ku_history_shelf()
         context['ku_counts'] = ku_data.get('counts', {})
+        context['ku_current_items'] = ku_data.get('ku_current_items', [])
+        context['ku_velocity'] = compute_ku_24h_velocity_snapshot(ku_data)
+        from .app_options import get_app_options
+        app_options = get_app_options()
+        context['app_options'] = app_options
+        context['app_options_json'] = json.dumps(app_options)
+        from .store_availability import (
+            ensure_store_availability_daemon_running,
+            get_already_ku_or_audio_exclusion_sets,
+            get_availability_map_for_items,
+            get_store_availability_counts,
+            get_worker_status_snapshot,
+        )
+        if app_options.get('store_avail_badges_enabled', True):
+            ensure_store_availability_daemon_running()
+        context['store_avail_counts'] = get_store_availability_counts()
+        context['store_avail_shelf_active'] = context['selected_shelf'] in ('avail_ku', 'avail_ku_audio', 'avail_audible', 'matchmaker_deals', 'book_series', 'next_in_series')
+        context['selected_mm_filter'] = (self.request.GET.get('mm_filter') or '').strip().lower()
+        if context['store_avail_shelf_active']:
+            context['store_avail_worker'] = get_worker_status_snapshot(auto_ensure=False)
         pub_owned_data = get_dynamic_publisher_owned_shelf()
         context['publisher_owned_counts'] = pub_owned_data.get('counts', {})
         context['missing_owned_total_count'] = len(
@@ -2229,12 +2312,26 @@ class DashboardView(ListView):
             get_all_audiobook_bookmarks_map,
             get_user_selected_cover_item_ids,
             is_conference_or_paper_collection_book,
+            lookup_audible_ownership_for_item,
             lookup_counterpart_for_item,
         )
         user_custom_cover_ids = get_user_selected_cover_item_ids([it.id for it in page_items]) if page_items else set()
-        audiobook_bm_map = get_all_audiobook_bookmarks_map() if page_items else {}
+        has_any_audio_on_page = any(
+            it.item_type in ('AUDIOBOOK', 'AUDIBLE')
+            or any(
+                str(f.file_path or '').startswith('/audiobooks/')
+                or (f.file_format or '').upper().lstrip('.') in ('M4B', 'MP3', 'M4A', 'OPUS', 'OGG', 'FLAC', 'WAV', 'AAC')
+                for f in it.files.all()
+            )
+            for it in page_items
+        ) if page_items else False
+        audiobook_bm_map = get_all_audiobook_bookmarks_map() if has_any_audio_on_page else {}
         enr_excl_set = enr_idx.get('excluded_from_needs_enriching_ids_set') or set()
         for it in page_items:
+            if it.cover_thumbnail and it.cover_thumbnail.startswith('data:image'):
+                it.cover_thumb_sig = f"{len(it.cover_thumbnail)}-{hashlib.md5(it.cover_thumbnail[:128].encode('utf-8', 'ignore')).hexdigest()[:8]}"
+            else:
+                it.cover_thumb_sig = ''
             it.is_interesting = str(it.id) in interesting_ids_set
             it.is_bad_metadata = str(it.id) in bad_metadata_ids_set
             it.has_custom_cover = str(it.id) in user_custom_cover_ids
@@ -2242,7 +2339,7 @@ class DashboardView(ListView):
             it.moon_bookmark_info = m_info if m_info else None
             amz_info = lookup_amazon_info_for_item(it)
             it.amazon_ownership_info = amz_info if amz_info else None
-            ku_info = lookup_ku_info_for_item(it)
+            ku_info = lookup_ku_info_for_item(it, ku_data=ku_data)
             it.ku_audio_info = ku_info if ku_info else None
             pub_info = lookup_publisher_owned_info_for_item(it)
             it.publisher_ownership_info = pub_info if pub_info else None
@@ -2256,6 +2353,7 @@ class DashboardView(ListView):
                 )
             )
             it.counterpart_info = lookup_counterpart_for_item(it, is_audiobook_override=it.is_audiobook)
+            it.audible_ownership_info = lookup_audible_ownership_for_item(it)
             ab_bm = audiobook_bm_map.get(str(it.id))
             if ab_bm and (float(ab_bm.get('progress_pct') or 0.0) > 0 or (ab_bm.get('bookmarks') or [])):
                 ab_bm = dict(ab_bm)
@@ -2344,6 +2442,24 @@ class DashboardView(ListView):
                         it.enrich_diag_json = json.dumps(diag_copy)
                         break
 
+        # Batch-load Amazon Kindle+ / Audible store availability flags for eligible BOOK items on this page
+        store_avail_map = get_availability_map_for_items(page_items) if page_items else {}
+        store_excl_sets = get_already_ku_or_audio_exclusion_sets() if page_items else {'all_excluded_ids': set()}
+        store_all_excl = store_excl_sets.get('all_excluded_ids') or set()
+        for it in page_items:
+            cid_s = str(it.id)
+            it.store_availability = store_avail_map.get(cid_s)
+            has_ebook_f = any(
+                not str(f.file_path or '').startswith('/audiobooks/')
+                and (f.file_format or '').upper().lstrip('.') not in ('DIR', 'M4B', 'MP3', 'M4A', 'OPUS', 'OGG', 'FLAC', 'WAV', 'AAC')
+                for f in it.files.all()
+            )
+            it.store_avail_eligible = (
+                it.item_type == 'BOOK'
+                and (has_ebook_f or not getattr(it, 'is_audiobook', False))
+                and cid_s not in store_all_excl
+            )
+
         from .opds import (
             attach_latest_edition_info_to_items,
             get_periodical_series_summary,
@@ -2425,6 +2541,35 @@ class DashboardView(ListView):
                 attach_latest_edition_info_to_items(page_items)
         except Exception:
             pass
+        if page_items:
+            has_ab_on_page = any(getattr(_it, 'item_type', '') == 'AUDIOBOOK' for _it in page_items)
+            _sup_map = {}
+            if has_ab_on_page and context.get('app_options', {}).get('rtm_superseded_banner_enabled', True):
+                try:
+                    from .read_to_me import find_superseded_read_to_me_audiobooks
+                    _sup_map = find_superseded_read_to_me_audiobooks()
+                except Exception:
+                    _sup_map = {}
+            _illus_idx = {}
+            if context.get('app_options', {}).get('scene_illustrations_enabled', True):
+                try:
+                    from .illustrations import get_illustrated_books_index, resolve_illustration_badge_for_item
+                    _illus_idx = get_illustrated_books_index()
+                except Exception:
+                    _illus_idx = {}
+            for _it in page_items:
+                _d = getattr(_it, 'description', None)
+                if _d and ('<' in _d or '&' in _d):
+                    _it.description = clean_html_description(_d, preserve_newlines=True)
+                if _sup_map and getattr(_it, 'item_type', '') == 'AUDIOBOOK':
+                    _sup_info = _sup_map.get(str(_it.id))
+                    if _sup_info:
+                        _it.superseded_by_real_audio = _sup_info
+                if _illus_idx:
+                    try:
+                        _it.illustration_info = resolve_illustration_badge_for_item(_it, _illus_idx)
+                    except Exception:
+                        _it.illustration_info = None
         tags_idx = get_enriched_tags_and_folders_index()
         context['enriched_tags'] = tags_idx.get('tag_counts', [])[:60]
         context['enriched_folders'] = get_virtual_folders_summary(vx_unlocked=vx_unlocked)
@@ -2434,14 +2579,17 @@ class DashboardView(ListView):
         elif vx_unlocked and 'Archive-X' in selected_folders:
             series_sublist = get_periodical_series_summary('Archive-X', vx_unlocked=True)
         context['periodical_series_list'] = series_sublist
-        try:
-            from .opds import get_periodical_toc_counts
-            active_per_folder = 'Archive-X' if (vx_unlocked and 'Archive-X' in selected_folders) else ('Periodicals' if 'Periodicals' in selected_folders else '')
-            context['periodical_toc_counts'] = get_periodical_toc_counts(
-                folder_filter=active_per_folder,
-                series_filter=context.get('selected_series') or '',
-            )
-        except Exception:
+        if context.get('is_periodical_scope') or 'Periodicals' in selected_folders or (vx_unlocked and 'Archive-X' in selected_folders):
+            try:
+                from .opds import get_periodical_toc_counts
+                active_per_folder = 'Archive-X' if (vx_unlocked and 'Archive-X' in selected_folders) else ('Periodicals' if 'Periodicals' in selected_folders else '')
+                context['periodical_toc_counts'] = get_periodical_toc_counts(
+                    folder_filter=active_per_folder,
+                    series_filter=context.get('selected_series') or '',
+                )
+            except Exception:
+                context['periodical_toc_counts'] = {'items_with_toc': 0, 'total_articles': 0}
+        else:
             context['periodical_toc_counts'] = {'items_with_toc': 0, 'total_articles': 0}
 
         if not context.get('items') and (
@@ -2556,6 +2704,20 @@ class SuggestAPIView(APIView):
                         py_compile.compile(str(py_f), doraise=True)
                     except Exception as comp_err:
                         return Response({'reloaded': False, 'error': str(comp_err)}, status=400)
+            try:
+                from django.db import connection
+                with connection.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT pg_terminate_backend(pid)
+                        FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND pid <> pg_backend_pid()
+                          AND (query ILIKE '%%ALTER TABLE%%' OR state = 'idle in transaction')
+                        """
+                    )
+            except Exception:
+                pass
             try:
                 os.kill(os.getppid(), signal.SIGHUP)
             except Exception:
@@ -2778,15 +2940,8 @@ def _pct(part: int, whole: int) -> float:
     return round((part / whole) * 100.0, 1)
 
 
-def _strip_html(text: str | None) -> str:
-    if not text:
-        return ''
-    import re as _re
-    import html as _html
-    cleaned = str(text).replace('\x00', '')
-    cleaned = _re.sub(r'<[^>]+>', ' ', cleaned)
-    cleaned = _html.unescape(cleaned).replace('\x00', '')
-    return _re.sub(r'\s+', ' ', cleaned).strip()
+def _strip_html(text: str | None, preserve_newlines: bool = False) -> str:
+    return clean_html_description(text, preserve_newlines=preserve_newlines)
 
 
 def _serialize_conversion_rows(rows) -> list[dict]:
@@ -3469,7 +3624,9 @@ def get_conversion_and_import_status(vx_unlocked: bool = False, force_refresh: b
                 })
                 for _scp in status_cache_paths:
                     try:
-                        _scp.write_text(raw_disk, encoding='utf-8')
+                        _tmp_scp = _scp.with_suffix(f'.tmp.{os.getpid()}')
+                        _tmp_scp.write_text(raw_disk, encoding='utf-8')
+                        os.replace(_tmp_scp, _scp)
                         _DASHBOARD_HEAVY_CACHE['loaded_mtime'] = _scp.stat().st_mtime
                     except Exception:
                         continue
@@ -3488,19 +3645,25 @@ def get_conversion_and_import_status(vx_unlocked: bool = False, force_refresh: b
     _cur_cat_gen = float(((_DASHBOARD_HEAVY_CACHE.get('catalog_summary') or {}).get('generated_epoch')) or 0.0)
     if _cur_cat_gen > 0.0:
         cat_summary_age_s = max(0.0, _time.time() - _cur_cat_gen)
-    need_sync_cat = (
-        force_refresh
-        or _DASHBOARD_HEAVY_CACHE['catalog_summary'] is None
-        or _cur_cat_gen <= 0.0
-        or 'pure_mags_needs_enriching' not in ((_DASHBOARD_HEAVY_CACHE.get('catalog_summary') or {}).get('catalog_agg') or {})
-        or cat_summary_age_s > 300.0
-        or (last_mut_ts > _cur_cat_gen and cat_summary_age_s > 10.0)
+    has_valid_cat_cache = (
+        _DASHBOARD_HEAVY_CACHE['catalog_summary'] is not None
+        and 'pure_mags_needs_enriching' in ((_DASHBOARD_HEAVY_CACHE.get('catalog_summary') or {}).get('catalog_agg') or {})
+    )
+    need_sync_cat = (force_refresh or not has_valid_cat_cache)
+    need_bg_cat = (
+        not need_sync_cat
+        and (
+            _cur_cat_gen <= 0.0
+            or cat_summary_age_s > 60.0
+            or last_mut_ts > _cur_cat_gen
+            or now_mono >= _DASHBOARD_HEAVY_CACHE['expires_at']
+        )
     )
     if need_sync_cat:
         _compute_and_save_status_heavy_cache()
-    elif now_mono >= _DASHBOARD_HEAVY_CACHE['expires_at'] and not _DASHBOARD_HEAVY_CACHE.get('_cat_refreshing'):
+    elif need_bg_cat and not _DASHBOARD_HEAVY_CACHE.get('_cat_refreshing'):
         _DASHBOARD_HEAVY_CACHE['_cat_refreshing'] = True
-        _DASHBOARD_HEAVY_CACHE['expires_at'] = now_mono + 120.0
+        _DASHBOARD_HEAVY_CACHE['expires_at'] = now_mono + 60.0
         import threading
         threading.Thread(target=_compute_and_save_status_heavy_cache, daemon=True).start()
 
@@ -3681,7 +3844,9 @@ def get_conversion_and_import_status(vx_unlocked: bool = False, force_refresh: b
                     })
                     for _scp in status_cache_paths:
                         try:
-                            _scp.write_text(raw_disk, encoding='utf-8')
+                            _tmp_scp = _scp.with_suffix(f'.tmp.{os.getpid()}')
+                            _tmp_scp.write_text(raw_disk, encoding='utf-8')
+                            os.replace(_tmp_scp, _scp)
                             _DASHBOARD_HEAVY_CACHE['loaded_mtime'] = _scp.stat().st_mtime
                         except Exception:
                             continue
@@ -4675,11 +4840,17 @@ def get_conversion_and_import_status(vx_unlocked: bool = False, force_refresh: b
     ])
 
     backup_fast = _get_backup_summary_pill()
+    try:
+        from .store_availability import get_worker_status_snapshot
+        store_avail_fast = get_worker_status_snapshot(auto_ensure=True)
+    except Exception:
+        store_avail_fast = {}
 
     return {
         'generated_at': now_dt.strftime('%Y-%m-%d %H:%M:%S %Z'),
         'vx_unlocked': bool(vx_unlocked),
         'backup': backup_fast,
+        'store_availability': store_avail_fast,
         'features': features_summary,
         'scanner': {
             'is_scanning': is_scanning,
@@ -4759,6 +4930,10 @@ class StatusDashboardView(_VxSessionDispatchMixin, TemplateView):
         vx_unlocked = bool(self.request.session.get('vx_unlocked', False))
         force_ref = str(self.request.GET.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
         context['vx_unlocked'] = vx_unlocked
+        from .app_options import get_app_options
+        app_options = get_app_options()
+        context['app_options'] = app_options
+        context['app_options_json'] = json.dumps(app_options)
         context['dashboard'] = get_conversion_and_import_status(vx_unlocked=vx_unlocked, force_refresh=force_ref)
         return context
 
@@ -5453,7 +5628,7 @@ def get_unenriched_books_waterfall_status(force_refresh: bool = False) -> dict:
     import threading as _threading
     import time as _time
 
-    _TTL_FRESH = 60.0     # 60s fresh; after 60s serve cached snapshot immediately (<5ms) & refresh in background
+    _TTL_FRESH = 600.0    # 10m fresh; after 10m serve cached snapshot immediately (<5ms) & refresh in background
     _TTL_STALE = 86400.0  # Serve stale up to 24h while at most 1 worker refreshes in background
     _LOCK_PATH = Path('/tmp/mylibrary_unenriched_waterfall.lock')
 
@@ -5608,7 +5783,7 @@ def _get_cached_unenriched_summary(allow_sync: bool = False) -> dict | None:
         cached_rem = int((cached.get('totals') or {}).get('total') or 0)
         # Use a 3-minute TTL when the remaining queue is small (<= 500 books) so completion
         # reflects quickly on Status Dashboard, while keeping 4h during large backlog churn.
-        ttl_s = 180.0 if (0 < cached_rem <= 500) else 14400.0
+        ttl_s = 1800.0 if (0 < cached_rem <= 500) else 14400.0
         if age_s > ttl_s and not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
             def _bg():
                 try:
@@ -6069,6 +6244,8 @@ def _read_snapshot_details(snap_dir: Path, tier: str, is_latest: bool) -> dict:
         'snapshot_date': str(manifest.get('snapshot_date') or ''),
         'snapshot_timestamp': str(manifest.get('snapshot_timestamp') or ''),
         'iso_week': str(manifest.get('iso_week') or ''),
+        'backup_mode': str(manifest.get('backup_mode') or ''),
+        'base_snapshot': str(manifest.get('base_snapshot') or ''),
         'created_at_est': _format_est_timestamp(created_utc, include_tz=True),
         'verified': bool(manifest.get('verified', bool(sha_map))),
         'checksum_count': len(sha_map),
@@ -6148,7 +6325,7 @@ def _parse_backup_log_history(log_lines: list[str]) -> list[dict]:
             cur['duration_human'] = _format_human_duration(dur_s)
             cur['size_human'] = m_ok.group(2).strip()
             cur['last_step'] = '[6/6] Verified & Promoted'
-            cur['summary'] = 'All 6 stages verified (pg_restore TOC + SQLite quick_check + SHA-256)'
+            cur['summary'] = 'All 6 stages verified (pg_verifybackup + SQLite quick_check + SHA-256)'
             continue
         m_er = err_re.search(body)
         if m_er:
@@ -6393,8 +6570,8 @@ def get_backup_activity_data() -> dict:
         'schedule': {
             'task_name': 'MyLibrary Daily & Weekly Backup (Synology Task Scheduler)',
             'daily_time_est': '03:15 AM EST',
-            'weekly_policy': 'Every Sunday (hardlinked cp -al zero-extra-space promotion, up to 2 weeks)',
-            'daily_policy': 'Rotating 2 verified distinct daily copies (stage-and-verify first)',
+            'weekly_policy': 'Every Sunday — PostgreSQL 18 FULL pg_basebackup (throttled 64 MB/s, pg_verifybackup, up to 2 weeks)',
+            'daily_policy': 'Mon–Sat — PostgreSQL 18 INCREMENTAL pg_basebackup anchored to weekly full (rotating 2 verified copies)',
             'next_daily_at': next_daily_dt.strftime('%Y-%m-%d %H:%M:%S %Z'),
             'next_daily_iso': next_daily_dt.isoformat(),
             'next_daily_in_seconds': next_daily_in_sec,
@@ -9890,12 +10067,27 @@ class WishlistCheckAPIView(APIView):
             key = str(b.get('key') or b.get('asin') or b.get('id') or idx)
             raw_asin = re.sub(r'[^A-Za-z0-9]', '', str(b.get('asin') or '')).upper()
             raw_isbn = re.sub(r'[^0-9Xx]', '', str(b.get('isbn') or '')).upper()
+            is_audible_query = bool(b.get('is_audible_query'))
+
+            cand_asins = set()
+            if raw_asin:
+                cand_asins.add(raw_asin)
+            raw_alt_asins = b.get('alt_asins') or []
+            if isinstance(raw_alt_asins, str):
+                raw_alt_asins = [x.strip() for x in raw_alt_asins.split(',') if x.strip()]
+            for aa in raw_alt_asins:
+                ca_alt = re.sub(r'[^A-Za-z0-9]', '', str(aa or '')).upper()
+                if len(ca_alt) in (10, 13):
+                    cand_asins.add(ca_alt)
 
             cand_isbns = set()
             if len(raw_isbn) in (10, 13):
                 cand_isbns.add(raw_isbn)
-            if len(raw_asin) == 10 and raw_asin[:9].isdigit():
-                cand_isbns.add(raw_asin)
+            for ca_chk in list(cand_asins):
+                if len(ca_chk) == 10 and ca_chk[:9].isdigit():
+                    cand_isbns.add(ca_chk)
+                elif len(ca_chk) == 13 and ca_chk.isdigit():
+                    cand_isbns.add(ca_chk)
             for ci in list(cand_isbns):
                 if len(ci) == 10:
                     i13 = _isbn10_to_isbn13(ci)
@@ -9920,8 +10112,7 @@ class WishlistCheckAPIView(APIView):
                     pass
             pub_year = raw_pub_year or det_year
 
-            if raw_asin:
-                all_asins.add(raw_asin)
+            all_asins.update(cand_asins)
             all_isbns.update(cand_isbns)
             if full_t:
                 exact_titles_lower.add(full_t.lower())
@@ -9931,7 +10122,9 @@ class WishlistCheckAPIView(APIView):
             parsed_entries.append({
                 'key': key,
                 'raw_asin': raw_asin,
+                'cand_asins': cand_asins,
                 'cand_isbns': cand_isbns,
+                'is_audible_query': is_audible_query,
                 'orig_title': _clean_single_line(b.get('title') or ''),
                 'full_title': full_t,
                 'base_title': base_t,
@@ -9952,7 +10145,7 @@ class WishlistCheckAPIView(APIView):
                 q_id |= Q(asin__in=list(all_asins))
             if all_isbns:
                 q_id |= Q(isbn__in=list(all_isbns)) | Q(asin__in=list(all_isbns))
-            for it in CatalogItem.objects.filter(q_id).order_by().prefetch_related('files')[:500]:
+            for it in CatalogItem.objects.filter(q_id).defer('cover_thumbnail', 'description').order_by().prefetch_related('files')[:500]:
                 if not _is_usable_library_item(it):
                     continue
                 if it.asin:
@@ -9965,12 +10158,18 @@ class WishlistCheckAPIView(APIView):
                     by_isbn.setdefault(ci, []).append(it)
 
         # Batch Title / Prefix / Author lookup across all entries that did not already match by ISBN/ASIN
+        # (Also always include `is_audible_query` entries so an Audible ASIN match still finds the paired Ebook row for Kindle+ availability!)
         need_title_entries = [
             e for e in parsed_entries
             if e['base_title']
             and len(e['base_title']) >= 3
-            and not any(ci in by_isbn for ci in e['cand_isbns'])
-            and not (e['raw_asin'] and e['raw_asin'] in by_asin)
+            and (
+                e.get('is_audible_query')
+                or (
+                    not any(ci in by_isbn for ci in e['cand_isbns'])
+                    and not any(ca in by_asin for ca in e['cand_asins'])
+                )
+            )
         ]
 
         cands_by_norm_base: dict[str, list[CatalogItem]] = {}
@@ -10008,12 +10207,13 @@ class WishlistCheckAPIView(APIView):
                 for it_obj in (
                     CatalogItem.objects.annotate(_up_title=Upper('title'))
                     .filter(_up_title__in=list(upper_titles)[:400])
+                    .defer('cover_thumbnail', 'description')
                     .order_by()
                     .prefetch_related('files')[:400]
                 ):
                     _index_batch_cand(it_obj)
             elif indexed_variants:
-                for it_obj in CatalogItem.objects.filter(title__in=list(indexed_variants)[:600]).order_by().prefetch_related('files')[:400]:
+                for it_obj in CatalogItem.objects.filter(title__in=list(indexed_variants)[:600]).defer('cover_thumbnail', 'description').order_by().prefetch_related('files')[:400]:
                     _index_batch_cand(it_obj)
             t_q2 = _t.monotonic()
 
@@ -10025,6 +10225,7 @@ class WishlistCheckAPIView(APIView):
                         where=["UPPER(TRIM(SPLIT_PART(SPLIT_PART(title, ':', 1), ' (', 1))) = ANY(%s)"],
                         params=[up_list],
                     )
+                    .defer('cover_thumbnail', 'description')
                     .order_by()
                     .prefetch_related('files')[:400]
                 ):
@@ -10039,6 +10240,14 @@ class WishlistCheckAPIView(APIView):
             }
 
         results = []
+        pub_shelf = {}
+        lookup_pub_fn = None
+        try:
+            from .opds import get_dynamic_publisher_owned_shelf, lookup_publisher_owned_info_for_item
+            pub_shelf = get_dynamic_publisher_owned_shelf() or {}
+            lookup_pub_fn = lookup_publisher_owned_info_for_item
+        except Exception:
+            pub_shelf = {}
         for entry in parsed_entries:
             matched_items: list[CatalogItem] = []
             other_edition_items: list[tuple[CatalogItem, str]] = []
@@ -10064,13 +10273,13 @@ class WishlistCheckAPIView(APIView):
                 for it in by_isbn.get(ci, []):
                     _add_item(it, 'isbn')
 
-            # 2. Exact ASIN match
-            if entry['raw_asin']:
-                for it in by_asin.get(entry['raw_asin'], []):
+            # 2. Exact ASIN match (primary + alt_asins)
+            for ca_val in entry['cand_asins']:
+                for it in by_asin.get(ca_val, []):
                     _add_item(it, 'asin')
 
             # 3. Title + Author / Base-Title match from batched in-memory candidate map
-            if not matched_items and entry['base_title'] and len(entry['base_title']) >= 3:
+            if (not matched_items or entry.get('is_audible_query')) and entry['base_title'] and len(entry['base_title']) >= 3:
                 sname = entry['surname']
                 norm_bt = entry['norm_base_title']
                 norm_ft = entry['norm_full_title']
@@ -10176,8 +10385,15 @@ class WishlistCheckAPIView(APIView):
                         continue
 
                     # Conflict 2: Both have ASINs and they do NOT match -> Different book or edition!
+                    # (Exception: Audible Audiobook ASINs naturally differ from Kindle Ebook ASINs of the same work.)
                     it_asin_clean = re.sub(r'[^A-Za-z0-9]', '', str(it.asin or '')).upper()
-                    if entry['raw_asin'] and it_asin_clean and entry['raw_asin'] != it_asin_clean:
+                    if (
+                        entry['cand_asins']
+                        and it_asin_clean
+                        and it_asin_clean not in entry['cand_asins']
+                        and not entry.get('is_audible_query')
+                        and it.item_type != 'AUDIOBOOK'
+                    ):
                         _add_other_edition(it, f"Different ASIN ({it_asin_clean})")
                         continue
 
@@ -10231,9 +10447,12 @@ class WishlistCheckAPIView(APIView):
             def _serialize_match_obj(it: CatalogItem, note: str = '') -> dict:
                 files_data = []
                 is_enr = False
+                is_rtm_item = 'read-to-me' in str(it.publisher or '').lower()
                 for fl in _get_valid_item_files(it):
                     if not is_enr and fl.file_path and is_file_enriched(fl.file_path):
                         is_enr = True
+                    if '[read-to-me]' in str(fl.file_path or '').lower() or '[read-to-me]' in str(fl.file_name or '').lower():
+                        is_rtm_item = True
                     fmt = (fl.file_format or '').upper()
                     files_data.append({
                         'id': str(fl.id),
@@ -10257,6 +10476,7 @@ class WishlistCheckAPIView(APIView):
                     'pub_year': pub_year_val,
                     'item_type': it.item_type,
                     'is_enriched': is_enr,
+                    'is_read_to_me': is_rtm_item,
                     'note': note,
                     'formats': [f['file_format'] for f in files_data if f['file_format']],
                     'files': files_data,
@@ -10306,14 +10526,13 @@ class WishlistCheckAPIView(APIView):
             # Check if this book is also owned in Packt / Springer Owned shelves (synced via sync_owned.bat)
             server_owned_sources = []
             try:
-                from .opds import get_dynamic_publisher_owned_shelf, lookup_publisher_owned_info_for_item
-                pub_shelf = get_dynamic_publisher_owned_shelf()
-                for it_m in matched_items:
-                    p_info = lookup_publisher_owned_info_for_item(it_m)
-                    if p_info:
-                        lbl = p_info.get('short_badge') or ('Owned on Springer' if 'SPRINGER' in str(p_info.get('source', '')).upper() else 'Owned on Packt')
-                        if lbl not in server_owned_sources:
-                            server_owned_sources.append(lbl)
+                if lookup_pub_fn is not None:
+                    for it_m in matched_items:
+                        p_info = lookup_pub_fn(it_m)
+                        if p_info:
+                            lbl = p_info.get('short_badge') or ('Owned on Springer' if 'SPRINGER' in str(p_info.get('source', '')).upper() else 'Owned on Packt')
+                            if lbl not in server_owned_sources:
+                                server_owned_sources.append(lbl)
                 if not server_owned_sources:
                     for ci_code in sorted_isbns:
                         p_info = (pub_shelf.get('by_isbn') or {}).get(ci_code)
@@ -10352,12 +10571,390 @@ class WishlistCheckAPIView(APIView):
                 'annas_isbn_query': primary_isbn,
                 'annas_title_query': annas_title_q,
                 'annas_title_only_query': title_core,
-                'annas_search_url': f"https://annas-archive.pk/search?q={urllib.parse.quote_plus(annas_q)}",
-                'annas_isbn_search_url': f"https://annas-archive.pk/search?q={urllib.parse.quote_plus(primary_isbn)}" if primary_isbn else '',
-                'annas_title_search_url': f"https://annas-archive.pk/search?q={urllib.parse.quote_plus(annas_title_q or title_core)}" if (annas_title_q or title_core) else '',
+                'annas_search_url': '',
+                'annas_isbn_search_url': '',
+                'annas_title_search_url': '',
                 'matches': serialized_matches,
                 'other_editions': serialized_other_editions,
             })
+
+        # Batch-load NAS Audiobook index, Synced Amazon/Audible shelf, Store Availability, and KU Borrow History
+        # once across all entries so every result gets rich `audio_status` in O(1) per-item time!
+        nas_audio_by_id: dict[str, dict] = {}
+        nas_audio_by_code: dict[str, list[str]] = {}
+        nas_audio_by_norm: dict[str, list[tuple[str, set, Any]]] = {}
+        nas_audio_by_base: dict[str, list[tuple[str, set, Any]]] = {}
+        xref_b2a: dict[str, list[dict]] = {}
+        try:
+            from .opds import _refresh_in_memory_audio_lookup, get_book_audiobook_crossref_index
+            ab_lk = _refresh_in_memory_audio_lookup()
+            for aid_k, a_meta in (ab_lk.get('audio_items') or {}).items():
+                if (a_meta or {}).get('item_type') == 'AUDIOBOOK' and not (a_meta or {}).get('is_read_to_me'):
+                    nas_audio_by_id[str(aid_k)] = a_meta
+            for cd_k, aid_list in (ab_lk.get('audio_by_code') or {}).items():
+                filt_a = [str(a) for a in (aid_list or []) if str(a) in nas_audio_by_id]
+                if filt_a:
+                    nas_audio_by_code[str(cd_k).upper()] = filt_a
+            for nt_k, tup_list in (ab_lk.get('audio_by_norm') or {}).items():
+                filt_t = [(str(a), s, v) for (a, s, v) in (tup_list or []) if str(a) in nas_audio_by_id]
+                if filt_t:
+                    nas_audio_by_norm[nt_k] = filt_t
+            for bt_k, tup_list in (ab_lk.get('audio_by_base') or {}).items():
+                filt_b = [(str(a), s, v) for (a, s, v) in (tup_list or []) if str(a) in nas_audio_by_id]
+                if filt_b:
+                    nas_audio_by_base[bt_k] = filt_b
+            xref_idx = get_book_audiobook_crossref_index(allow_blocking=False)
+            raw_b2a = xref_idx.get('book_to_audios') or {}
+            xref_b2a = {
+                bid: [a for a in (alist or []) if not (a or {}).get('is_read_to_me')]
+                for bid, alist in raw_b2a.items()
+            }
+        except Exception:
+            pass
+
+        amz_by_asin: dict[str, list[dict]] = {}
+        amz_by_cid: dict[str, list[dict]] = {}
+        amz_by_norm_title: dict[str, list[dict]] = {}
+        try:
+            import json as _json_amz
+            from .opds import _get_amazon_state_file_path
+            st_p = _get_amazon_state_file_path()
+            if st_p.exists():
+                for rec in (_json_amz.loads(st_p.read_text(encoding='utf-8')) or []):
+                    if not isinstance(rec, dict) or rec.get('is_missing_owned'):
+                        continue
+                    ra = str(rec.get('asin') or '').strip().upper()
+                    if ra:
+                        amz_by_asin.setdefault(ra, []).append(rec)
+                    rcid = str(rec.get('catalog_item_id') or '').strip()
+                    if rcid:
+                        amz_by_cid.setdefault(rcid, []).append(rec)
+                    rnt = str(rec.get('norm_title') or _norm_lookup_str(rec.get('title') or '')).strip()
+                    if rnt:
+                        amz_by_norm_title.setdefault(rnt, []).append(rec)
+                        rbt = _norm_lookup_str(re.split(r'[:(\[\-–—]', rec.get('title') or '', maxsplit=1)[0])
+                        if rbt and rbt != rnt and len(rbt) >= 4:
+                            amz_by_norm_title.setdefault(rbt, []).append(rec)
+        except Exception:
+            pass
+
+        all_matched_cids: list[str] = []
+        all_lookup_codes: set[str] = set(all_asins) | set(all_isbns)
+        for r_tmp in results:
+            for m_tmp in (r_tmp.get('matches') or []):
+                mcid = str(m_tmp.get('id') or '').strip()
+                if mcid:
+                    all_matched_cids.append(mcid)
+                for m_cd in (m_tmp.get('asin'), m_tmp.get('isbn')):
+                    c_up = re.sub(r'[^A-Za-z0-9]', '', str(m_cd or '')).upper()
+                    if c_up:
+                        all_lookup_codes.add(c_up)
+
+        avail_by_cid: dict[str, dict] = {}
+        avail_by_asin: dict[str, dict] = {}
+        ku_by_asin: dict[str, dict] = {}
+        ku_by_cid: dict[str, dict] = {}
+        ku_by_norm_title: dict[str, list[dict]] = {}
+        try:
+            from django.db import connection as _dj_conn
+            with _dj_conn.cursor() as cur:
+                if all_matched_cids or all_lookup_codes:
+                    code_list = sorted(c for c in all_lookup_codes if c)
+                    cid_list = sorted(set(all_matched_cids))
+                    cur.execute(
+                        """
+                        SELECT catalog_item_id::text, is_kindle_plus, is_kindle_plus_audio, is_audible_purchasable,
+                               amazon_asin, amazon_price, audible_asin, audible_price,
+                               series_title, series_position, series_total, amazon_checked,
+                               is_matchmaker_deal, matchmaker_price, matchmaker_list_price, matchmaker_savings,
+                               prev_matchmaker_price, matchmaker_price_dropped_at
+                          FROM catalog_book_availability
+                         WHERE catalog_item_id::text = ANY(%s)
+                            OR (amazon_asin <> '' AND UPPER(amazon_asin) = ANY(%s))
+                            OR (audible_asin <> '' AND UPPER(audible_asin) = ANY(%s))
+                        """,
+                        [cid_list, code_list, code_list],
+                    )
+                    for (
+                        a_cid, a_ku, a_kua, a_audp, a_amz_asin, a_amz_pr,
+                        a_aud_asin, a_aud_pr, a_ser_t, a_ser_pos, a_ser_tot, a_amz_chk,
+                        a_mm_deal, a_mm_pr, a_mm_lpr, a_mm_sav, a_mm_prev, a_mm_drop,
+                    ) in cur.fetchall():
+                        av_rec = {
+                            'catalog_item_id': str(a_cid),
+                            'is_kindle_plus': bool(a_ku),
+                            'is_kindle_plus_audio': bool(a_kua),
+                            'is_audible_purchasable': bool(a_audp),
+                            'amazon_asin': str(a_amz_asin or '').strip().upper(),
+                            'amazon_price': str(a_amz_pr or '').strip(),
+                            'audible_asin': str(a_aud_asin or '').strip().upper(),
+                            'audible_price': str(a_aud_pr or '').strip(),
+                            'series_title': str(a_ser_t or '').strip(),
+                            'series_position': str(a_ser_pos or '').strip(),
+                            'series_total': int(a_ser_tot or 0),
+                            'amazon_checked': bool(a_amz_chk),
+                            'is_matchmaker_deal': bool(a_mm_deal),
+                            'matchmaker_price': str(a_mm_pr or '').strip(),
+                            'matchmaker_list_price': str(a_mm_lpr or '').strip(),
+                            'matchmaker_savings': str(a_mm_sav or '').strip(),
+                            'prev_matchmaker_price': str(a_mm_prev or '').strip(),
+                            'price_dropped': bool(a_mm_prev and a_mm_drop is not None),
+                        }
+                        avail_by_cid[str(a_cid)] = av_rec
+                        if av_rec['amazon_asin']:
+                            avail_by_asin[av_rec['amazon_asin']] = av_rec
+                        if av_rec['audible_asin']:
+                            avail_by_asin[av_rec['audible_asin']] = av_rec
+
+                norm_titles_for_ku = sorted({
+                    e['norm_base_title'] for e in parsed_entries if e.get('norm_base_title') and len(e['norm_base_title']) >= 4
+                })
+                if all_matched_cids or all_lookup_codes or norm_titles_for_ku:
+                    cur.execute(
+                        """
+                        SELECT UPPER(asin), title, author, status, borrowed_on,
+                               has_audiobook, in_mylibrary_audiobook, matched_book_id, matched_audiobook_id
+                          FROM catalog_ku_borrowed_items
+                         WHERE UPPER(asin) = ANY(%s)
+                            OR matched_book_id = ANY(%s)
+                            OR matched_audiobook_id = ANY(%s)
+                        """,
+                        [sorted(all_lookup_codes), sorted(set(all_matched_cids)), sorted(set(all_matched_cids))],
+                    )
+                    ku_rows = list(cur.fetchall())
+                    if norm_titles_for_ku:
+                        cur.execute(
+                            """
+                            SELECT UPPER(asin), title, author, status, borrowed_on,
+                                   has_audiobook, in_mylibrary_audiobook, matched_book_id, matched_audiobook_id
+                              FROM catalog_ku_borrowed_items
+                             WHERE TRIM(REGEXP_REPLACE(LOWER(SPLIT_PART(SPLIT_PART(title, ':', 1), ' (', 1)), '[^a-z0-9]+', ' ', 'g')) = ANY(%s)
+                            """,
+                            [norm_titles_for_ku],
+                        )
+                        ku_rows.extend(cur.fetchall())
+                    for k_asin, k_t, k_a, k_state, k_bon, k_inc_aud, k_has_loc, k_bid, k_aid in ku_rows:
+                        k_rec = {
+                            'asin': str(k_asin or '').strip().upper(),
+                            'title': str(k_t or '').strip(),
+                            'authors': str(k_a or '').strip(),
+                            'loan_state': str(k_state or '').strip(),
+                            'borrowed_on': str(k_bon or '').strip(),
+                            'includes_audiobook': bool(k_inc_aud),
+                            'has_local_audiobook': bool(k_has_loc),
+                            'matched_book_id': str(k_bid or '').strip(),
+                            'matched_audiobook_id': str(k_aid or '').strip(),
+                        }
+                        if k_rec['asin']:
+                            ku_by_asin[k_rec['asin']] = k_rec
+                        if k_rec['matched_book_id']:
+                            ku_by_cid[k_rec['matched_book_id']] = k_rec
+                        if k_rec['matched_audiobook_id']:
+                            ku_by_cid[k_rec['matched_audiobook_id']] = k_rec
+                        k_nt = _norm_lookup_str(re.split(r'[:(\[]', k_rec['title'], maxsplit=1)[0])
+                        if k_nt:
+                            ku_by_norm_title.setdefault(k_nt, []).append(k_rec)
+        except Exception:
+            pass
+
+        for idx_r, res_obj in enumerate(results):
+            ent = parsed_entries[idx_r]
+            ent_codes = set(ent['cand_asins']) | set(ent['cand_isbns'])
+            ent_cids = []
+            has_nas_ebook = False
+            found_nas_audio = None
+
+            for m_obj in (res_obj.get('matches') or []):
+                mcid = str(m_obj.get('id') or '').strip()
+                if mcid:
+                    ent_cids.append(mcid)
+                for m_cd in (m_obj.get('asin'), m_obj.get('isbn')):
+                    c_up = re.sub(r'[^A-Za-z0-9]', '', str(m_cd or '')).upper()
+                    if c_up:
+                        ent_codes.add(c_up)
+                m_type = str(m_obj.get('item_type') or '').upper()
+                m_fmts = [str(f).upper() for f in (m_obj.get('formats') or [])]
+                if (m_type == 'AUDIOBOOK' or any(f in ('M4B', 'MP3', 'M4A', 'OPUS', 'FLAC') for f in m_fmts)) and not m_obj.get('is_read_to_me'):
+                    if found_nas_audio is None:
+                        found_nas_audio = {
+                            'id': mcid,
+                            'title': m_obj.get('title') or '',
+                            'authors': m_obj.get('authors') or '',
+                            'asin': m_obj.get('asin') or '',
+                        }
+                elif m_type == 'BOOK' or any(f in ('EPUB', 'PDF', 'AZW3', 'AZW', 'MOBI') for f in m_fmts):
+                    has_nas_ebook = True
+                if found_nas_audio is None and mcid in xref_b2a:
+                    for x_aud in (xref_b2a.get(mcid) or []):
+                        xid = str((x_aud or {}).get('id') or '')
+                        if xid in nas_audio_by_id:
+                            na = nas_audio_by_id[xid]
+                            found_nas_audio = {
+                                'id': xid,
+                                'title': na.get('title') or '',
+                                'authors': na.get('authors') or '',
+                                'asin': '',
+                            }
+                            break
+
+            # Direct NAS /audiobooks check by ASIN/ISBN or (title, surname)
+            if found_nas_audio is None:
+                for cd_v in ent_codes:
+                    for aid_hit in (nas_audio_by_code.get(cd_v) or []):
+                        na = nas_audio_by_id.get(aid_hit)
+                        if na:
+                            found_nas_audio = {
+                                'id': aid_hit,
+                                'title': na.get('title') or '',
+                                'authors': na.get('authors') or '',
+                                'asin': cd_v,
+                            }
+                            break
+                    if found_nas_audio:
+                        break
+            if found_nas_audio is None and ent['norm_base_title']:
+                sname = ent['surname']
+                for bucket_map, key_n in ((nas_audio_by_norm, ent['norm_full_title']), (nas_audio_by_norm, ent['norm_base_title']), (nas_audio_by_base, ent['norm_base_title'])):
+                    if not key_n:
+                        continue
+                    for aid_hit, a_surns, _vol in (bucket_map.get(key_n) or []):
+                        if sname and a_surns and sname not in a_surns:
+                            continue
+                        if not sname and len(key_n.split()) < 3:
+                            continue
+                        na = nas_audio_by_id.get(aid_hit)
+                        if na:
+                            found_nas_audio = {
+                                'id': aid_hit,
+                                'title': na.get('title') or '',
+                                'authors': na.get('authors') or '',
+                                'asin': '',
+                            }
+                            break
+                    if found_nas_audio:
+                        break
+
+            # Synced Amazon / Audible / Kindle+ ownership check
+            purchased_on_audible = False
+            in_audible_plus = False
+            purchased_on_kindle = False
+            in_synced_kindle_plus = False
+            amz_hits: list[dict] = []
+            seen_amz_asins = set()
+            for cd_v in ent_codes:
+                for rec in (amz_by_asin.get(cd_v) or []):
+                    rk = f"{rec.get('item_type')}:{rec.get('asin')}"
+                    if rk not in seen_amz_asins:
+                        seen_amz_asins.add(rk)
+                        amz_hits.append(rec)
+            for mcid in ent_cids:
+                for rec in (amz_by_cid.get(mcid) or []):
+                    rk = f"{rec.get('item_type')}:{rec.get('asin')}"
+                    if rk not in seen_amz_asins:
+                        seen_amz_asins.add(rk)
+                        amz_hits.append(rec)
+            if ent['norm_base_title']:
+                for rec in (amz_by_norm_title.get(ent['norm_full_title']) or []) + (amz_by_norm_title.get(ent['norm_base_title']) or []):
+                    if ent['surname']:
+                        _, rec_surn = _clean_wishlist_author(rec.get('authors') or '')
+                        if rec_surn and rec_surn != ent['surname']:
+                            continue
+                    elif len(ent['norm_base_title'].split()) < 3:
+                        continue
+                    rk = f"{rec.get('item_type')}:{rec.get('asin')}"
+                    if rk not in seen_amz_asins:
+                        seen_amz_asins.add(rk)
+                        amz_hits.append(rec)
+            for rec in amz_hits:
+                it_tp = str(rec.get('item_type') or '').upper()
+                orig_tp = str(rec.get('origin_type') or '').upper()
+                if it_tp == 'AUDIBLE':
+                    if orig_tp == 'AUDIBLE_PLUS' or bool(rec.get('is_kindle_plus')):
+                        in_audible_plus = True
+                    else:
+                        purchased_on_audible = True
+                elif it_tp == 'KINDLE':
+                    if bool(rec.get('is_kindle_plus')) or orig_tp in ('KINDLE_UNLIMITED', 'KINDLE_PLUS', 'PRIME_READING'):
+                        in_synced_kindle_plus = True
+                    else:
+                        purchased_on_kindle = True
+
+            # Store availability (`catalog_book_availability`) + KU borrow history (`catalog_ku_borrowed_items`)
+            av_hit = None
+            for mcid in ent_cids:
+                if mcid in avail_by_cid:
+                    av_hit = avail_by_cid[mcid]
+                    if av_hit.get('is_kindle_plus_audio') or av_hit.get('is_kindle_plus'):
+                        break
+            if av_hit is None:
+                for cd_v in ent_codes:
+                    if cd_v in avail_by_asin:
+                        av_hit = avail_by_asin[cd_v]
+                        break
+
+            ku_hit = None
+            for cd_v in ent_codes:
+                if cd_v in ku_by_asin:
+                    ku_hit = ku_by_asin[cd_v]
+                    break
+            if ku_hit is None:
+                for mcid in ent_cids:
+                    if mcid in ku_by_cid:
+                        ku_hit = ku_by_cid[mcid]
+                        break
+            if ku_hit is None and ent['norm_base_title'] in ku_by_norm_title:
+                for cand_ku in ku_by_norm_title[ent['norm_base_title']]:
+                    if ent['surname']:
+                        _, ksurn = _clean_wishlist_author(cand_ku.get('authors') or '')
+                        if ksurn and ksurn != ent['surname']:
+                            continue
+                    ku_hit = cand_ku
+                    break
+
+            is_ku = bool(
+                (av_hit and av_hit.get('is_kindle_plus'))
+                or (ku_hit is not None)
+                or in_synced_kindle_plus
+            )
+            is_ku_audio = bool(
+                (av_hit and av_hit.get('is_kindle_plus_audio'))
+                or (ku_hit and ku_hit.get('includes_audiobook'))
+            )
+
+            res_obj['audio_status'] = {
+                'has_nas_audiobook': found_nas_audio is not None,
+                'nas_audiobook': found_nas_audio,
+                'has_nas_ebook': has_nas_ebook,
+                'purchased_on_audible': purchased_on_audible,
+                'in_audible_plus': in_audible_plus,
+                'purchased_on_kindle': purchased_on_kindle,
+                'in_synced_kindle_plus': in_synced_kindle_plus,
+                'availability_checked': bool(av_hit and av_hit.get('amazon_checked')),
+                'is_kindle_plus': is_ku,
+                'is_kindle_plus_audio': is_ku_audio,
+                'avail_amazon_asin': (av_hit.get('amazon_asin') if av_hit else '') or (ku_hit.get('asin') if ku_hit else ''),
+                'avail_audible_asin': av_hit.get('audible_asin') if av_hit else '',
+                'avail_audible_price': av_hit.get('audible_price') if av_hit else '',
+                'is_matchmaker_deal': bool(av_hit and av_hit.get('is_matchmaker_deal') and not is_ku_audio and found_nas_audio is None and not purchased_on_audible),
+                'matchmaker_price': (av_hit.get('matchmaker_price') if av_hit else '') or '',
+                'matchmaker_list_price': (av_hit.get('matchmaker_list_price') if av_hit else '') or '',
+                'matchmaker_savings': (av_hit.get('matchmaker_savings') if av_hit else '') or '',
+                'prev_matchmaker_price': (av_hit.get('prev_matchmaker_price') if av_hit else '') or '',
+                'price_dropped': bool(av_hit and av_hit.get('price_dropped')),
+                'ku_borrowed_before': ku_hit is not None,
+                'ku_loan_state': ku_hit.get('loan_state') if ku_hit else '',
+                'ku_includes_audiobook': bool(ku_hit and ku_hit.get('includes_audiobook')),
+                'ku_borrowed_on': ku_hit.get('borrowed_on') if ku_hit else '',
+                'series_title': av_hit.get('series_title') if av_hit else '',
+                'series_position': av_hit.get('series_position') if av_hit else '',
+                'series_total': int(av_hit.get('series_total') or 0) if av_hit else 0,
+            }
+            if found_nas_audio is not None and not res_obj.get('in_library'):
+                res_obj['in_library'] = True
+                if 'AUDIOBOOK' not in res_obj['item_types']:
+                    res_obj['item_types'].append('AUDIOBOOK')
+                if 'M4B' not in res_obj['formats']:
+                    res_obj['formats'].append('M4B')
 
         return results
 
@@ -10495,6 +11092,43 @@ class AudiobookPlayerAPIView(APIView):
             resp['Content-Length'] = str(apk_file.stat().st_size)
             return resp
 
+        # Direct Server <-> WebDAV JSON bookmark mirror (`/webdav/Apps/Audiobooks/*.json`)
+        # Works seamlessly on LAN/VPN without requiring Synology WebDAV port 5005 or separate password.
+        if request.GET.get('webdav_bookmarks') in ('1', 'true', 'yes'):
+            import json as _json
+            import os as _os
+            import re as _re
+            dav_dir = _get_audiobook_webdav_dir()
+            if not dav_dir or not dav_dir.exists():
+                return Response({'ok': True, 'bookmarks': {}, 'count': 0})
+            only_key = _re.sub(r'[^a-zA-Z0-9._-]+', '_', str(request.GET.get('book_key') or '').strip()).strip('_')
+            if only_key:
+                fp = dav_dir / f'{only_key}.json'
+                if not fp.exists():
+                    return Response({'ok': True, 'book_key': only_key, 'bookmark': None})
+                try:
+                    obj = _json.loads(fp.read_text(encoding='utf-8-sig'))
+                    return Response({'ok': True, 'book_key': only_key, 'bookmark': obj if isinstance(obj, dict) else None})
+                except Exception:
+                    return Response({'ok': True, 'book_key': only_key, 'bookmark': None})
+
+            bm_map = {}
+            try:
+                for entry in _os.scandir(dav_dir):
+                    if not entry.is_file() or not entry.name.endswith('.json') or entry.name == 'version.json':
+                        continue
+                    k = entry.name[:-5]
+                    try:
+                        with open(entry.path, 'r', encoding='utf-8-sig') as fh:
+                            obj = _json.load(fh)
+                        if isinstance(obj, dict):
+                            bm_map[k] = obj
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            return Response({'ok': True, 'bookmarks': bm_map, 'count': len(bm_map)})
+
         item_id = (request.GET.get('item_id') or '').strip()
         if request.GET.get('shelves') in ('1', 'true', 'yes'):
             from .opds import get_audiobook_catalog_index
@@ -10597,9 +11231,23 @@ class AudiobookPlayerAPIView(APIView):
         chapters = info.get('chapters') or []
         for ch in chapters:
             ch['stream_url'] = f"/mylibrary/api/audiobook/stream/?item_id={item.id}&chapter={ch['index']}"
-        companion_pdfs = info.get('companion_pdfs') or []
+        companion_pdfs = list(info.get('companion_pdfs') or [])
         for idx_p, pdf_info in enumerate(companion_pdfs):
             pdf_info['pdf_url'] = f"/mylibrary/api/audiobook/stream/?item_id={item.id}&pdf={idx_p}"
+        try:
+            from .app_options import is_feature_enabled
+            if is_feature_enabled('scene_illustrations_enabled', True):
+                from .illustrations import resolve_illustration_badge_for_item
+                _qr_badge = resolve_illustration_badge_for_item(item)
+                if _qr_badge and _qr_badge.get('pdf_ready'):
+                    _qr_name = str(_qr_badge.get('pdf_name') or 'Quick-Reference.pdf')
+                    companion_pdfs.append({
+                        'file_name': f"📐 {_qr_name}",
+                        'size': int(_qr_badge.get('pdf_size') or 0),
+                        'pdf_url': f"/mylibrary/api/illustrations/pdf/{_qr_badge['source_book_id']}/?inline=1",
+                    })
+        except Exception:
+            pass
 
         dir_path_val = info.get('dir_path') or target_path
         bm_state = get_audiobook_bookmark(item.id, title=item.title or '', file_path=dir_path_val)
@@ -10621,6 +11269,12 @@ class AudiobookPlayerAPIView(APIView):
             custom_tags,
         )
         counterpart_book = lookup_counterpart_for_item(item, is_audiobook_override=True)
+        bm_sync_info = None
+        try:
+            from .bookmark_sync import get_pair_sync_status
+            bm_sync_info = get_pair_sync_status(cid_str, include_history=False)
+        except Exception:
+            bm_sync_info = None
         return Response({
             'ok': True,
             'item_id': cid_str,
@@ -10634,6 +11288,7 @@ class AudiobookPlayerAPIView(APIView):
             'is_interesting': is_interesting,
             'tags': tags_list,
             'counterpart_book': counterpart_book,
+            'bookmark_sync': bm_sync_info,
             'description_snippet': _strip_audiobook_desc_header(item.description or info.get('description') or '')[:600],
             'pub_year': item.pub_date.year if item.pub_date else info.get('pub_year'),
             'total_size': info.get('total_size') or 0,
@@ -10643,6 +11298,7 @@ class AudiobookPlayerAPIView(APIView):
             'chapters': chapters,
             'companion_pdfs': companion_pdfs,
             'bookmark_state': bm_state,
+            'scene_illustrations': _safe_audio_scene_timeline(item, chapters, info.get('total_duration_sec') or 0.0),
         })
 
     def post(self, request):
@@ -10663,6 +11319,38 @@ class AudiobookPlayerAPIView(APIView):
             _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
             invalidate_audiobook_catalog_cache()
             return Response(res)
+
+        if action == 'put_webdav_bookmark':
+            import json as _json
+            import re as _re
+            from .opds import _get_audiobook_webdav_dir, _merge_linked_ebook_dicts
+            dav_dir = _get_audiobook_webdav_dir()
+            if not dav_dir:
+                return Response({'ok': False, 'error': 'WebDAV audiobooks directory not mounted'}, status=500)
+            raw_key = str(body.get('book_key') or '').strip()
+            bm_obj = body.get('bookmark')
+            if not raw_key or not isinstance(bm_obj, dict):
+                return Response({'ok': False, 'error': 'book_key and bookmark object are required'}, status=400)
+            safe_key = _re.sub(r'[^a-zA-Z0-9._-]+', '_', raw_key).strip('_') or 'book'
+            try:
+                dav_dir.mkdir(parents=True, exist_ok=True)
+                dest = dav_dir / f'{safe_key}.json'
+                if dest.exists():
+                    try:
+                        old_obj = _json.loads(dest.read_text(encoding='utf-8-sig'))
+                        if isinstance(old_obj, dict):
+                            merged_lk = _merge_linked_ebook_dicts(old_obj.get('linked_ebook'), bm_obj.get('linked_ebook'))
+                            if merged_lk:
+                                bm_obj = dict(bm_obj)
+                                bm_obj['linked_ebook'] = merged_lk
+                    except Exception:
+                        pass
+                tmp = dav_dir / f'.{safe_key}.json.tmp'
+                tmp.write_text(_json.dumps(bm_obj, indent=2, ensure_ascii=False), encoding='utf-8')
+                tmp.replace(dest)
+                return Response({'ok': True, 'book_key': safe_key})
+            except Exception as exc:
+                return Response({'ok': False, 'error': str(exc)}, status=500)
 
         item_id = str(body.get('item_id') or '').strip()
         if not item_id:
@@ -10829,6 +11517,634 @@ class AudiobookStreamView(View):
         )
         resp['Content-Length'] = str(file_size)
         resp['Accept-Ranges'] = 'bytes'
+        return resp
+
+
+class StoreAvailabilityAPIView(APIView):
+    """
+    REST API endpoint (`/mylibrary/api/store-availability/`) for Amazon Kindle+, Kindle+ w/ Audiobook,
+    and Audible Purchasability checking and background worker control:
+      - `GET`: returns `get_worker_status_snapshot()` (counts, worker status, current book/tier, cooldown).
+      - `POST`:
+          * `action: "status"` -> returns `get_worker_status_snapshot()`
+          * `action: "control"` -> toggles `enabled` (`true`/`false`), adjusts `delay_min_sec`/`delay_max_sec`, or `clear_cooldown`
+          * `action: "check_item"` (`item_id`) -> checks 1 book on demand and returns `availability` + `counts`
+          * `action: "check_batch"` (`item_ids`) -> checks up to 24 books on the current page politely
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .store_availability import get_worker_status_snapshot
+        return Response(get_worker_status_snapshot(auto_ensure=True))
+
+    def post(self, request):
+        import time as _t
+        import requests as _reqs
+        from .opds import resolve_catalog_item_by_id_or_fallback
+        from .store_availability import (
+            check_and_save_item_store_availability,
+            get_store_availability_counts,
+            get_worker_status_snapshot,
+            set_worker_control,
+        )
+
+        action = str(request.data.get('action') or 'status').strip().lower()
+        if action == 'status':
+            return Response(get_worker_status_snapshot(auto_ensure=True))
+
+        if action == 'control':
+            en = request.data.get('enabled')
+            if isinstance(en, str):
+                en = en.strip().lower() in ('1', 'true', 'yes', 'on')
+            d_min = request.data.get('delay_min_sec')
+            d_max = request.data.get('delay_max_sec')
+            clr = bool(request.data.get('clear_cooldown'))
+            snap = set_worker_control(
+                enabled=en if isinstance(en, bool) else None,
+                delay_min_sec=float(d_min) if d_min is not None else None,
+                delay_max_sec=float(d_max) if d_max is not None else None,
+                clear_cooldown=clr,
+            )
+            return Response(snap)
+
+        if action == 'check_item':
+            item_id = str(request.data.get('item_id') or '').strip()
+            if not item_id:
+                return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+            item = resolve_catalog_item_by_id_or_fallback(item_id)
+            if not item:
+                return Response({'ok': False, 'error': f'CatalogItem not found: {item_id}'}, status=404)
+            res = check_and_save_item_store_availability(item, check_amazon=True, force_even_if_owned=False)
+            res['counts'] = get_store_availability_counts(force_refresh=True)
+            return Response(res)
+
+        if action == 'check_batch':
+            raw_ids = request.data.get('item_ids') or []
+            if not isinstance(raw_ids, list) or not raw_ids:
+                return Response({'ok': False, 'error': 'item_ids list is required'}, status=400)
+            sess = _reqs.Session()
+            results = {}
+            throttled_any = False
+            clean_ids = [str(x).strip() for x in raw_ids if str(x).strip()][:24]
+            for idx, cid in enumerate(clean_ids):
+                item = resolve_catalog_item_by_id_or_fallback(cid)
+                if not item:
+                    continue
+                r_one = check_and_save_item_store_availability(
+                    item,
+                    check_amazon=(not throttled_any),
+                    session=sess,
+                    force_even_if_owned=False,
+                )
+                if r_one.get('throttled'):
+                    throttled_any = True
+                if r_one.get('availability'):
+                    results[str(item.id)] = r_one['availability']
+                if idx + 1 < len(clean_ids) and not r_one.get('skipped'):
+                    _t.sleep(1.2)
+            return Response({
+                'ok': True,
+                'throttled': throttled_any,
+                'results': results,
+                'counts': get_store_availability_counts(force_refresh=True),
+            })
+
+        return Response({'ok': False, 'error': f'Unsupported action: {action}'}, status=400)
+
+
+class BookmarkSyncAPIView(APIView):
+    """
+    REST API (`/mylibrary/api/bookmark-sync/`) for bidirectional Audio <-> Ebook
+    bookmark sync with revertible history:
+      - `GET ?item_id=<uuid>&include_history=1`: returns pair status, `moon_is_ahead`, & history.
+      - `POST {action: "sync", item_id, mode: "furthest"|"audio"|"ebook", source_device}`
+      - `POST {action: "revert", history_id, source_device}`
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .bookmark_sync import get_pair_sync_status, search_ebooks_for_linking
+        item_id = str(request.GET.get('item_id') or '').strip()
+        if not item_id:
+            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+        if 'search_ebooks' in request.GET:
+            q = str(request.GET.get('search_ebooks') or '').strip()
+            return Response(search_ebooks_for_linking(item_id, query=q))
+        inc_hist = str(request.GET.get('include_history') or '1').strip().lower() not in ('0', 'false', 'no')
+        return Response(get_pair_sync_status(item_id, include_history=inc_hist))
+
+    def post(self, request):
+        from .bookmark_sync import (
+            auto_detect_audiobook_ebook_link,
+            delete_audiobook_ebook_link,
+            execute_bookmark_sync,
+            revert_bookmark_sync,
+            set_audiobook_ebook_link,
+            verify_audio_bookmark_snippet,
+        )
+        body = request.data or {}
+        action = str(body.get('action') or 'sync').strip().lower()
+        source_device = str(body.get('source_device') or 'web').strip().lower() or 'web'
+
+        if action == 'revert':
+            hist_id = body.get('history_id')
+            res = revert_bookmark_sync(hist_id, source_device=source_device)
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        item_id = str(body.get('item_id') or '').strip()
+        if not item_id:
+            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+
+        if action == 'set_link':
+            res = set_audiobook_ebook_link(
+                audio_item_id=item_id,
+                book_item_id=str(body.get('book_item_id') or '').strip(),
+                epub_file_id=str(body.get('epub_file_id') or '').strip(),
+                epub_file_name=str(body.get('epub_file_name') or '').strip(),
+                moon_po_file=str(body.get('moon_po_file') or '').strip(),
+            )
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action in ('delete_link', 'unlink'):
+            res = delete_audiobook_ebook_link(audio_item_id=item_id)
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action in ('auto_link', 'auto_detect_link'):
+            res = auto_detect_audiobook_ebook_link(audio_item_id=item_id)
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action in ('verify_snippet', 'verify_audio_snippet', 'pinpoint_audio'):
+            res = verify_audio_bookmark_snippet(
+                item_id=item_id,
+                apply_to_ebook=bool(body.get('apply_to_ebook')),
+                source_device=source_device,
+            )
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        mode = str(body.get('mode') or 'furthest').strip().lower()
+        res = execute_bookmark_sync(item_id, mode=mode, source_device=source_device)
+        return Response(res, status=200 if res.get('ok') else 400)
+
+
+class ReadToMeAPIView(APIView):
+    """
+    REST API (`/mylibrary/api/read-to-me/`) for converting an ebook into a
+    chapterized Edge Neural TTS MP3 audiobook stored in `/audiobooks/`:
+      - `GET ?book_item_id=<uuid>` / `?job_id=<id>` / `?active=1`
+      - `POST {action: "start", book_item_id, voice, rate}`
+      - `POST {action: "cancel", job_id}`
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .read_to_me import get_read_to_me_status
+        book_item_id = str(request.GET.get('book_item_id') or '').strip()
+        raw_jid = str(request.GET.get('job_id') or '').strip()
+        job_id = int(raw_jid) if raw_jid.isdigit() else None
+        active_only = str(request.GET.get('active') or '').strip().lower() in ('1', 'true', 'yes')
+        recommend_voice = str(request.GET.get('recommend_voice') or '').strip().lower() in ('1', 'true', 'yes')
+        return Response(
+            get_read_to_me_status(
+                book_item_id=book_item_id,
+                job_id=job_id,
+                active_only=active_only,
+                recommend_voice=recommend_voice,
+            )
+        )
+
+    def post(self, request):
+        from .read_to_me import (
+            cancel_read_to_me_job,
+            delete_read_to_me_history,
+            move_read_to_me_job_to_front,
+            start_read_to_me_job,
+        )
+        body = request.data or {}
+        action = str(body.get('action') or 'start').strip().lower()
+        if action == 'cancel':
+            res = cancel_read_to_me_job(body.get('job_id'))
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action in ('move_top', 'prioritize', 'move_front'):
+            res = move_read_to_me_job_to_front(body.get('job_id'))
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action in ('delete', 'remove_history'):
+            res = delete_read_to_me_history(job_id=body.get('job_id'), scope='single')
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action in ('clear_failed', 'clear_cancelled', 'clean_history'):
+            res = delete_read_to_me_history(scope='failed_cancelled')
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action in ('clear_history', 'clear_all_history'):
+            res = delete_read_to_me_history(scope='all_history')
+            return Response(res, status=200 if res.get('ok') else 400)
+        book_item_id = str(body.get('book_item_id') or body.get('item_id') or '').strip()
+        voice = str(body.get('voice') or 'auto').strip()
+        rate = str(body.get('rate') or '+0%').strip()
+        res = start_read_to_me_job(book_item_id, voice=voice, rate=rate)
+        return Response(res, status=200 if res.get('ok') else 400)
+
+
+class ArchiveReadToMeAPIView(APIView):
+    """
+    Explicit Option A user action (`POST /mylibrary/api/read-to-me/archive/`):
+    transfers any listening progress to the matching real commercial audiobook,
+    moves the `[Read-to-Me]` folder to `/audiobooks/_archived_read_to_me/`, and
+    removes its duplicate catalog entry.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        from .read_to_me import archive_read_to_me_audiobook
+        body = request.data or {}
+        item_id = str(body.get('item_id') or '').strip()
+        res = archive_read_to_me_audiobook(item_id)
+        return Response(res, status=200 if res.get('ok') else 400)
+
+
+class BulkCatalogActionAPIView(APIView):
+    """
+    Batch actions for multi-selected catalog cards (`POST /mylibrary/api/bulk-action/`):
+    - `mark_interesting` / `unmark_interesting`
+    - `add_tag` / `remove_tag`
+    - `queue_read_to_me`
+    Capped at 100 items per request.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        body = request.data or {}
+        action = str(body.get('action') or '').strip().lower()
+        raw_ids = body.get('item_ids') or []
+        if not isinstance(raw_ids, list):
+            return Response({'ok': False, 'error': 'item_ids must be a list'}, status=400)
+        item_ids = []
+        seen = set()
+        for x in raw_ids:
+            xs = str(x or '').strip()
+            if xs and xs not in seen:
+                seen.add(xs)
+                item_ids.append(xs)
+            if len(item_ids) >= 100:
+                break
+        if not item_ids:
+            return Response({'ok': False, 'error': 'No items selected'}, status=400)
+
+        tag = str(body.get('tag') or '').strip()[:80]
+        affected = 0
+        skipped = 0
+
+        if action in ('mark_interesting', 'unmark_interesting'):
+            from .opds import invalidate_audiobook_catalog_cache, set_book_interesting
+            target_flag = (action == 'mark_interesting')
+            for cid in item_ids:
+                r = set_book_interesting(cid, target_flag)
+                if r.get('ok'):
+                    affected += 1
+                else:
+                    skipped += 1
+            invalidate_audiobook_catalog_cache()
+            verb = 'Marked Interesting' if target_flag else 'Removed Interesting from'
+            return Response({'ok': True, 'affected': affected, 'skipped': skipped, 'message': f'{verb} {affected} item(s).'})
+
+        if action in ('add_tag', 'remove_tag'):
+            if not tag:
+                return Response({'ok': False, 'error': 'Tag name is required'}, status=400)
+            from .opds import set_audiobook_custom_tag
+            from django.db import connection
+            is_remove = (action == 'remove_tag')
+            items_by_id = {str(ci.id): ci for ci in CatalogItem.objects.filter(id__in=item_ids).only('id', 'item_type')}
+            for cid in item_ids:
+                ci = items_by_id.get(cid)
+                if not ci:
+                    skipped += 1
+                    continue
+                if ci.item_type == 'AUDIOBOOK':
+                    r = set_audiobook_custom_tag(cid, tag, remove=is_remove)
+                    if r.get('ok'):
+                        affected += 1
+                    else:
+                        skipped += 1
+                else:
+                    try:
+                        with connection.cursor() as cur:
+                            cur.execute(
+                                """
+                                CREATE TABLE IF NOT EXISTS catalog_item_tags (
+                                    catalog_item_id VARCHAR(64) NOT NULL,
+                                    tag VARCHAR(80) NOT NULL,
+                                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                                    PRIMARY KEY (catalog_item_id, tag)
+                                )
+                                """
+                            )
+                            if is_remove:
+                                cur.execute(
+                                    "DELETE FROM catalog_item_tags WHERE catalog_item_id = %s AND LOWER(tag) = LOWER(%s)",
+                                    [cid, tag],
+                                )
+                            else:
+                                cur.execute(
+                                    "INSERT INTO catalog_item_tags (catalog_item_id, tag) VALUES (%s, %s) ON CONFLICT (catalog_item_id, tag) DO NOTHING",
+                                    [cid, tag],
+                                )
+                        affected += 1
+                    except Exception:
+                        skipped += 1
+            verb = f'Removed tag "{tag}" from' if is_remove else f'Added tag "{tag}" to'
+            return Response({'ok': True, 'affected': affected, 'skipped': skipped, 'message': f'{verb} {affected} item(s).'})
+
+        if action == 'queue_read_to_me':
+            from .read_to_me import start_read_to_me_job
+            for cid in item_ids:
+                r = start_read_to_me_job(cid, voice='auto')
+                if r.get('ok'):
+                    affected += 1
+                else:
+                    skipped += 1
+            return Response({'ok': True, 'affected': affected, 'skipped': skipped, 'message': f'Queued {affected} book(s) for Read-to-Me ({skipped} skipped).'})
+
+        return Response({'ok': False, 'error': f'Unknown bulk action: {action}'}, status=400)
+
+
+_HEALTH_ALERTS_CACHE: dict = {'expires_at': 0.0, 'data': None}
+
+
+class HealthAlertsAPIView(APIView):
+    """
+    Lightweight cached (`120s`) health alerts endpoint (`GET /mylibrary/api/health-alerts/`).
+    Returns an empty `alerts` list when everything is healthy so the header banner stays hidden.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        import shutil
+        import time as _t
+        from django.db import connection
+        from django.urls import reverse
+        from .app_options import is_feature_enabled
+
+        if not is_feature_enabled('health_alerts_enabled', True):
+            return Response({'ok': True, 'disabled': True, 'alerts': []})
+
+        now_m = _t.monotonic()
+        force = str(request.GET.get('refresh') or '').lower() in ('1', 'true', 'yes')
+        if not force and _HEALTH_ALERTS_CACHE.get('data') is not None and now_m < float(_HEALTH_ALERTS_CACHE.get('expires_at') or 0.0):
+            return Response(_HEALTH_ALERTS_CACHE['data'])
+
+        alerts = []
+
+        # 1. Latest PG 18 backup status
+        try:
+            b_data = get_backup_activity_data()
+            b_sum = b_data.get('summary') if isinstance(b_data, dict) else None
+            if isinstance(b_sum, dict) and b_sum.get('configured') and not b_sum.get('is_running'):
+                if not b_sum.get('ok', True):
+                    alerts.append({
+                        'id': 'backup_fail',
+                        'level': 'error',
+                        'icon': 'fa-shield-halved',
+                        'text': f"Backup Alert: {b_sum.get('message') or 'Latest backup needs attention'}",
+                        'href': reverse('catalog:backup_activity_dashboard'),
+                        'title': 'Open NAS Backup Activity Dashboard',
+                    })
+                else:
+                    age_h = b_sum.get('age_hours')
+                    if isinstance(age_h, (int, float)) and age_h > 36:
+                        alerts.append({
+                            'id': 'backup_stale',
+                            'level': 'warn',
+                            'icon': 'fa-clock',
+                            'text': f"Backup Stale: last verified backup was {round(age_h)}h ago",
+                            'href': reverse('catalog:backup_activity_dashboard'),
+                            'title': 'Open NAS Backup Activity Dashboard',
+                        })
+        except Exception:
+            pass
+
+        # 2. NAS disk free space (< 10% AND < 500 GB)
+        try:
+            for probe_p in ('/books', '/volume1', '/'):
+                if os.path.exists(probe_p):
+                    usage = shutil.disk_usage(probe_p)
+                    pct_free = (usage.free / usage.total) * 100.0 if usage.total else 100.0
+                    gb_free = usage.free / (1024 ** 3)
+                    if pct_free < 10.0 and gb_free < 500.0:
+                        alerts.append({
+                            'id': 'disk_low',
+                            'level': 'error' if pct_free < 5.0 else 'warn',
+                            'icon': 'fa-hard-drive',
+                            'text': f"Low NAS Space: {gb_free:.0f} GB free ({pct_free:.1f}%)",
+                            'href': reverse('catalog:status_dashboard'),
+                            'title': 'Check NAS storage and backups',
+                        })
+                    break
+        except Exception:
+            pass
+
+        # 3. Failed Read-to-Me jobs in last 24 hours
+        try:
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM catalog_read_to_me_jobs
+                    WHERE status = 'failed'
+                      AND updated_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+                    """
+                )
+                fail_cnt = int((cur.fetchone() or [0])[0] or 0)
+                if fail_cnt > 0:
+                    alerts.append({
+                        'id': 'rtm_failed',
+                        'level': 'warn',
+                        'icon': 'fa-microphone-lines-slash',
+                        'text': f"Read-to-Me: {fail_cnt} failed job(s) in last 24h",
+                        'href': reverse('catalog:status_dashboard') + '#read-to-me-status-panel',
+                        'title': 'Open Read-to-Me Conversion Status Panel',
+                    })
+        except Exception:
+            pass
+
+        payload = {'ok': True, 'alerts': alerts, 'checked_at': _t.strftime('%Y-%m-%d %H:%M:%S')}
+        _HEALTH_ALERTS_CACHE['data'] = payload
+        _HEALTH_ALERTS_CACHE['expires_at'] = now_m + 120.0
+        return Response(payload)
+
+
+class OptionsDashboardView(_VxSessionDispatchMixin, TemplateView):
+    """
+    App Options & Feature Switches page (`/mylibrary/options/`).
+    """
+    template_name = 'catalog/options.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        from .app_options import get_app_option_groups, get_app_options
+        opts = get_app_options(force_refresh=True)
+        groups = get_app_option_groups(opts)
+        context['vx_unlocked'] = bool(self.request.session.get('vx_unlocked', False))
+        context['app_options'] = opts
+        context['app_options_json'] = json.dumps(opts)
+        context['option_groups'] = groups
+        context['enabled_count'] = sum(1 for v in opts.values() if v)
+        context['total_count'] = len(opts)
+        return context
+
+
+class AppOptionsAPIView(APIView):
+    """
+    GET/POST `/mylibrary/api/options/` — read, update, or reset MyLibrary web feature switches.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .app_options import get_app_option_groups, get_app_options
+        opts = get_app_options()
+        return Response({
+            'ok': True,
+            'options': opts,
+            'groups': get_app_option_groups(opts),
+        })
+
+    def post(self, request):
+        from .app_options import get_app_option_groups, reset_app_options, set_app_options
+        data = request.data if isinstance(request.data, dict) else {}
+        action = str(data.get('action') or '').strip().lower()
+        if action == 'reset':
+            opts = reset_app_options()
+        elif isinstance(data.get('updates'), dict):
+            opts = set_app_options(data['updates'])
+        elif data.get('key'):
+            opts = set_app_options({str(data['key']): data.get('enabled', True)})
+        else:
+            return Response({'ok': False, 'error': 'Provide action=reset, updates={...}, or key+enabled.'}, status=400)
+        return Response({
+            'ok': True,
+            'options': opts,
+            'groups': get_app_option_groups(opts),
+        })
+
+
+def _safe_audio_scene_timeline(audio_item, chapters, total_dur):
+    try:
+        from .illustrations import get_audio_scene_timeline
+        return get_audio_scene_timeline(audio_item, chapters, total_dur)
+    except Exception:
+        return []
+
+
+class BookIllustrationsAPIView(APIView):
+    """
+    REST API (`/mylibrary/api/illustrations/`) for AI Scene Illustrations & Reversible Illustrated EPUB:
+      - `GET ?item_id=<uuid>`: status, style options, visual bible, scene list & EPUB download URL.
+      - `POST`: `generate`, `regenerate_scene`, `cancel`, `delete`.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .illustrations import get_book_illustrations_status
+        item_id = str(request.GET.get('item_id') or '').strip()
+        if not item_id:
+            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+        return Response(get_book_illustrations_status(item_id))
+
+    def post(self, request):
+        from .illustrations import (
+            cancel_illustration_job,
+            delete_book_illustrations,
+            regenerate_single_scene,
+            start_illustration_job,
+        )
+        body = request.data if isinstance(request.data, dict) else {}
+        action = str(body.get('action') or 'generate').strip().lower()
+        item_id = str(body.get('item_id') or '').strip()
+        if not item_id:
+            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+        if action == 'generate':
+            raw_hint = body.get('use_cover_hint', True)
+            use_hint = raw_hint if isinstance(raw_hint, bool) else str(raw_hint).strip().lower() not in ('0', 'false', 'no')
+            res = start_illustration_job(
+                item_id=item_id,
+                scene_count=int(body.get('scene_count') or 10),
+                style_key=str(body.get('style_key') or 'painterly'),
+                use_cover_hint=use_hint,
+            )
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action == 'regenerate_scene':
+            raw_hint = body.get('use_cover_hint')
+            use_hint = None if raw_hint is None else (raw_hint if isinstance(raw_hint, bool) else str(raw_hint).strip().lower() not in ('0', 'false', 'no'))
+            res = regenerate_single_scene(
+                item_id=item_id,
+                scene_id=str(body.get('scene_id') or '').strip(),
+                custom_prompt=str(body.get('custom_prompt') or '').strip(),
+                use_cover_hint=use_hint,
+            )
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action == 'cancel':
+            res = cancel_illustration_job(item_id)
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action in ('delete', 'revert'):
+            res = delete_book_illustrations(item_id)
+            return Response(res, status=200 if res.get('ok') else 400)
+        return Response({'ok': False, 'error': f'Unknown action: {action}'}, status=400)
+
+
+class BookIllustrationImageView(View):
+    def get(self, request, item_id, filename):
+        import re as _re
+        from django.http import FileResponse, Http404
+        from .illustrations import get_book_illus_dir
+
+        safe_name = os.path.basename(str(filename or ''))
+        if not _re.match(r'^scene_\d{2}\.jpg$', safe_name):
+            raise Http404('Invalid scene filename')
+        img_path = get_book_illus_dir(str(item_id), create=False) / safe_name
+        if not img_path.exists():
+            raise Http404('Illustration not found')
+        resp = FileResponse(open(img_path, 'rb'), content_type='image/jpeg')
+        resp['Cache-Control'] = 'public, max-age=3600'
+        return resp
+
+
+class BookIllustrationEpubDownloadView(View):
+    def get(self, request, item_id):
+        import urllib.parse
+        from django.http import FileResponse, Http404
+        from .illustrations import _load_scenes_doc, _safe_epub_filename, get_book_illus_dir
+
+        ep_path = get_book_illus_dir(str(item_id), create=False) / 'illustrated.epub'
+        if not ep_path.exists():
+            raise Http404('Illustrated EPUB not generated yet')
+        doc = _load_scenes_doc(str(item_id))
+        dl_name = str(doc.get('illustrated_epub_name') or _safe_epub_filename('Book'))
+        resp = FileResponse(open(ep_path, 'rb'), content_type='application/epub+zip')
+        enc = urllib.parse.quote(dl_name)
+        resp['Content-Disposition'] = f'attachment; filename="{dl_name}"; filename*=UTF-8\'\'{enc}'
+        return resp
+
+
+class BookIllustrationQuickRefPdfDownloadView(View):
+    def get(self, request, item_id):
+        import urllib.parse
+        from django.http import FileResponse, Http404
+        from .illustrations import _load_scenes_doc, _safe_quickref_pdf_filename, get_book_illus_dir
+
+        pdf_path = get_book_illus_dir(str(item_id), create=False) / 'quick_reference.pdf'
+        if not pdf_path.exists():
+            raise Http404('Quick-Reference PDF not generated yet')
+        doc = _load_scenes_doc(str(item_id))
+        dl_name = str(doc.get('quickref_pdf_name') or _safe_quickref_pdf_filename('Book'))
+        disp_mode = 'inline' if str(request.GET.get('inline') or '') in ('1', 'true', 'yes') else 'attachment'
+        resp = FileResponse(open(pdf_path, 'rb'), content_type='application/pdf')
+        enc = urllib.parse.quote(dl_name)
+        resp['Content-Disposition'] = f'{disp_mode}; filename="{dl_name}"; filename*=UTF-8\'\'{enc}'
         return resp
 
 

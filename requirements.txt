@@ -12,6 +12,7 @@ django-cors-headers==4.9.0
 django-environ==0.14.0
 djangorestframework==3.17.1
 EbookLib==0.20
+edge-tts>=7.3.0
 google-genai>=1.0.0
 greenlet==3.5.6
 gunicorn==26.0.0

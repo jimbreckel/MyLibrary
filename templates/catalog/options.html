@@ -1,0 +1,453 @@
+{% extends 'catalog/base.html' %}
+{% load static %}
+
+{% block title %}App Options &amp; Feature Switches - MyLibrary{% endblock %}
+
+{% block extra_css %}
+<style>
+    .opts-page-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        margin-bottom: 1.25rem;
+        padding: 1rem 1.25rem;
+        background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(30, 41, 59, 0.85));
+        border: 1px solid rgba(251, 191, 36, 0.35);
+        border-radius: 16px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+    }
+    .opts-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 0.85rem;
+    }
+    .opts-icon-badge {
+        width: 44px;
+        height: 44px;
+        border-radius: 12px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(251, 191, 36, 0.16);
+        border: 1px solid rgba(251, 191, 36, 0.48);
+        color: #fbbf24;
+        font-size: 1.2rem;
+    }
+    .opts-title-wrap h1 {
+        margin: 0;
+        font-size: 1.35rem;
+        font-weight: 800;
+        color: #f8fafc;
+    }
+    .opts-title-wrap p {
+        margin: 0.18rem 0 0;
+        font-size: 0.82rem;
+        color: #94a3b8;
+    }
+    .opts-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+    }
+    .opts-count-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.38rem 0.8rem;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 800;
+        background: rgba(74, 222, 128, 0.15);
+        border: 1px solid rgba(74, 222, 128, 0.45);
+        color: #4ade80;
+    }
+    .opts-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        padding: 0.42rem 0.85rem;
+        border-radius: 10px;
+        font-size: 0.8rem;
+        font-weight: 700;
+        text-decoration: none;
+        cursor: pointer;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        background: rgba(30, 41, 59, 0.88);
+        color: #e2e8f0;
+        transition: all 0.15s ease;
+    }
+    .opts-btn:hover {
+        background: rgba(51, 65, 85, 0.95);
+        border-color: rgba(56, 189, 248, 0.6);
+        color: #fff;
+    }
+    .opts-btn.reset {
+        border-color: rgba(251, 191, 36, 0.45);
+        color: #fde68a;
+        background: rgba(245, 158, 11, 0.12);
+    }
+    .opts-btn.reset:hover {
+        background: rgba(245, 158, 11, 0.24);
+        border-color: rgba(251, 191, 36, 0.78);
+    }
+    .opts-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.1rem;
+    }
+    @media (max-width: 980px) {
+        .opts-grid {
+            grid-template-columns: 1fr;
+        }
+    }
+    .opts-card {
+        background: rgba(15, 23, 42, 0.84);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 16px;
+        overflow: hidden;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.26);
+    }
+    .opts-card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0.85rem 1.1rem;
+        background: rgba(30, 41, 59, 0.72);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .opts-card-header h2 {
+        margin: 0;
+        font-size: 0.95rem;
+        font-weight: 800;
+        color: #7dd3fc;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.5rem;
+    }
+    .opts-card-body {
+        display: flex;
+        flex-direction: column;
+    }
+    .opt-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 0.9rem 1.1rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        transition: background 0.14s ease;
+    }
+    .opt-row:last-child {
+        border-bottom: none;
+    }
+    .opt-row:hover {
+        background: rgba(56, 189, 248, 0.05);
+    }
+    .opt-row.is-disabled .opt-label {
+        color: #94a3b8;
+    }
+    .opt-info {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.75rem;
+        min-width: 0;
+    }
+    .opt-icon {
+        width: 30px;
+        height: 30px;
+        flex-shrink: 0;
+        border-radius: 8px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(192, 132, 252, 0.14);
+        border: 1px solid rgba(192, 132, 252, 0.35);
+        color: #d8b4fe;
+        font-size: 0.85rem;
+        margin-top: 0.08rem;
+    }
+    .opt-row.is-disabled .opt-icon {
+        background: rgba(71, 85, 105, 0.25);
+        border-color: rgba(100, 116, 139, 0.35);
+        color: #64748b;
+    }
+    .opt-label {
+        font-size: 0.9rem;
+        font-weight: 700;
+        color: #f8fafc;
+        margin-bottom: 0.18rem;
+    }
+    .opt-desc {
+        font-size: 0.78rem;
+        color: #94a3b8;
+        line-height: 1.4;
+    }
+    /* Accessible animated pill switch */
+    .opt-switch {
+        position: relative;
+        display: inline-block;
+        width: 48px;
+        height: 26px;
+        flex-shrink: 0;
+        cursor: pointer;
+    }
+    .opt-switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+    }
+    .opt-slider {
+        position: absolute;
+        inset: 0;
+        background: #334155;
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        border-radius: 999px;
+        transition: background 0.2s ease, border-color 0.2s ease;
+    }
+    .opt-slider::before {
+        content: "";
+        position: absolute;
+        height: 20px;
+        width: 20px;
+        left: 2px;
+        top: 2px;
+        background: #e2e8f0;
+        border-radius: 50%;
+        transition: transform 0.2s ease, background 0.2s ease;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    }
+    .opt-switch input:checked + .opt-slider {
+        background: linear-gradient(135deg, #10b981, #38bdf8);
+        border-color: rgba(74, 222, 128, 0.65);
+    }
+    .opt-switch input:checked + .opt-slider::before {
+        transform: translateX(22px);
+        background: #fff;
+    }
+    .opt-switch input:focus-visible + .opt-slider {
+        outline: 2px solid #38bdf8;
+        outline-offset: 2px;
+    }
+    .opt-switch input:disabled + .opt-slider {
+        opacity: 0.5;
+        cursor: wait;
+    }
+    .opts-note {
+        margin-top: 1.1rem;
+        padding: 0.75rem 1rem;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.65);
+        border: 1px solid rgba(56, 189, 248, 0.22);
+        font-size: 0.78rem;
+        color: #94a3b8;
+        display: flex;
+        align-items: center;
+        gap: 0.55rem;
+    }
+    #opts-toast {
+        position: fixed;
+        bottom: 22px;
+        right: 22px;
+        z-index: 9999;
+        padding: 0.65rem 1rem;
+        border-radius: 12px;
+        font-size: 0.82rem;
+        font-weight: 700;
+        color: #f8fafc;
+        background: rgba(15, 23, 42, 0.96);
+        border: 1px solid rgba(74, 222, 128, 0.55);
+        box-shadow: 0 14px 35px rgba(0, 0, 0, 0.5);
+        opacity: 0;
+        transform: translateY(12px);
+        pointer-events: none;
+        transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    #opts-toast.show {
+        opacity: 1;
+        transform: translateY(0);
+    }
+    #opts-toast.error {
+        border-color: rgba(248, 113, 113, 0.7);
+        color: #fecaca;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div style="max-width: 1280px; margin: 1.25rem auto 2.5rem; padding: 0 1rem;">
+    <header class="opts-page-header">
+        <div class="opts-title-wrap">
+            <div class="opts-icon-badge">
+                <i class="fa-solid fa-sliders"></i>
+            </div>
+            <div>
+                <h1>App Options &amp; Feature Switches</h1>
+                <p>Enable or disable MyLibrary web features instantly. Changes save to PostgreSQL and apply on next page load.</p>
+            </div>
+        </div>
+        <div class="opts-actions">
+            <span class="opts-count-pill" id="opts-enabled-pill">
+                <i class="fa-solid fa-circle-check"></i>
+                <span id="opts-enabled-text">{{ enabled_count }} / {{ total_count }} Enabled</span>
+            </span>
+            <button type="button" class="opts-btn reset" id="opts-reset-btn">
+                <i class="fa-solid fa-rotate-left"></i>
+                <span>Reset All Defaults</span>
+            </button>
+            <a href="{% url 'catalog:status_dashboard' %}" class="opts-btn">
+                <i class="fa-solid fa-chart-line"></i>
+                <span>Status Dashboard</span>
+            </a>
+            <a href="{% url 'catalog:dashboard' %}" class="opts-btn">
+                <i class="fa-solid fa-arrow-left"></i>
+                <span>Back to Catalog</span>
+            </a>
+        </div>
+    </header>
+
+    <div class="opts-grid">
+        {% for group in option_groups %}
+        <section class="opts-card" data-group-id="{{ group.id }}">
+            <div class="opts-card-header">
+                <h2>
+                    <i class="fa-solid {{ group.icon }}"></i>
+                    <span>{{ group.title }}</span>
+                </h2>
+            </div>
+            <div class="opts-card-body">
+                {% for item in group.items %}
+                <div class="opt-row {% if not item.enabled %}is-disabled{% endif %}" data-row-key="{{ item.key }}">
+                    <div class="opt-info">
+                        <div class="opt-icon">
+                            <i class="fa-solid {{ item.icon }}"></i>
+                        </div>
+                        <div>
+                            <div class="opt-label">{{ item.label }}</div>
+                            <div class="opt-desc">{{ item.description }}</div>
+                        </div>
+                    </div>
+                    <label class="opt-switch" title="Toggle {{ item.label }}">
+                        <input
+                            type="checkbox"
+                            class="opt-toggle-input"
+                            data-option-key="{{ item.key }}"
+                            data-option-label="{{ item.label }}"
+                            {% if item.enabled %}checked{% endif %}
+                        >
+                        <span class="opt-slider"></span>
+                    </label>
+                </div>
+                {% endfor %}
+            </div>
+        </section>
+        {% endfor %}
+    </div>
+
+    <div class="opts-note">
+        <i class="fa-solid fa-circle-info" style="color:#38bdf8; font-size:1rem;"></i>
+        <span>
+            Toggling <strong>Kindle+ &amp; Audible Store Availability Badges &amp; Worker</strong> also pauses or resumes the background availability worker.
+            Mobile app feature switches live inside the Android app under <strong>Settings &rarr; Features (Enable / Disable)</strong>.
+        </span>
+    </div>
+</div>
+
+<div id="opts-toast" role="status" aria-live="polite"></div>
+
+<script>
+    (function () {
+        const API_URL = "{% url 'catalog:api_app_options' %}";
+        const toastEl = document.getElementById('opts-toast');
+        const enabledTextEl = document.getElementById('opts-enabled-text');
+        const resetBtn = document.getElementById('opts-reset-btn');
+        let toastTimer = null;
+
+        function showToast(msg, isError) {
+            if (!toastEl) return;
+            toastEl.textContent = msg;
+            toastEl.classList.toggle('error', !!isError);
+            toastEl.classList.add('show');
+            if (toastTimer) clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+        }
+
+        function refreshCount() {
+            const inputs = Array.from(document.querySelectorAll('.opt-toggle-input'));
+            const onCount = inputs.filter(i => i.checked).length;
+            if (enabledTextEl) {
+                enabledTextEl.textContent = `${onCount} / ${inputs.length} Enabled`;
+            }
+        }
+
+        function syncRowVisual(input) {
+            const row = document.querySelector(`.opt-row[data-row-key="${input.dataset.optionKey}"]`);
+            if (row) row.classList.toggle('is-disabled', !input.checked);
+        }
+
+        document.querySelectorAll('.opt-toggle-input').forEach(input => {
+            input.addEventListener('change', async () => {
+                const key = input.dataset.optionKey;
+                const label = input.dataset.optionLabel || key;
+                const nextVal = !!input.checked;
+                input.disabled = true;
+                syncRowVisual(input);
+                refreshCount();
+                try {
+                    const resp = await fetch(API_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ key, enabled: nextVal }),
+                    });
+                    const data = await resp.json();
+                    if (!resp.ok || !data.ok) {
+                        throw new Error((data && data.error) || ('HTTP ' + resp.status));
+                    }
+                    showToast(`Saved: ${label} ${nextVal ? 'enabled' : 'disabled'}`, false);
+                } catch (err) {
+                    input.checked = !nextVal;
+                    syncRowVisual(input);
+                    refreshCount();
+                    showToast(`Failed to save ${label}: ${err.message || err}`, true);
+                } finally {
+                    input.disabled = false;
+                }
+            });
+        });
+
+        if (resetBtn) {
+            resetBtn.addEventListener('click', async () => {
+                if (!confirm('Reset all MyLibrary web feature switches back to enabled (default)?')) return;
+                resetBtn.disabled = true;
+                try {
+                    const resp = await fetch(API_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ action: 'reset' }),
+                    });
+                    const data = await resp.json();
+                    if (!resp.ok || !data.ok) {
+                        throw new Error((data && data.error) || ('HTTP ' + resp.status));
+                    }
+                    const opts = data.options || {};
+                    document.querySelectorAll('.opt-toggle-input').forEach(input => {
+                        const k = input.dataset.optionKey;
+                        if (Object.prototype.hasOwnProperty.call(opts, k)) {
+                            input.checked = !!opts[k];
+                            syncRowVisual(input);
+                        }
+                    });
+                    refreshCount();
+                    showToast('All feature switches reset to defaults.', false);
+                } catch (err) {
+                    showToast('Reset failed: ' + (err.message || err), true);
+                } finally {
+                    resetBtn.disabled = false;
+                }
+            });
+        }
+    })();
+</script>
+{% endblock %}

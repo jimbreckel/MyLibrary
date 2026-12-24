@@ -9,7 +9,7 @@ from typing import List, Optional
 
 from .. filename_parser import clean_book_title, parse_filename
 from ..isbn.validator import normalize_isbn
-from ..models import BookMetadata
+from ..models import BookMetadata, clean_html_description
 from .base import BaseReader
 
 MOBI_EXTENSIONS = {".mobi", ".azw", ".azw3", ".prc", ".pdb"}
@@ -132,7 +132,7 @@ class MobiReader(BaseReader):
                     elif rec_type == 101 and not publisher:
                         publisher = txt
                     elif rec_type == 103 and not description:
-                        description = txt
+                        description = clean_html_description(txt)
                     elif rec_type == 104 and not isbn13:
                         i13, i10 = normalize_isbn(txt)
                         if i13:
@@ -300,7 +300,7 @@ class GenericBookReader(BaseReader):
                         authors.append(full)
                 m_d = re.search(r"<annotation[^>]*>(.*?)</annotation>", head, re.I | re.S)
                 if m_d:
-                    description = re.sub(r"<[^>]+>", " ", m_d.group(1)).strip()
+                    description = clean_html_description(m_d.group(1))
                 m_i = re.search(r"<isbn[^>]*>(.*?)</isbn>", head, re.I | re.S)
                 if m_i:
                     i13, _ = normalize_isbn(m_i.group(1))
@@ -363,3 +363,4 @@ class GenericBookReader(BaseReader):
         backup_path: Optional[Path] = None,
     ) -> None:
         return None
+

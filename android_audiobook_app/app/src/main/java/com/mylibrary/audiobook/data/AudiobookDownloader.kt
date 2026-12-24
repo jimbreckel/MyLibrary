@@ -12,6 +12,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,6 +37,7 @@ class AudiobookDownloader(
     val activeDownloads: StateFlow<Map<String, DownloadProgress>> = _activeDownloads.asStateFlow()
 
     private val jobs = ConcurrentHashMap<String, Job>()
+    private val manifestMutex = Mutex()
 
     fun bookDir(bookId: String): File {
         val safe = bookId.replace(Regex("[^a-zA-Z0-9._-]+"), "_")
@@ -116,6 +120,36 @@ class AudiobookDownloader(
                 val coverFile = File(dir, "cover.jpg")
                 val coverUri = if (coverFile.exists()) Uri.fromFile(coverFile).toString() else obj.optString("cover_url", "").ifBlank { null }
 
+                val scArr = obj.optJSONArray("scene_illustrations") ?: JSONArray()
+                val scenes = buildList {
+                    for (i in 0 until scArr.length()) {
+                        val s = scArr.optJSONObject(i) ?: continue
+                        val localRel = s.optString("local_file", "")
+                        val localSceneFile = if (localRel.isNotBlank()) File(dir, localRel) else null
+                        val remoteUrl = s.optString("remote_url", s.optString("image_url", ""))
+                        val resolvedUrl = when {
+                            localSceneFile != null && localSceneFile.exists() && localSceneFile.length() > 0L ->
+                                Uri.fromFile(localSceneFile).toString()
+                            remoteUrl.isNotBlank() -> remoteUrl
+                            else -> ""
+                        }
+                        if (resolvedUrl.isNotBlank()) {
+                            add(
+                                SceneIllustration(
+                                    id = s.optString("id", "scene_${i + 1}"),
+                                    order = s.optInt("order", i + 1),
+                                    caption = s.optString("caption", ""),
+                                    chapterIndex = s.optInt("chapter_index", 0),
+                                    positionSec = s.optDouble("position_sec", 0.0),
+                                    totalElapsedSec = s.optDouble("total_elapsed_sec", 0.0),
+                                    bookPct = s.optDouble("book_pct", 0.0),
+                                    imageUrl = resolvedUrl,
+                                )
+                            )
+                        }
+                    }
+                }
+
                 if (chapters.isNotEmpty()) {
                     out.add(
                         Audiobook(
@@ -134,6 +168,8 @@ class AudiobookDownloader(
                             companionPdfs = pdfs,
                             bookmarkState = localBookmarks[wkey],
                             isDownloaded = true,
+                            serverChapterCount = obj.optInt("server_chapter_count", chapters.size),
+                            sceneIllustrations = scenes,
                         )
                     )
                 }
@@ -217,6 +253,9 @@ class AudiobookDownloader(
                     }
                 }
 
+                // Download AI scene illustrations for offline playback
+                val scenesJson = cacheScenesIntoDir(dir, detail.sceneIllustrations, existingArray = null).first
+
                 // Write manifest.json atomically
                 val manifestObj = JSONObject().apply {
                     put("id", detail.id)
@@ -228,12 +267,16 @@ class AudiobookDownloader(
                     put("dir_path", detail.dirPath)
                     put("cover_url", detail.coverUrl ?: "")
                     put("total_duration_sec", detail.totalDurationSec)
+                    put("server_chapter_count", detail.chapters.size)
                     put("chapters", chaptersJson)
                     put("companion_pdfs", pdfsJson)
+                    put("scene_illustrations", scenesJson)
                 }
-                val manifestTmp = File(dir, "manifest.json.tmp")
-                manifestTmp.writeText(manifestObj.toString(2), Charsets.UTF_8)
-                manifestTmp.renameTo(File(dir, "manifest.json"))
+                manifestMutex.withLock {
+                    val manifestTmp = File(dir, "manifest.json.tmp")
+                    manifestTmp.writeText(manifestObj.toString(2), Charsets.UTF_8)
+                    manifestTmp.renameTo(File(dir, "manifest.json"))
+                }
 
                 _activeDownloads.update { it - detail.id }
                 onCompleted()
@@ -272,6 +315,107 @@ class AudiobookDownloader(
 
     fun totalStorageBytes(): Long =
         rootDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    /**
+     * Auto-pulls and caches `remoteScenes` into an already-downloaded audiobook's local directory
+     * (`scenes/scene_XX.jpg` + `manifest.json`) so newly generated AI illustrations appear immediately
+     * and stay cached for offline playback without re-downloading the audio files.
+     */
+    suspend fun syncSceneIllustrationsForDownload(
+        bookId: String,
+        remoteScenes: List<SceneIllustration>,
+    ): List<SceneIllustration> = withContext(Dispatchers.IO) {
+        if (remoteScenes.isEmpty() || !isDownloaded(bookId)) return@withContext remoteScenes
+        val dir = bookDir(bookId)
+        val manifestFile = File(dir, "manifest.json")
+        if (!manifestFile.exists()) return@withContext remoteScenes
+
+        val existingArr = runCatching {
+            JSONObject(manifestFile.readText(Charsets.UTF_8)).optJSONArray("scene_illustrations")
+        }.getOrNull()
+
+        val (scenesJson, localScenes) = cacheScenesIntoDir(dir, remoteScenes, existingArr)
+        manifestMutex.withLock {
+            runCatching {
+                if (manifestFile.exists()) {
+                    val obj = JSONObject(manifestFile.readText(Charsets.UTF_8))
+                    obj.put("scene_illustrations", scenesJson)
+                    val tmp = File(dir, "manifest.json.tmp")
+                    tmp.writeText(obj.toString(2), Charsets.UTF_8)
+                    tmp.renameTo(manifestFile)
+                }
+            }
+        }
+        localScenes
+    }
+
+    private fun cacheScenesIntoDir(
+        dir: File,
+        scenes: List<SceneIllustration>,
+        existingArray: JSONArray?,
+    ): Pair<JSONArray, List<SceneIllustration>> {
+        val scenesJson = JSONArray()
+        if (scenes.isEmpty()) return scenesJson to emptyList()
+        val scenesDir = File(dir, "scenes").apply { mkdirs() }
+
+        val prevRemoteById = mutableMapOf<String, String>()
+        if (existingArray != null) {
+            for (i in 0 until existingArray.length()) {
+                val eo = existingArray.optJSONObject(i) ?: continue
+                val eid = eo.optString("id", "")
+                val erem = eo.optString("remote_url", "")
+                if (eid.isNotBlank() && erem.isNotBlank()) prevRemoteById[eid] = erem
+            }
+        }
+
+        val resolvedList = mutableListOf<SceneIllustration>()
+        scenes.forEachIndexed { idx, sc ->
+            val safeId = sc.id.ifBlank { String.format("scene_%02d", idx + 1) }
+                .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+            val relPath = "scenes/$safeId.jpg"
+            val dest = File(dir, relPath)
+            val alreadyFresh = dest.exists() && dest.length() > 0L &&
+                (sc.imageUrl.startsWith("file:") || prevRemoteById[sc.id] == sc.imageUrl)
+
+            if (!alreadyFresh && (sc.imageUrl.startsWith("http://") || sc.imageUrl.startsWith("https://"))) {
+                runCatching {
+                    val tmp = File(scenesDir, "$safeId.jpg.part")
+                    downloadFile(sc.imageUrl, tmp) {}
+                    if (tmp.exists() && tmp.length() > 0L) {
+                        if (dest.exists()) dest.delete()
+                        tmp.renameTo(dest)
+                    } else {
+                        tmp.delete()
+                    }
+                }
+            }
+
+            val finalUrl = if (dest.exists() && dest.length() > 0L) {
+                Uri.fromFile(dest).toString()
+            } else {
+                sc.imageUrl
+            }
+            val remoteRef = if (sc.imageUrl.startsWith("http://") || sc.imageUrl.startsWith("https://")) {
+                sc.imageUrl
+            } else {
+                prevRemoteById[sc.id] ?: ""
+            }
+
+            scenesJson.put(JSONObject().apply {
+                put("id", sc.id)
+                put("order", sc.order)
+                put("caption", sc.caption)
+                put("chapter_index", sc.chapterIndex)
+                put("position_sec", sc.positionSec)
+                put("total_elapsed_sec", sc.totalElapsedSec)
+                put("book_pct", sc.bookPct)
+                put("local_file", if (dest.exists() && dest.length() > 0L) relPath else "")
+                put("remote_url", remoteRef)
+            })
+            resolvedList.add(sc.copy(imageUrl = finalUrl))
+        }
+        return scenesJson to resolvedList
+    }
 
     private fun downloadFile(url: String, dest: File, onBytes: (Long) -> Unit) {
         val req = Request.Builder().url(url).get().build()

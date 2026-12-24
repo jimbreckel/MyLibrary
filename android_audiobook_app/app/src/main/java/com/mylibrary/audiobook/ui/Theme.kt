@@ -16,6 +16,7 @@ object MyLibColors {
     val SkyAccent = Color(0xFF38BDF8)
     val SkyLight = Color(0xFF7DD3FC)
     val Emerald = Color(0xFF4ADE80)
+    val Amber = Color(0xFFFBBF24)
     val Rose = Color(0xFFFDA4AF)
     val TextPrimary = Color(0xFFF8FAFC)
     val TextSecondary = Color(0xFFCBD5E1)

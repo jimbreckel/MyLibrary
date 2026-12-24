@@ -713,13 +713,17 @@ header {
 .modal-body {
     padding: 2.25rem;
     overflow-y: auto;
+    overflow-x: hidden;
     max-height: 90vh;
+    box-sizing: border-box;
 }
 
 .modal-header-section {
     display: flex;
     gap: 1.5rem;
     margin-bottom: 2rem;
+    min-width: 0;
+    max-width: 100%;
 }
 
 @media (max-width: 600px) {
@@ -733,6 +737,7 @@ header {
 .modal-cover-wrap {
     width: 140px;
     height: 196px;
+    flex-shrink: 0;
     background: rgba(2, 6, 23, 0.85);
     border: 1px solid var(--panel-border);
     border-radius: 12px;
@@ -749,7 +754,9 @@ header {
 }
 
 .modal-title-info {
-    flex: 1;
+    flex: 1 1 0%;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .modal-title {
@@ -757,6 +764,9 @@ header {
     color: var(--text-primary);
     margin-bottom: 0.5rem;
     line-height: 1.2;
+    padding-right: 2.2rem;
+    overflow-wrap: break-word;
+    word-break: break-word;
 }
 
 .modal-authors {
@@ -764,12 +774,15 @@ header {
     color: var(--accent-cyan);
     margin-bottom: 1rem;
     font-weight: 500;
+    overflow-wrap: break-word;
 }
 
 .modal-badges {
     display: flex;
     gap: 0.5rem;
     flex-wrap: wrap;
+    max-width: 100%;
+    min-width: 0;
 }
 
 .modal-badge {
@@ -779,6 +792,8 @@ header {
     border: 1px solid var(--panel-border);
     border-radius: 6px;
     color: var(--text-secondary);
+    max-width: 100%;
+    overflow-wrap: break-word;
 }
 
 .modal-desc {

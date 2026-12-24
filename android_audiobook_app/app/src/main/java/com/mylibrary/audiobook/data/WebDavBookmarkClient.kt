@@ -63,16 +63,29 @@ class WebDavBookmarkClient(
             val bases = candidateBaseUrls(s)
             if (bases.isEmpty()) return@withContext Result.failure(IOException("No WebDAV URL configured"))
             var lastErr: Throwable = IOException("WebDAV unreachable")
+            var authErr: Throwable? = null
             for (base in bases) {
                 try {
                     val res = block(base, s)
                     lastWorkingBaseUrl = base
                     return@withContext Result.success(res)
                 } catch (e: Throwable) {
+                    val msg = e.message.orEmpty()
+                    if (msg.contains("auth failed", ignoreCase = true) || msg.contains("HTTP 401") || msg.contains("HTTP 403")) {
+                        authErr = IOException(
+                            if (s.webDavPassword.isBlank()) {
+                                "Direct Synology WebDAV requires your WebDAV password in Settings (MyLibrary Server LAN sync works without one)"
+                            } else {
+                                "Synology WebDAV rejected username/password ($msg)"
+                            }
+                        )
+                        // Do not fail over to external WAN IP if LAN rejected blank/wrong credentials
+                        break
+                    }
                     lastErr = e
                 }
             }
-            Result.failure(lastErr)
+            Result.failure(authErr ?: lastErr)
         }
 
     private fun ensureRemoteDir(baseUrl: String, s: AppSettings) {

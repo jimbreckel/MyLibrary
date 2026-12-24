@@ -15,16 +15,22 @@ Including another URLconf
     2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
 """
 from django.contrib import admin
-from django.urls import path, include
+from django.urls import path, include, re_path
 from django.conf import settings
-from django.conf.urls.static import static
+from django.views.static import serve as django_static_serve
+
+
+def _cached_static_serve(request, path, document_root=None):
+    resp = django_static_serve(request, path, document_root=document_root)
+    if getattr(resp, 'status_code', None) == 200:
+        resp['Cache-Control'] = 'public, max-age=86400'
+    return resp
+
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    re_path(r'^static/(?P<path>.*)$', _cached_static_serve, {'document_root': settings.STATIC_ROOT}),
+    re_path(r'^media/(?P<path>.*)$', _cached_static_serve, {'document_root': settings.MEDIA_ROOT}),
     path('', include('catalog.urls', namespace='catalog')),
     path('mylibrary/', include('catalog.urls', namespace='catalog_prefixed')),
 ]
-
-if settings.DEBUG:
-    urlpatterns += static('/media/', document_root=settings.MEDIA_ROOT)
-    urlpatterns += static('/static/', document_root=settings.STATIC_ROOT)

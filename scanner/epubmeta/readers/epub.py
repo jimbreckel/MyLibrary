@@ -18,7 +18,7 @@ from typing import List, Optional, Tuple
 
 from lxml import etree
 
-from ..models import BookMetadata
+from ..models import BookMetadata, clean_html_description
 from ..isbn.validator import normalize_isbn, clean_isbn
 from .base import BaseReader
 
@@ -193,7 +193,7 @@ class EpubReader(BaseReader):
             if not title:
                 title = authors[0].strip()
             authors = []
-        description = get_single_text("description")
+        description = clean_html_description(get_single_text("description"))
         subjects = get_all_text("subject")
         publisher = get_single_text("publisher")
         published_date = get_single_text("date")

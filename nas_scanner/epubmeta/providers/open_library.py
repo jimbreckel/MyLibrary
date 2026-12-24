@@ -5,7 +5,7 @@ import logging
 from typing import Any, Dict, List, Optional
 import requests
 
-from ..models import BookMetadata, is_non_english_for_book
+from ..models import BookMetadata, clean_html_description, is_non_english_for_book
 from ..isbn.validator import clean_isbn, normalize_isbn
 from .base import BaseProvider
 
@@ -39,9 +39,9 @@ class OpenLibraryProvider(BaseProvider):
                 data = resp.json()
                 desc = data.get("description")
                 if isinstance(desc, str):
-                    return desc.strip()
+                    return clean_html_description(desc, preserve_newlines=True)
                 elif isinstance(desc, dict) and "value" in desc:
-                    return str(desc["value"]).strip()
+                    return clean_html_description(str(desc["value"]), preserve_newlines=True)
         except Exception as e:
             self._disabled = True
             logger.debug("Failed to fetch work description from %s: %s", url, e)

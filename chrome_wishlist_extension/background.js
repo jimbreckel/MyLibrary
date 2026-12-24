@@ -722,6 +722,16 @@ function startMv3KeepAlive() {
 
 // Track live per-book returns streamed from EXEC_RETURN_ALL_KU_ON_PAGE in case ku_central reloads mid-pass
 const liveReturnedAsinsByOrigin = new Map();
+let activeKuCancelRequested = false;
+const activeKuWorkTabs = new Set();
+
+function cancelAllActiveKuJobs() {
+  activeKuCancelRequested = true;
+  for (const tid of Array.from(activeKuWorkTabs)) {
+    try { chrome.tabs.remove(tid, () => { void chrome.runtime.lastError; }); } catch (_) {}
+  }
+  activeKuWorkTabs.clear();
+}
 
 chrome.runtime.onConnect.addListener((port) => {
   if (!port || port.name !== 'mylibrary-ku-job') return;
@@ -843,6 +853,7 @@ async function executeSyncAudibleLibraryJob(msg, originTabId, externalProgressCb
 
   let workTabId = null;
   let keepTabOpen = false;
+  activeKuCancelRequested = false;
   try {
     reportProgress('Opening Audible Audiobooks Library (audible.com/library/audiobooks — books only, no podcasts)...');
     const createdTab = await new Promise((resolve) => {
@@ -978,7 +989,7 @@ async function executeSyncKuHistoryJob(msg, originTabId, externalProgressCb = nu
     }
     return { ok: false, error: 'Could not reach Kindle+ Central tab content script' };
   };
-  const waitForCheckpointCleared = async (tabId, maxWaitMs = 180000) => {
+  const waitForCheckpointCleared = async (tabId, maxWaitMs = 1800000) => {
     try { await chrome.tabs.update(tabId, { active: true }); } catch (_) {}
     const start = Date.now();
     while (Date.now() - start < maxWaitMs) {
@@ -996,6 +1007,7 @@ async function executeSyncKuHistoryJob(msg, originTabId, externalProgressCb = nu
 
   let workTabId = null;
   let keepTabOpen = false;
+  activeKuCancelRequested = false;
   try {
     const incremental = msg.incremental !== false;
     const stopAfterKnown = Math.max(1, parseInt(msg.stopAfterKnown || 5, 10));
@@ -1023,7 +1035,7 @@ async function executeSyncKuHistoryJob(msg, originTabId, externalProgressCb = nu
       });
       if (sweepRes && sweepRes.checkpoint) {
         reportProgress('Paused at Amazon "I am human" verification — please clear it in the Amazon tab; sweep will auto-resume.', 'warn');
-        const cleared = await waitForCheckpointCleared(workTabId, 180000);
+        const cleared = await waitForCheckpointCleared(workTabId, 1800000);
         if (!cleared) {
           keepTabOpen = true;
           return { ok: false, error: 'Timed out waiting for Amazon verification on Kindle+ Central.' };
@@ -1160,7 +1172,7 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
     return { ok: false, error: 'Content script not reachable in Amazon tab (frame 0)' };
   };
 
-  const waitForCheckpointCleared = async (tabId, maxWaitMs = 180000) => {
+  const waitForCheckpointCleared = async (tabId, maxWaitMs = 1800000) => {
     try { await chrome.tabs.update(tabId, { active: true }); } catch (_) {}
     const start = Date.now();
     while (Date.now() - start < maxWaitMs) {
@@ -1178,6 +1190,7 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
 
   let workTabId = null;
   let keepTabOpen = false;
+  activeKuCancelRequested = false;
   const returnedAsins = [];
   const mergeReturned = (arr) => {
     if (Array.isArray(arr)) {
@@ -1198,6 +1211,29 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
   let stoppedReason = '';
 
   try {
+    const settingsInit = await new Promise((resolve) => {
+      chrome.storage.sync.get({ mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary' }, resolve);
+    });
+    const baseUrl = String(msg.mylibraryBaseUrl || settingsInit.mylibraryBaseUrl || 'http://192.168.1.43:8080/mylibrary').replace(/\/+$/, '');
+    const pushIncrementalStatus = async (retArr, borArr, opts = {}) => {
+      const returnAllFlag = Boolean(opts && opts.returnAll);
+      const borMeta = Array.isArray(opts && opts.borrowedItemsMeta) ? opts.borrowedItemsMeta : [];
+      if (!returnAllFlag && (!retArr || !retArr.length) && (!borArr || !borArr.length) && !borMeta.length) return;
+      try {
+        await fetch(`${baseUrl}/api/sync/ku-history/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'update_status',
+            return_all: returnAllFlag,
+            returned_asins: retArr || [],
+            borrowed_asins: borArr || [],
+            borrowed_items: borMeta
+          })
+        });
+      } catch (_) {}
+    };
+
     const doReturn = msg.type === 'RETURN_ALL_KU' || msg.returnFirst !== false;
     const doCheckout = msg.type === 'RETURN_AND_CHECKOUT_KU_AUDIO';
     const candidates = Array.isArray(msg.items) ? msg.items : [];
@@ -1212,9 +1248,10 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
       }, resolve);
     });
     workTabId = createdTab.id;
+    activeKuWorkTabs.add(workTabId);
 
     // STEP 1: Return all active Kindle+ borrows on ku_central
-    if (doReturn) {
+    if (doReturn && !activeKuCancelRequested) {
       reportProgress('Opened Amazon Kindle+ Central — loading active borrows...');
       await waitTabNavigation(workTabId, 'ku_central', 45000);
       await sleep(1400);
@@ -1227,7 +1264,7 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
         mergeReturned(retResp && retResp.returnedAsins);
         if (retResp && retResp.checkpoint) {
           reportProgress('Paused at Amazon "I am human" verification — please clear it in the Amazon tab; will auto-resume.', 'warn');
-          const cleared = await waitForCheckpointCleared(workTabId, 180000);
+          const cleared = await waitForCheckpointCleared(workTabId, 1800000);
           if (!cleared) {
             keepTabOpen = true;
             stoppedReason = 'Timed out waiting for Amazon verification on Kindle+ Central.';
@@ -1238,12 +1275,43 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
         break;
       }
       mergeReturned([]);
-      reportProgress(`Returned ${returnedAsins.length} active Kindle+ title(s).`);
+      await pushIncrementalStatus(returnedAsins, [], { returnAll: true });
+      reportProgress(`Returned ${returnedAsins.length} active Kindle+ title(s). Checking Audible+ loans...`);
+
+      // STEP 1B: Also remove active Audible Plus loans on Audible so Epubor Audible only shows newly borrowed titles
+      if (!stoppedReason) {
+        try {
+          const audNav = waitTabNavigation(workTabId, 'audible.com', 35000);
+          await new Promise((resolve) => {
+            chrome.tabs.update(workTabId, { url: 'https://www.audible.com/library/titles?pageSize=50' }, resolve);
+          });
+          await audNav;
+          await sleep(1800);
+          const audRemResp = await sendToTabWithRetry(workTabId, {
+            type: 'EXEC_REMOVE_AUDIBLE_PLUS_LOANS_ON_PAGE',
+            originTabId
+          });
+          if (audRemResp && Array.isArray(audRemResp.removedAsins) && audRemResp.removedAsins.length > 0) {
+            mergeReturned(audRemResp.removedAsins);
+            reportProgress(`Removed ${audRemResp.removedAsins.length} Audible+ loan(s) (${returnedAsins.length} total cleared).`);
+          }
+        } catch (_) {}
+      }
     }
 
     // STEP 2: Checkout up to targetCount (19) oldest missing KU audiobooks
-    if (doCheckout && !stoppedReason && candidates.length > 0) {
+    if (doReturn && returnedAsins.length > 0 && !stoppedReason) {
+      reportProgress('Waiting 3.5s for Amazon Kindle+ returns to settle...');
+      await sleep(3500);
+    }
+
+    if (doCheckout && !stoppedReason && !activeKuCancelRequested && candidates.length > 0) {
+      let consecutiveOopsErrors = 0;
       for (let idx = 0; idx < candidates.length; idx++) {
+        if (activeKuCancelRequested) {
+          stoppedReason = 'Stopped by user.';
+          break;
+        }
         if (borrowedItems.length >= targetCount) break;
         const item = candidates[idx];
         const asin = String(item.asin || '').trim().toUpperCase();
@@ -1251,138 +1319,282 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
         const progressLabel = `${borrowedItems.length + 1}/${targetCount}: ${(item.title || asin).slice(0, 38)}`;
         reportProgress(`Checking out ${progressLabel}...`);
 
-        const navPromise = waitTabNavigation(workTabId, asin, 45000);
-        await new Promise((resolve) => {
-          chrome.tabs.update(workTabId, { url: `https://www.amazon.com/gp/product/${asin}` }, resolve);
-        });
-        await navPromise;
-        await sleep(1500);
+        let effectiveAsin = asin;
+        let stopAll = false;
 
-        let stepRes = await sendToTabWithRetry(workTabId, {
-          type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
-          asin,
-          progressLabel
-        });
-
-        if (stepRes.status === 'checkpoint') {
-          reportProgress(`Paused at Amazon "I am human" verification on ${progressLabel} — clear it in the Amazon tab to auto-resume.`, 'warn');
-          const cleared = await waitForCheckpointCleared(workTabId, 180000);
-          if (!cleared) {
-            keepTabOpen = true;
-            stoppedReason = `Paused at Amazon verification on ${item.title || asin} (${borrowedItems.length} borrowed so far).`;
+        for (let borrowTry = 0; borrowTry < 2; borrowTry++) {
+          if (activeKuCancelRequested) {
+            stoppedReason = 'Stopped by user.';
+            stopAll = true;
             break;
           }
-          stepRes = await sendToTabWithRetry(workTabId, {
+          if (borrowTry === 1) {
+            reportProgress(`Retrying ${progressLabel} after Amazon error (reload)...`, 'warn');
+            await sleep(4000);
+          }
+
+          const navPromise = waitTabNavigation(workTabId, effectiveAsin, 45000);
+          await new Promise((resolve) => {
+            chrome.tabs.update(workTabId, { url: `https://www.amazon.com/gp/product/${effectiveAsin}` }, resolve);
+          });
+          await navPromise;
+          await sleep(1500);
+
+          let stepRes = await sendToTabWithRetry(workTabId, {
             type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
-            asin,
+            asin: effectiveAsin,
             progressLabel
           });
-        }
 
-        if (stepRes.status === 'limit_reached') {
-          hitBorrowLimit = true;
-          keepTabOpen = true;
-          stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || asin}.`;
-          break;
-        }
-
-        if (stepRes.status === 'already_borrowed' || stepRes.status === 'confirmed') {
-          borrowedItems.push({ asin, title: item.title || '', author: item.author || '', note: stepRes.status });
-          await sleep(1800);
-          continue;
-        }
-
-        if (stepRes.status === 'not_in_ku') {
-          skippedItems.push({ asin, title: item.title || '', reason: 'No free Kindle+ borrow button' });
-          await sleep(1800);
-          continue;
-        }
-
-        if (stepRes.status === 'clicked') {
-          await sleep(1500);
-          const tCheck = await new Promise((resolve) => chrome.tabs.get(workTabId, (t) => resolve(t || null)));
-          if (tCheck && tCheck.status === 'loading') {
-            await waitTabNavigation(workTabId, '', 35000);
-          }
-          await sleep(1000);
-          const tAfter = await new Promise((resolve) => chrome.tabs.get(workTabId, (t) => resolve(t || null)));
-          const uAfter = (tAfter && tAfter.url ? tAfter.url : '').toLowerCase();
-
-          if (uAfter.includes('/checkpoint/') || uAfter.includes('/ap/signin')) {
-            reportProgress(`Paused at Amazon "I am human" verification after borrowing ${progressLabel} — clear it to auto-resume.`, 'warn');
-            const cleared = await waitForCheckpointCleared(workTabId, 180000);
-            if (!cleared) {
-              keepTabOpen = true;
-              stoppedReason = `Paused at Amazon verification right after clicking borrow on ${item.title || asin}.`;
-              break;
-            }
-            const tPost = await new Promise((resolve) => chrome.tabs.get(workTabId, (t) => resolve(t || null)));
-            const uPost = (tPost && tPost.url ? tPost.url : '').toLowerCase();
-            if (uPost.includes('thankyoupage')) {
-              borrowedItems.push({ asin, title: item.title || '', author: item.author || '', note: 'confirmed' });
-            } else {
-              const retryRes = await sendToTabWithRetry(workTabId, {
-                type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
-                asin,
-                progressLabel
-              });
-              if (retryRes.status === 'confirmed' || retryRes.status === 'already_borrowed') {
-                borrowedItems.push({ asin, title: item.title || '', author: item.author || '', note: retryRes.status });
-              } else if (retryRes.status === 'clicked') {
-                await sleep(2000);
-                borrowedItems.push({ asin, title: item.title || '', author: item.author || '', note: 'borrowed' });
-              } else if (retryRes.status === 'limit_reached') {
-                hitBorrowLimit = true;
-                keepTabOpen = true;
-                stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || asin}.`;
-                break;
-              }
-            }
-          } else if (uAfter.includes('thankyoupage')) {
-            borrowedItems.push({ asin, title: item.title || '', author: item.author || '', note: 'confirmed' });
-          } else {
-            const chkRes = await sendToTabWithRetry(workTabId, {
+          if (stepRes && stepRes.status === 'switch_to_kindle_asin' && stepRes.kindleAsin && stepRes.kindleAsin !== effectiveAsin) {
+            effectiveAsin = String(stepRes.kindleAsin).trim().toUpperCase();
+            const swNav = waitTabNavigation(workTabId, effectiveAsin, 45000);
+            await new Promise((resolve) => {
+              chrome.tabs.update(workTabId, { url: `https://www.amazon.com/gp/product/${effectiveAsin}` }, resolve);
+            });
+            await swNav;
+            await sleep(1400);
+            stepRes = await sendToTabWithRetry(workTabId, {
               type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
-              asin,
+              asin: effectiveAsin,
               progressLabel
             });
-            if (chkRes.status === 'limit_reached') {
-              hitBorrowLimit = true;
+          }
+
+          if (stepRes.status === 'checkpoint') {
+            reportProgress(`Paused at Amazon "I am human" verification on ${progressLabel} — clear it in the Amazon tab to auto-resume.`, 'warn');
+            const cleared = await waitForCheckpointCleared(workTabId, 1800000);
+            if (!cleared) {
               keepTabOpen = true;
-              stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || asin}.`;
+              stoppedReason = `Paused at Amazon verification on ${item.title || effectiveAsin} (${borrowedItems.length} borrowed so far).`;
+              stopAll = true;
               break;
             }
-            borrowedItems.push({ asin, title: item.title || '', author: item.author || '', note: chkRes.status || 'borrowed' });
+            stepRes = await sendToTabWithRetry(workTabId, {
+              type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
+              asin: effectiveAsin,
+              progressLabel
+            });
           }
-          reportProgress(`Borrowed ${borrowedItems.length}/${targetCount}: ${(item.title || asin).slice(0, 40)}`);
-          await sleep(2400);
-        } else {
-          skippedItems.push({ asin, title: item.title || '', reason: stepRes.error || stepRes.status || 'Skipped' });
-          await sleep(1500);
+
+          if (stepRes.status === 'limit_reached') {
+            hitBorrowLimit = true;
+            keepTabOpen = true;
+            stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || effectiveAsin}.`;
+            stopAll = true;
+            break;
+          }
+
+          if (stepRes.status === 'confirmed' || (stepRes.status === 'already_borrowed' && !doReturn && stepRes.isActiveKuBorrow)) {
+            consecutiveOopsErrors = 0;
+            const recBor = { asin: effectiveAsin, title: item.title || '', author: item.author || '', has_audiobook: item.has_audiobook !== false, note: stepRes.status };
+            borrowedItems.push(recBor);
+            await pushIncrementalStatus([], [effectiveAsin], { borrowedItemsMeta: [recBor] });
+            await sleep(1600);
+            break;
+          }
+
+          if (stepRes.status === 'already_owned_ebook' || stepRes.status === 'already_borrowed') {
+            skippedItems.push({ asin: effectiveAsin, title: item.title || '', reason: 'Already own Kindle ebook (no free KU borrow button)' });
+            reportProgress(`Skipped [${effectiveAsin}]: ${(item.title || effectiveAsin).slice(0, 34)} (already owned ebook — no KU audio button)`);
+            await sleep(1200);
+            break;
+          }
+
+          if (stepRes.status === 'not_in_ku') {
+            skippedItems.push({ asin: effectiveAsin, title: item.title || '', reason: 'No free Kindle+ borrow button' });
+            reportProgress(`Skipped [${effectiveAsin}]: ${(item.title || effectiveAsin).slice(0, 34)} (not free in Kindle+)`);
+            await sleep(1200);
+            break;
+          }
+
+          if (stepRes.status === 'oops_error') {
+            try {
+              await fetch(`${serverBase}/api/sync/ku-history/`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'record_oops', asin: effectiveAsin, title: item.title || '' })
+              });
+            } catch (_) { }
+            stoppedReason = `Stopped immediately on Amazon "Oops! Something went wrong" on "${item.title || effectiveAsin}" (Amazon KU Penalty Box / 250-per-billing-cycle cap active — check the KU Limits & Penalty Box tracker in MyLibrary).`;
+            reportProgress(stoppedReason, 'warn');
+            stopAll = true;
+            break;
+          }
+
+          if (stepRes.status === 'clicked') {
+            await sleep(1500);
+            const tCheck = await new Promise((resolve) => chrome.tabs.get(workTabId, (t) => resolve(t || null)));
+            if (tCheck && tCheck.status === 'loading') {
+              await waitTabNavigation(workTabId, '', 35000);
+            }
+            await sleep(1000);
+            const tAfter = await new Promise((resolve) => chrome.tabs.get(workTabId, (t) => resolve(t || null)));
+            const uAfter = (tAfter && tAfter.url ? tAfter.url : '').toLowerCase();
+
+            let confirmedNote = 'confirmed';
+            let borrowConfirmed = false;
+            let postStatus = '';
+
+            if (uAfter.includes('/checkpoint/') || uAfter.includes('/ap/signin')) {
+              reportProgress(`Paused at Amazon "I am human" verification after borrowing ${progressLabel} — clear it to auto-resume.`, 'warn');
+              const cleared = await waitForCheckpointCleared(workTabId, 1800000);
+              if (!cleared) {
+                keepTabOpen = true;
+                stoppedReason = `Paused at Amazon verification right after clicking borrow on ${item.title || effectiveAsin}.`;
+                stopAll = true;
+                break;
+              }
+              const tPost = await new Promise((resolve) => chrome.tabs.get(workTabId, (t) => resolve(t || null)));
+              const uPost = (tPost && tPost.url ? tPost.url : '').toLowerCase();
+              if (uPost.includes('thankyoupage')) {
+                borrowConfirmed = true;
+                confirmedNote = 'confirmed';
+              } else {
+                let chkRes = await sendToTabWithRetry(workTabId, {
+                  type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
+                  asin: effectiveAsin,
+                  progressLabel,
+                  verifyOnly: true
+                });
+                if (chkRes.status === 'limit_reached') {
+                  hitBorrowLimit = true;
+                  keepTabOpen = true;
+                  stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || effectiveAsin}.`;
+                  stopAll = true;
+                  break;
+                }
+                if (chkRes.status === 'not_confirmed') {
+                  const retryRes = await sendToTabWithRetry(workTabId, {
+                    type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
+                    asin: effectiveAsin,
+                    progressLabel
+                  });
+                  if (retryRes.status === 'limit_reached') {
+                    hitBorrowLimit = true;
+                    keepTabOpen = true;
+                    stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || effectiveAsin}.`;
+                    stopAll = true;
+                    break;
+                  }
+                  if (retryRes.status === 'clicked') {
+                    await sleep(2000);
+                    chkRes = await sendToTabWithRetry(workTabId, {
+                      type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
+                      asin: effectiveAsin,
+                      progressLabel,
+                      verifyOnly: true
+                    });
+                    if (chkRes.status === 'limit_reached') {
+                      hitBorrowLimit = true;
+                      keepTabOpen = true;
+                      stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || effectiveAsin}.`;
+                      stopAll = true;
+                      break;
+                    }
+                  } else {
+                    chkRes = retryRes;
+                  }
+                }
+                if (chkRes.status === 'confirmed') {
+                  borrowConfirmed = true;
+                  confirmedNote = 'confirmed';
+                } else {
+                  postStatus = chkRes.status || 'not_confirmed';
+                }
+              }
+            } else if (uAfter.includes('thankyoupage')) {
+              borrowConfirmed = true;
+              confirmedNote = 'confirmed';
+            } else {
+              const chkRes = await sendToTabWithRetry(workTabId, {
+                type: 'EXEC_BORROW_KU_PRODUCT_ON_PAGE',
+                asin: effectiveAsin,
+                progressLabel,
+                verifyOnly: true
+              });
+              if (chkRes.status === 'limit_reached') {
+                hitBorrowLimit = true;
+                keepTabOpen = true;
+                stoppedReason = `Amazon 20-title simultaneous KU borrow limit reached on ${item.title || effectiveAsin}.`;
+                stopAll = true;
+                break;
+              }
+              if (chkRes.status === 'confirmed') {
+                borrowConfirmed = true;
+                confirmedNote = 'confirmed';
+              } else {
+                postStatus = chkRes.status || 'not_confirmed';
+              }
+            }
+
+            if (borrowConfirmed) {
+              consecutiveOopsErrors = 0;
+              const recBor = {
+                asin: effectiveAsin,
+                title: item.title || '',
+                author: item.author || '',
+                has_audiobook: item.has_audiobook !== false,
+                note: confirmedNote
+              };
+              borrowedItems.push(recBor);
+              reportProgress(`Borrowed ${borrowedItems.length}/${targetCount} [${effectiveAsin}]: ${(item.title || effectiveAsin).slice(0, 40)}`);
+              await pushIncrementalStatus([], [effectiveAsin], { borrowedItemsMeta: [recBor] });
+              await sleep(2400);
+              break;
+            }
+
+            if (postStatus === 'oops_error') {
+              try {
+                await fetch(`${serverBase}/api/sync/ku-history/`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'record_oops', asin: effectiveAsin, title: item.title || '' })
+                });
+              } catch (_) { }
+              stoppedReason = `Stopped immediately on Amazon "Oops! Something went wrong" on "${item.title || effectiveAsin}" (Amazon KU Penalty Box / 250-per-billing-cycle cap active — check the KU Limits & Penalty Box tracker in MyLibrary).`;
+              reportProgress(stoppedReason, 'warn');
+              stopAll = true;
+              break;
+            }
+
+            if (borrowTry === 0) continue;
+            consecutiveOopsErrors += 1;
+            const failReason = 'Borrow click was not confirmed by Amazon — NOT counted';
+            skippedItems.push({ asin: effectiveAsin, title: item.title || '', reason: failReason });
+            reportProgress(`Skipped [${effectiveAsin}]: ${(item.title || effectiveAsin).slice(0, 34)} (not confirmed — NOT borrowed)`, 'warn');
+            await sleep(2000);
+            break;
+          } else {
+            skippedItems.push({ asin: effectiveAsin, title: item.title || '', reason: stepRes.error || stepRes.status || 'Skipped' });
+            reportProgress(`Skipped [${effectiveAsin}]: ${(item.title || effectiveAsin).slice(0, 36)} (${stepRes.error || stepRes.status || 'Skipped'})`);
+            await sleep(1500);
+            break;
+          }
+        }
+
+        if (stopAll || activeKuCancelRequested) {
+          if (activeKuCancelRequested && !stoppedReason) stoppedReason = 'Stopped by user.';
+          break;
+        }
+        if (consecutiveOopsErrors >= 2) {
+          stoppedReason = 'Amazon returned "Oops! Something went wrong" on 2 consecutive books (Amazon temporary 24-hour KU borrow velocity limit after ~45 borrows/day — wait a few hours, then click Continue In-Progress).';
+          break;
         }
       }
     }
 
-    const settings = await new Promise((resolve) => {
-      chrome.storage.sync.get({ mylibraryBaseUrl: 'http://192.168.1.43:8080/mylibrary' }, resolve);
-    });
-    const baseUrl = String(msg.mylibraryBaseUrl || settings.mylibraryBaseUrl || 'http://192.168.1.43:8080/mylibrary').replace(/\/+$/, '');
     if (returnedAsins.length > 0 || borrowedItems.length > 0) {
-      try {
-        await fetch(`${baseUrl}/api/sync/ku-history/`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'update_status',
-            returned_asins: returnedAsins,
-            borrowed_asins: borrowedItems.map((b) => b.asin)
-          })
-        });
-      } catch (_) {}
+      await pushIncrementalStatus(returnedAsins, borrowedItems.map((b) => b.asin), {
+        borrowedItemsMeta: borrowedItems
+      });
     }
 
-    if (workTabId && !keepTabOpen) {
-      try { chrome.tabs.remove(workTabId); } catch (_) {}
+    if (workTabId) {
+      activeKuWorkTabs.delete(workTabId);
+      if (!keepTabOpen) {
+        try { chrome.tabs.remove(workTabId); } catch (_) {}
+      }
     }
 
     return {
@@ -1405,6 +1617,7 @@ async function executeReturnAndCheckoutKuJob(msg, originTabId, externalProgressC
       borrowedCount: borrowedItems.length
     };
   } finally {
+    if (workTabId) activeKuWorkTabs.delete(workTabId);
     liveReturnedAsinsByOrigin.delete(originKey);
     stopKa();
   }
@@ -1414,7 +1627,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
 
   if (msg.type === 'PING_BACKGROUND') {
-    sendResponse({ ok: true, bgVersion: '1.5.6', supportsKuAutomation: true });
+    sendResponse({ ok: true, bgVersion: '1.6.3', supportsKuAutomation: true });
+    return false;
+  }
+
+  if (msg.type === 'CANCEL_KU_AUTOMATION') {
+    cancelAllActiveKuJobs();
+    sendResponse({ ok: true, cancelled: true });
     return false;
   }
 
@@ -1907,6 +2126,71 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (msg.type === 'FETCH_CURRENT_KU_BORROWED') {
+    (async () => {
+      try {
+        const settings = await getSettings();
+        const baseUrl = String(msg.mylibraryBaseUrl || settings.mylibraryBaseUrl || 'http://192.168.1.43:8080/mylibrary').replace(/\/+$/, '');
+        const resp = await fetch(`${baseUrl}/api/sync/ku-history/?current_only=1&refresh=1`);
+        const data = await resp.json();
+        sendResponse({
+          ok: Boolean(resp.ok && data && data.ok !== false),
+          current_items: (data && Array.isArray(data.current_items)) ? data.current_items : [],
+          counts: (data && data.counts) || {}
+        });
+      } catch (err) {
+        sendResponse({ ok: false, current_items: [], error: err ? err.message : 'Failed to load Just Borrowed list' });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'RECONCILE_KU_AND_NAS_AUDIO') {
+    (async () => {
+      try {
+        const settings = await getSettings();
+        const baseUrl = String(msg.mylibraryBaseUrl || settings.mylibraryBaseUrl || 'http://192.168.1.43:8080/mylibrary').replace(/\/+$/, '');
+        const resp = await fetch(`${baseUrl}/api/sync/ku-history/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'reconcile' })
+        });
+        const data = await resp.json();
+        sendResponse({ ok: Boolean(resp.ok && data && data.ok !== false), data });
+      } catch (err) {
+        sendResponse({ ok: false, error: err ? err.message : 'Failed to reconcile NAS Audiobooks' });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.type === 'FETCH_NEXT_KU_AUDIO_CANDIDATES') {
+    (async () => {
+      try {
+        const settings = await getSettings();
+        const baseUrl = String(msg.mylibraryBaseUrl || settings.mylibraryBaseUrl || 'http://192.168.1.43:8080/mylibrary').replace(/\/+$/, '');
+        const limit = Math.max(1, Math.min(parseInt(msg.limit || 40, 10), 100));
+        const source = String(msg.source || 'avail_ku_audio').trim();
+        const preferIds = Array.isArray(msg.preferIds) ? msg.preferIds.filter(Boolean).join(',') : String(msg.preferIds || '').trim();
+        let url = `${baseUrl}/api/sync/ku-history/?next_audio=${limit}&source=${encodeURIComponent(source)}`;
+        if (preferIds) {
+          url += `&prefer_ids=${encodeURIComponent(preferIds)}`;
+        }
+        const resp = await fetch(url);
+        const data = await resp.json();
+        sendResponse({
+          ok: Boolean(resp.ok && data && data.ok !== false),
+          items: (data && Array.isArray(data.items)) ? data.items : [],
+          total_missing_audio: (data && data.total_missing_audio) || 0,
+          data
+        });
+      } catch (err) {
+        sendResponse({ ok: false, items: [], error: err ? err.message : 'Failed to fetch next KU Audio candidates' });
+      }
+    })();
+    return true;
   }
 
   if (msg.type === 'SYNC_AUDIBLE_LIBRARY') {

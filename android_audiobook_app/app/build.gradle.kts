@@ -12,8 +12,8 @@ android {
         applicationId = "com.mylibrary.audiobook"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5.0"
+        versionCode = 23
+        versionName = "1.9.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -21,8 +21,21 @@ android {
         }
     }
 
+    signingConfigs {
+        create("shared") {
+            storeFile = rootProject.file("keystore/mylibrary_shared.jks")
+            storePassword = "mylibrary2026"
+            keyAlias = "mylibrary_audio"
+            keyPassword = "mylibrary2026"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("shared")
+        }
         release {
+            signingConfig = signingConfigs.getByName("shared")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

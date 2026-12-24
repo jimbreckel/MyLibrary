@@ -596,6 +596,26 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
         'label': 'Amazon / Kindle / Audible',
         'desc': 'Limit to books in your Amazon Kindle, Kindle+, or Audible library',
     },
+    {
+        'keyword': 'is:audible_missing',
+        'aliases': ['is:audible_not_downloaded', 'is:audible_undownloaded'],
+        'category': 'Shelf & Status',
+        'insert': 'is:audible_missing',
+        'is_prefix': False,
+        'example': 'is:audible_missing',
+        'label': 'Audible Purchased (Not Downloaded)',
+        'desc': 'Purchased on Audible.com, but NOT downloaded to NAS Audiobooks (U:\\Media\\Audiobooks) yet',
+    },
+    {
+        'keyword': 'is:ku_avail',
+        'aliases': ['is:ku_audio_avail', 'is:audible_avail', 'is:kindleplus_avail'],
+        'category': 'Shelf & Status',
+        'insert': 'is:ku_avail',
+        'is_prefix': False,
+        'example': 'is:ku_avail or is:audible_avail',
+        'label': 'Kindle+ / Audible Available',
+        'desc': 'Catalog books not yet in Kindle+ or Audiobooks that are available on Amazon Kindle+, Kindle+ w/ Audio, or Audible for purchase',
+    },
     # Completeness, Exclusion & Sort
     {
         'keyword': 'missing:desc',
@@ -760,21 +780,31 @@ def _is_garbage_or_placeholder_author(authors: str) -> bool:
     return False
 
 
-def find_similar_item(title, authors, isbn=None, asin=None, threshold=0.6):
+def find_similar_item(title, authors, isbn=None, asin=None, threshold=0.6, item_type=None):
     """
     Finds an existing CatalogItem that matches the metadata using indexed identifiers,
     exact B-tree lookups, or targeted similarity matching.
-    Never merges items that have garbage DTP production titles (`.indd`, `.qxd`, `ffirs`)
-    or different book titles that merely share a publisher/series tag or a bad ISBN.
+    Never merges items that have garbage DTP production titles (`.indd`, `.qxd`, `ffirs`),
+    never merges `AUDIOBOOK` items into `BOOK` items (or vice versa), and never merges
+    different books that merely share a bare 4-digit year prefix like `1934 - ...`.
     """
     if _is_garbage_or_placeholder_title(title):
         return None
+
+    it_up = str(item_type or '').strip().upper()
+    base_qs = CatalogItem.objects.all()
+    if it_up == 'AUDIOBOOK':
+        base_qs = base_qs.filter(item_type='AUDIOBOOK')
+    elif it_up == 'MAGAZINE':
+        base_qs = base_qs.filter(item_type='MAGAZINE')
+    elif it_up == 'BOOK':
+        base_qs = base_qs.exclude(item_type__in=['AUDIOBOOK', 'AUDIBLE', 'MAGAZINE'])
 
     norm_title = normalize_title(title)
     norm_author = normalize_author(authors) if not _is_garbage_or_placeholder_author(authors) else ""
 
     if isbn:
-        item = CatalogItem.objects.filter(isbn=isbn).first()
+        item = base_qs.filter(isbn=isbn).first()
         if item and not _is_garbage_or_placeholder_title(item.title):
             cand_norm_title = normalize_title(item.title)
             if not norm_title or not cand_norm_title or (
@@ -785,24 +815,24 @@ def find_similar_item(title, authors, isbn=None, asin=None, threshold=0.6):
                 return item
 
     if asin:
-        item = CatalogItem.objects.filter(asin=asin).first()
+        item = base_qs.filter(asin=asin).first()
         if item and not _is_garbage_or_placeholder_title(item.title):
             return item
 
     if _is_garbage_or_placeholder_author(authors):
         return None
 
-    item = CatalogItem.objects.filter(title=title, authors=authors).first()
+    item = base_qs.filter(title=title, authors=authors).first()
     if item:
         return item
 
     if norm_title and norm_author:
-        same_author_items = list(CatalogItem.objects.filter(authors=authors)[:50])
+        same_author_items = list(base_qs.filter(authors=authors)[:50])
         for candidate in same_author_items:
             if not _is_garbage_or_placeholder_title(candidate.title) and normalize_title(candidate.title) == norm_title:
                 return candidate
 
-        same_title_items = list(CatalogItem.objects.filter(title=title)[:20])
+        same_title_items = list(base_qs.filter(title=title)[:20])
         for candidate in same_title_items:
             if not _is_garbage_or_placeholder_author(candidate.authors) and normalize_author(candidate.authors) == norm_author:
                 return candidate
@@ -810,9 +840,9 @@ def find_similar_item(title, authors, isbn=None, asin=None, threshold=0.6):
         try:
             from .opds import _authors_refer_to_same_work, _canonical_work_title_info
             _, clean_base, norm_base, item_ed = _canonical_work_title_info(title)
-            if clean_base and len(clean_base) >= 4 and norm_base:
+            if clean_base and len(clean_base) >= 4 and norm_base and not norm_base.isdigit():
                 cands = list(
-                    CatalogItem.objects.filter(title__istartswith=clean_base.strip())
+                    base_qs.filter(title__istartswith=clean_base.strip())
                     .order_by()[:40]
                 )
                 for candidate in cands:
@@ -1140,7 +1170,11 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
             if k in ('is', 'has', 'missing'):
                 v_low = v.lower().replace('-', '_')
                 is_neg = bool(negated) ^ (k == 'missing')
-                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'year', 'pubdate', 'pub_date', 'desc', 'description', 'synopsis', 'summary', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted', 'audiobook', 'audio', 'book', 'ebook'):
+                if k in ('has', 'missing') or v_low in ('cover', 'isbn', 'asin', 'year', 'pubdate', 'pub_date', 'desc', 'description', 'synopsis', 'summary', 'toc', 'contents', 'articles', 'author', 'notes', 'highlights', 'annotations', 'bookmark', 'bookmarks', 'drm', 'encrypted', 'audiobook', 'audio', 'book', 'ebook', 'series'):
+                    if v_low == 'series':
+                        parsed['status_flags'].append(('has_series', is_neg))
+                        parsed['active_badges'].append({'raw': tok, 'label': 'Not in a Series' if is_neg else '📚 Part of a Series', 'kind': 'meta'})
+                        continue
                     if v_low in ('audiobook', 'audio'):
                         parsed['status_flags'].append(('has_audiobook', is_neg))
                         parsed['active_badges'].append({'raw': tok, 'label': 'No Linked Audiobook' if is_neg else '🎧 Has Audiobook', 'kind': 'status'})
@@ -1220,6 +1254,20 @@ def parse_search_query(query_string: str) -> Dict[str, Any]:
                     'kindleplus': ('kindle_plus', False, 'Kindle+'),
                     'kindle_plus': ('kindle_plus', False, 'Kindle+'),
                     'audible': ('audible', False, 'Audible'),
+                    'audible_not_downloaded': ('audible_not_downloaded', False, '⬇️ Audible Purchased (Not Downloaded)'),
+                    'audible_undownloaded': ('audible_not_downloaded', False, '⬇️ Audible Purchased (Not Downloaded)'),
+                    'audible_missing': ('audible_not_downloaded', False, '⬇️ Audible Purchased (Not Downloaded)'),
+                    'ku_avail': ('avail_ku', False, '⚡ Kindle+ Available'),
+                    'avail_ku': ('avail_ku', False, '⚡ Kindle+ Available'),
+                    'kindleplus_avail': ('avail_ku', False, '⚡ Kindle+ Available'),
+                    'kindle_plus_avail': ('avail_ku', False, '⚡ Kindle+ Available'),
+                    'ku_audio_avail': ('avail_ku_audio', False, '⚡🎧 Kindle+ w/ Audio Available'),
+                    'avail_ku_audio': ('avail_ku_audio', False, '⚡🎧 Kindle+ w/ Audio Available'),
+                    'kindleplus_audio_avail': ('avail_ku_audio', False, '⚡🎧 Kindle+ w/ Audio Available'),
+                    'kindle_plus_audio_avail': ('avail_ku_audio', False, '⚡🎧 Kindle+ w/ Audio Available'),
+                    'audible_avail': ('avail_audible', False, '🎧 Audible Available (Buy)'),
+                    'avail_audible': ('avail_audible', False, '🎧 Audible Available (Buy)'),
+                    'audible_buy': ('avail_audible', False, '🎧 Audible Available (Buy)'),
                     'tomags': ('tomags', False, 'Moved to toMags'),
                     'tomag': ('tomags', False, 'Moved to toMags'),
                     'to_mags': ('tomags', False, 'Moved to toMags'),
@@ -1725,9 +1773,30 @@ def perform_search(query_string, filters=None):
                 queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
             elif not negated:
                 queryset = queryset.none()
-        elif canon_field in ('description', 'series'):
+        elif canon_field == 'description':
             q_cond = Q(description__icontains=val) | Q(title__icontains=val)
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
+        elif canon_field == 'series':
+            try:
+                from .store_availability import ensure_store_availability_tables
+                ensure_store_availability_tables()
+                ser_cond = Q(
+                    id__in=RawSQL(
+                        "SELECT catalog_item_id FROM catalog_book_availability WHERE series_title ILIKE %s",
+                        [f"%{val}%"],
+                    )
+                ) | Q(title__icontains=val)
+            except Exception:
+                ser_cond = Q(description__icontains=val) | Q(title__icontains=val)
+            queryset = queryset.exclude(ser_cond) if negated else queryset.filter(ser_cond)
+            if not negated and not parsed.get('sort_override'):
+                queryset = queryset.annotate(
+                    _ser_pos_num=RawSQL(
+                        "(SELECT substring(series_position from '^[0-9]+(?:\\.[0-9]+)?')::numeric "
+                        "FROM catalog_book_availability WHERE catalog_item_id = catalog_catalogitem.id)",
+                        [],
+                    )
+                ).order_by(F('_ser_pos_num').asc(nulls_last=True), 'pub_date', 'title')
         elif canon_field == 'description_word':
             q_cond = _build_whole_word_q('description', val) | _build_whole_word_q('title', val)
             queryset = queryset.exclude(q_cond) if negated else queryset.filter(q_cond)
@@ -2051,7 +2120,7 @@ def perform_search(query_string, filters=None):
                 queryset = queryset.exclude(id__in=bm_ids) if negated else queryset.filter(id__in=bm_ids)
             except Exception:
                 pass
-        elif flag in ('amazon', 'kindle', 'kindle_plus', 'audible'):
+        elif flag in ('amazon', 'kindle', 'kindle_plus', 'audible', 'audible_not_downloaded'):
             try:
                 from .opds import get_dynamic_amazon_shelf
                 amz_data = get_dynamic_amazon_shelf()
@@ -2060,9 +2129,17 @@ def perform_search(query_string, filters=None):
                     'kindle': 'kindle_purchased_ids',
                     'kindle_plus': 'kindle_plus_ids',
                     'audible': 'audible_ids',
+                    'audible_not_downloaded': 'audible_not_downloaded_ids',
                 }
                 amz_ids = amz_data.get(key_map[flag], [])
                 queryset = queryset.exclude(id__in=amz_ids) if negated else queryset.filter(id__in=amz_ids)
+            except Exception:
+                pass
+        elif flag in ('avail_ku', 'avail_ku_audio', 'avail_audible', 'has_series'):
+            try:
+                from .store_availability import build_store_availability_q_filter
+                av_q = build_store_availability_q_filter(flag)
+                queryset = queryset.exclude(av_q) if negated else queryset.filter(av_q)
             except Exception:
                 pass
 

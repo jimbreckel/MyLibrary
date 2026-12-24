@@ -528,8 +528,6 @@ CREATE TABLE IF NOT EXISTS ai_usage_daily (
     manual_cost_usd DOUBLE PRECISION DEFAULT 0.0,
     updated_at TEXT NOT NULL
 );
-ALTER TABLE ai_usage_daily ADD COLUMN IF NOT EXISTS manual_requests BIGINT DEFAULT 0;
-ALTER TABLE ai_usage_daily ADD COLUMN IF NOT EXISTS manual_cost_usd DOUBLE PRECISION DEFAULT 0.0;
 
 CREATE TABLE IF NOT EXISTS ai_usage_events (
     id BIGSERIAL PRIMARY KEY,
@@ -605,6 +603,48 @@ def is_postgres_scanner_enabled() -> bool:
         wrapper = PgConnectionWrapper(raw_conn)
         wrapper.executescript(SCHEMA_SQL)
         wrapper.commit()
+        # Guard legacy column migrations with read-only metadata check + lock_timeout
+        try:
+            cur = wrapper.cursor()
+            cur.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'ai_usage_daily'"
+            )
+            existing_cols = {str(r[0]) for r in cur.fetchall() if r and r[0]}
+            missing_alters = []
+            if "manual_requests" not in existing_cols:
+                missing_alters.append(
+                    "ALTER TABLE ai_usage_daily ADD COLUMN IF NOT EXISTS manual_requests BIGINT DEFAULT 0"
+                )
+            if "manual_cost_usd" not in existing_cols:
+                missing_alters.append(
+                    "ALTER TABLE ai_usage_daily ADD COLUMN IF NOT EXISTS manual_cost_usd DOUBLE PRECISION DEFAULT 0.0"
+                )
+            if missing_alters:
+                try:
+                    cur.execute("SET lock_timeout = '2000ms'")
+                    for alter_sql in missing_alters:
+                        cur.execute(alter_sql)
+                    wrapper.commit()
+                except Exception as mig_exc:
+                    try:
+                        raw_conn.rollback()
+                    except Exception:
+                        pass
+                    logger.warning("Skipping ai_usage_daily column migration due to lock/error: %s", mig_exc)
+                finally:
+                    try:
+                        cur.execute("SET lock_timeout = '0'")
+                        wrapper.commit()
+                    except Exception:
+                        pass
+            cur.close()
+        except Exception as col_exc:
+            try:
+                raw_conn.rollback()
+            except Exception:
+                pass
+            logger.warning("Could not inspect ai_usage_daily columns: %s", col_exc)
         wrapper.close()
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = True

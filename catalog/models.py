@@ -1,3 +1,4 @@
+import html as _html_mod
 import re
 import uuid
 from django.db import models
@@ -359,6 +360,69 @@ def exclude_vx_restricted_queryset(qs, vx_unlocked: bool = False):
     )
 
 
+_SCRIPT_STYLE_COMMENT_RE = re.compile(
+    r'<(?:script|style)\b[^>]*>.*?</(?:script|style)>|<!--.*?-->',
+    re.IGNORECASE | re.DOTALL,
+)
+_BR_TAG_RE = re.compile(r'<br\s*/?>', re.IGNORECASE)
+_LI_OPEN_RE = re.compile(r'<li\b[^>]*>', re.IGNORECASE)
+_LI_CLOSE_RE = re.compile(r'</li>', re.IGNORECASE)
+_BLOCK_TAG_RE = re.compile(
+    r'</?(?:p|div|h[1-6]|blockquote|section|article|header|footer|ul|ol|table|tr|pre|hr)\b[^>]*>',
+    re.IGNORECASE,
+)
+_TABLE_CELL_RE = re.compile(r'</?(?:td|th)\b[^>]*>', re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r'</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s[^<>]*?)?/?>')
+
+
+def clean_html_description(text: str | None, *, preserve_newlines: bool = True) -> str:
+    """
+    Decode single- or multi-escaped HTML entities and strip HTML/XML tags while
+    optionally preserving paragraph breaks (\\n\\n), line breaks (\\n), bullets (•),
+    and prose math/ampersands (e.g. 'AT&T', 'x < 5 and y > 3', 'I <3 books').
+    """
+    if not text:
+        return ''
+    s = str(text).replace('\x00', '')
+    if '<' not in s and '&' not in s:
+        if preserve_newlines:
+            s = s.replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' ')
+            lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in s.split('\n')]
+            s = '\n'.join(lines)
+            return re.sub(r'\n{3,}', '\n\n', s).strip()
+        return re.sub(r'\s+', ' ', s.replace('\xa0', ' ')).strip()
+
+    for _ in range(3):
+        prev = s
+        for _ in range(3):
+            u = _html_mod.unescape(s)
+            if u == s:
+                break
+            s = u
+        s = s.replace('\x00', '').replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' ')
+        s = _SCRIPT_STYLE_COMMENT_RE.sub('', s)
+        if preserve_newlines:
+            s = _BR_TAG_RE.sub('\n', s)
+            s = _LI_OPEN_RE.sub('\n• ', s)
+            s = _LI_CLOSE_RE.sub('\n', s)
+            s = _BLOCK_TAG_RE.sub('\n\n', s)
+        else:
+            s = _BR_TAG_RE.sub(' ', s)
+            s = _LI_OPEN_RE.sub(' ', s)
+            s = _LI_CLOSE_RE.sub(' ', s)
+            s = _BLOCK_TAG_RE.sub(' ', s)
+        s = _TABLE_CELL_RE.sub(' ', s)
+        s = _HTML_TAG_RE.sub('', s)
+        if s == prev:
+            break
+
+    if preserve_newlines:
+        lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in s.split('\n')]
+        s = '\n'.join(lines)
+        return re.sub(r'\n{3,}', '\n\n', s).strip()
+    return re.sub(r'\s+', ' ', s).strip()
+
+
 class CatalogItem(models.Model):
     ITEM_TYPES = [
         ('BOOK', 'Book'),
@@ -482,6 +546,13 @@ class CatalogItem(models.Model):
                 'periodical_series': compute_periodical_series_from_path(f.file_path),
             })
         return json.dumps(out)
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if self.description and (update_fields is None or 'description' in update_fields):
+            if '<' in self.description or '&' in self.description:
+                self.description = clean_html_description(self.description, preserve_newlines=True)
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.title} by {self.authors} ({self.get_item_type_display()})"

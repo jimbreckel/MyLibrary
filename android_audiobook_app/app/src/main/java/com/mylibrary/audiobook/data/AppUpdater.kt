@@ -43,8 +43,9 @@ class AppUpdater(
     private val apiClient: MyLibraryApiClient,
 ) {
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .build()
 
@@ -52,11 +53,8 @@ class AppUpdater(
         val s = settingsStore.current
         var lastErr: Throwable? = null
 
-        // 1. Try MyLibrary Server HTTP endpoints (works on LAN without WebDAV password)
-        val serverBases = listOfNotNull(
-            s.myLibraryLanUrl.takeIf { it.isNotBlank() },
-            s.myLibraryExternalUrl.takeIf { it.isNotBlank() },
-        ).map { it.trimEnd('/') }.distinct()
+        // 1. Try MyLibrary Server HTTP endpoints (works on LAN without WebDAV password, including :8000 direct fallback)
+        val serverBases = apiClient.candidateServerUrls()
 
         for (base in serverBases) {
             try {
@@ -173,9 +171,16 @@ class AppUpdater(
                         }
                     }
                 }
+                if (info.sizeBytes > 0L && downloaded != info.sizeBytes) {
+                    tmp.delete()
+                    throw IOException("Incomplete APK download ($downloaded / ${info.sizeBytes} bytes)")
+                }
             }
             if (dest.exists()) dest.delete()
-            tmp.renameTo(dest)
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
             Result.success(dest)
         } catch (e: Throwable) {
             Result.failure(e)

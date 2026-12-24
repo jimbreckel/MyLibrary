@@ -1,22 +1,64 @@
 param(
-    [string]$Notes = "Latest MyLibrary Audio build with automatic network updates, M4B chapters, and shake-to-extend sleep timer.",
-    [string]$WebDavPublishDir = "U:\webdav\Apps\Audiobooks"
+    [string]$Notes = "v1.9.7: Per-chapter offline download badge (X/Y Offline + Update), Wi-Fi auto-update/auto-download for Read-to-Me, finished download auto-prune, and Moon+ Wi-Fi auto-sync mode (default Notify).",
+    [string]$WebDavPublishDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $androidRoot = Join-Path $env:LOCALAPPDATA "Android"
-$sdkDir = Join-Path $androidRoot "Sdk"
-$jdkDir = (Get-ChildItem (Join-Path $androidRoot "jdk17") -Directory | Select-Object -First 1).FullName
-$gradleBat = Join-Path $androidRoot "gradle\gradle-8.11.1\bin\gradle.bat"
+$sdkDir = if ($env:ANDROID_HOME -and (Test-Path $env:ANDROID_HOME)) {
+    $env:ANDROID_HOME
+} else {
+    Join-Path $androidRoot "Sdk"
+}
+
+# Auto-detect JDK 17/21 across both laptops (%LOCALAPPDATA%\Android\jdk17 or Eclipse Adoptium)
+$jdkDir = $null
+if (Test-Path (Join-Path $androidRoot "jdk17")) {
+    $jdkDir = (Get-ChildItem (Join-Path $androidRoot "jdk17") -Directory -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+}
+if (-not $jdkDir -and (Test-Path "C:\Program Files\Eclipse Adoptium")) {
+    $cand = Get-ChildItem "C:\Program Files\Eclipse Adoptium" -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^jdk-(17|21)' } |
+        Sort-Object Name |
+        Select-Object -First 1
+    if ($cand) { $jdkDir = $cand.FullName }
+}
+if (-not $jdkDir -and $env:JAVA_HOME -and (Test-Path $env:JAVA_HOME)) {
+    $jdkDir = $env:JAVA_HOME
+}
+if (-not $jdkDir) {
+    throw "Could not find JDK 17 or JDK 21. Please install Eclipse Adoptium JDK 17."
+}
+
+# Auto-detect Gradle 8.11.1 or use ./gradlew.bat
+$localGradle = Join-Path $androidRoot "gradle\gradle-8.11.1\bin\gradle.bat"
+$gradleCmd = if (Test-Path $localGradle) { $localGradle } else { Join-Path $PSScriptRoot "gradlew.bat" }
+
+# Keep local.properties in sync with the active machine's SDK path
+$escapedSdk = ($sdkDir -replace '\\', '\\') -replace ':', '\:'
+[System.IO.File]::WriteAllText((Join-Path $PSScriptRoot "local.properties"), "sdk.dir=$escapedSdk`n", [System.Text.UTF8Encoding]::new($false))
+
+# Auto-detect WebDAV publish folder (mapped U:\ drive or NAS UNC path)
+if (-not $WebDavPublishDir) {
+    foreach ($candDir in @("U:\webdav\Apps\Audiobooks", "\\192.168.1.43\common\webdav\Apps\Audiobooks", "\\NAS\common\webdav\Apps\Audiobooks")) {
+        if (Test-Path $candDir) {
+            $WebDavPublishDir = $candDir
+            break
+        }
+    }
+}
 
 $env:JAVA_HOME = $jdkDir
 $env:ANDROID_HOME = $sdkDir
 $env:ANDROID_SDK_ROOT = $sdkDir
 $env:PATH = "$jdkDir\bin;$sdkDir\platform-tools;$env:PATH"
 
+Write-Host "Using JAVA_HOME=$jdkDir" -ForegroundColor DarkGray
+Write-Host "Using ANDROID_HOME=$sdkDir" -ForegroundColor DarkGray
+
 Push-Location $PSScriptRoot
 try {
-    & $gradleBat assembleDebug --no-daemon
+    & $gradleCmd assembleDebug --no-daemon
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $apk = Join-Path $PSScriptRoot "app\build\outputs\apk\debug\app-debug.apk"
     if (Test-Path $apk) {

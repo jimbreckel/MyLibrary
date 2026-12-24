@@ -338,6 +338,16 @@
             </span>
         </div>
 
+        {% if app_options.status_rtm_panel_enabled %}
+        <a href="#read-to-me-status-panel" class="stat-badge nav-dashboard-btn" id="status-rtm-pill"
+            title="Jump to Read-to-Me Neural Audiobook Conversion Status Panel"
+            style="position:relative; overflow:hidden; border-color:rgba(192,132,252,0.45); text-decoration:none;">
+            <i id="status-rtm-pill-icon" class="fa-solid fa-microphone-lines" style="color:#c084fc;"></i>
+            <span id="status-rtm-pill-label">Read-to-Me: <strong>Checking…</strong></span>
+            <span id="status-rtm-pill-bar" style="display:none; position:absolute; left:0; bottom:0; height:2.5px; width:0%; background:linear-gradient(90deg, #a855f7, #38bdf8, #34d399); transition:width 0.4s ease;"></span>
+        </a>
+        {% endif %}
+
         <button type="button" class="stat-badge action-badge" id="start-scan-now-btn" onclick="triggerScanNow(this);" title="Trigger an immediate NAS library scan &amp; enrichment pass" {% if dashboard.scanner.is_scanning %}style="opacity:0.65;"{% endif %}>
             <i class="fa-solid fa-play" style="color:#4ade80;" id="start-scan-now-icon"></i>
             <span id="start-scan-now-label">{% if dashboard.scanner.is_scanning %}Scan Running{% else %}Start Scan Now{% endif %}</span>
@@ -384,6 +394,11 @@
             <span>Backups</span>
         </a>
 
+        <a href="{% url 'catalog:options_dashboard' %}" class="stat-badge nav-dashboard-btn" title="Enable or disable MyLibrary web app features">
+            <i class="fa-solid fa-sliders" style="color:#fbbf24;"></i>
+            <span>Options</span>
+        </a>
+
         <button type="button" class="stat-badge action-badge" onclick="window.openAppHelpModal();" title="Open Help, CLI, REST API &amp; MCP Server Reference">
             <i class="fa-solid fa-circle-question" style="color:#f472b6;"></i>
             <span>Help &amp; CLI/MCP</span>
@@ -397,6 +412,11 @@
         {% endif %}
     </div>
 </header>
+
+{% if app_options.health_alerts_enabled %}
+<!-- Health Alert Banner (hidden automatically when everything is healthy) -->
+<div id="health-alerts-bar" style="display:none; margin:0 0 0.85rem; gap:0.5rem; flex-wrap:wrap; align-items:center;"></div>
+{% endif %}
 
 <!-- Live Scanner Activity Banner -->
 <section class="scanner-activity-banner">
@@ -435,6 +455,12 @@
                             Backup: {{ dashboard.backup.message }}
                         {% endif %}
                     </span>
+                </a>
+                {% endif %}
+                {% if dashboard.store_availability and dashboard.store_availability.ok %}
+                <a href="{% url 'catalog:dashboard' %}?shelf=avail_ku" class="library-pill" style="text-decoration:none; background:rgba(20,184,166,0.14); border:1px solid rgba(45,212,191,0.42); color:#5eead4;" title="Background Kindle+ &amp; Audible Store Availability Checker ({{ dashboard.store_availability.worker_status }}{% if dashboard.store_availability.current_tier %} &middot; {{ dashboard.store_availability.current_tier }}{% endif %}) — Click to browse Kindle+ &amp; Audible Available shelves">
+                    <i class="fa-solid fa-bolt"></i>
+                    <span>Kindle+/Audible Check: <strong>{{ dashboard.store_availability.counts.checked_total|default:0|intcomma }}</strong> &middot; KU: <strong>{{ dashboard.store_availability.counts.ku_any_count|default:0|intcomma }}</strong> ({{ dashboard.store_availability.counts.ku_audio_count|default:0|intcomma }} w/Audio) &middot; Audible: <strong>{{ dashboard.store_availability.counts.audible_purchasable_count|default:0|intcomma }}</strong> &middot; Series: <strong>{{ dashboard.store_availability.counts.series_count|default:0|intcomma }}</strong></span>
                 </a>
                 {% endif %}
             </div>
@@ -677,6 +703,31 @@
         </div>
     </div>
 </section>
+
+{% if app_options.status_rtm_panel_enabled %}
+<!-- Read-to-Me Neural Audiobook Conversion Status Panel -->
+<section class="dash-panel full-width-panel" id="read-to-me-status-panel" style="margin-bottom: 1.35rem;">
+    <div class="dash-panel-header">
+        <div>
+            <h3><i class="fa-solid fa-microphone-lines purple"></i> Read-to-Me Neural Audiobook Conversion Status</h3>
+            <p>Live Neural TTS synthesis progress, FIFO conversion queue (1 book at a time at 4-stream speed), and recent job history</p>
+        </div>
+        <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+            <span class="panel-pill" id="rtm-panel-state-pill">Loading…</span>
+            <span class="panel-pill" id="rtm-panel-counts-pill" style="background:rgba(168,85,247,0.14); border-color:rgba(192,132,252,0.38); color:#e9d5ff;">Active: 0 &bull; Queued: 0 &bull; Completed: 0</span>
+            <a href="{% url 'catalog:dashboard' %}?shelf=audiobooks" class="btn-mini-action" style="text-decoration:none;" title="Browse Audiobooks shelf">
+                <i class="fa-solid fa-headphones"></i> Audiobooks
+            </a>
+            <button type="button" class="btn-mini-action" onclick="window.fetchReadToMeStatusPanel(true);" title="Refresh Read-to-Me conversion status now">
+                <i class="fa-solid fa-arrows-rotate" id="rtm-panel-refresh-icon"></i> Refresh
+            </button>
+        </div>
+    </div>
+    <div id="rtm-status-panel-body" style="padding:0.25rem 0; font-size:0.84rem; color:#cbd5e1;">
+        Loading Read-to-Me conversion status…
+    </div>
+</section>
+{% endif %}
 
 <!-- Enrichment Breakdown by Catalog Type -->
 <section class="dash-panel full-width-panel" id="enrichment-by-type-panel" style="margin-bottom: 1.35rem;">
@@ -3499,6 +3550,9 @@
                 }
                 latestStatusSnapshot = data;
                 applyStatusTypeMetrics();
+                if (typeof window.fetchReadToMeStatusPanel === 'function') {
+                    window.fetchReadToMeStatusPanel(false);
+                }
             } catch (err) {
                 console.error('Status poll error:', err);
             } finally {
@@ -3507,6 +3561,323 @@
         }
 
         window.refreshStatusSummary = fetchLiveStatus;
+
+        // -----------------------------------------------------------------
+        // Read-to-Me Neural Audiobook Conversion Status Panel
+        // -----------------------------------------------------------------
+        const rtmApiUrl = "{% url 'catalog:api_read_to_me' %}";
+        const catalogDashboardUrl = "{% url 'catalog:dashboard' %}";
+        let _rtmFastPollTimer = null;
+        let _rtmFetchInFlight = false;
+
+        function scheduleRtmFastPoll(hasActive) {
+            if (_rtmFastPollTimer) {
+                clearTimeout(_rtmFastPollTimer);
+                _rtmFastPollTimer = null;
+            }
+            if (hasActive) {
+                _rtmFastPollTimer = setTimeout(() => {
+                    window.fetchReadToMeStatusPanel(false);
+                }, 5000);
+            }
+        }
+
+        function renderReadToMeStatusPanel(data) {
+            const activeQ = (data && Array.isArray(data.active_queue)) ? data.active_queue : [];
+            const allJobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
+            const converting = activeQ.find(j => j.status === 'synthesizing' || j.status === 'extracting' || Number(j.queue_position || 0) === 0);
+            const waiting = activeQ.filter(j => !converting || j.id !== converting.id);
+            const history = allJobs.filter(j => !['queued', 'extracting', 'synthesizing'].includes(j.status));
+            const completedCnt = history.filter(j => j.status === 'completed').length;
+
+            // 1. Header pill
+            const pill = document.getElementById('status-rtm-pill');
+            const pillLbl = document.getElementById('status-rtm-pill-label');
+            const pillIcon = document.getElementById('status-rtm-pill-icon');
+            const pillBar = document.getElementById('status-rtm-pill-bar');
+            if (pill && pillLbl) {
+                if (converting) {
+                    const pct = Math.max(0, Math.min(100, Number(converting.progress_pct || 0)));
+                    const stTitle = String(converting.title || 'Book');
+                    const shortT = stTitle.length > 22 ? stTitle.slice(0, 21) + '…' : stTitle;
+                    const qNote = waiting.length > 0 ? ` <span style="color:#fbbf24;">+${waiting.length}q</span>` : '';
+                    pillLbl.innerHTML = `Read-to-Me: <strong style="color:#4ade80;">${escHtml(shortT)} ${Math.round(pct)}%</strong>${qNote}`;
+                    pill.style.borderColor = 'rgba(74,222,128,0.65)';
+                    if (pillIcon) { pillIcon.className = 'fa-solid fa-spinner fa-spin'; pillIcon.style.color = '#4ade80'; }
+                    if (pillBar) { pillBar.style.display = 'block'; pillBar.style.width = `${Math.max(4, pct)}%`; }
+                } else if (waiting.length > 0) {
+                    pillLbl.innerHTML = `Read-to-Me: <strong style="color:#fbbf24;">${waiting.length} Queued</strong>`;
+                    pill.style.borderColor = 'rgba(251,191,36,0.6)';
+                    if (pillIcon) { pillIcon.className = 'fa-solid fa-clock'; pillIcon.style.color = '#fbbf24'; }
+                    if (pillBar) { pillBar.style.display = 'none'; pillBar.style.width = '0%'; }
+                } else {
+                    pillLbl.innerHTML = 'Read-to-Me: <strong>Idle</strong>';
+                    pill.style.borderColor = 'rgba(192,132,252,0.45)';
+                    if (pillIcon) { pillIcon.className = 'fa-solid fa-microphone-lines'; pillIcon.style.color = '#c084fc'; }
+                    if (pillBar) { pillBar.style.display = 'none'; pillBar.style.width = '0%'; }
+                }
+            }
+
+            // 2. Panel header pills
+            const statePill = document.getElementById('rtm-panel-state-pill');
+            if (statePill) {
+                if (converting) {
+                    statePill.textContent = converting.status === 'extracting' ? 'Extracting Chapters' : 'Converting Now';
+                    statePill.style.background = 'rgba(16,185,129,0.18)';
+                    statePill.style.borderColor = 'rgba(52,211,153,0.5)';
+                    statePill.style.color = '#6ee7b7';
+                } else if (waiting.length > 0) {
+                    statePill.textContent = `${waiting.length} Waiting`;
+                    statePill.style.background = 'rgba(251,191,36,0.16)';
+                    statePill.style.borderColor = 'rgba(251,191,36,0.45)';
+                    statePill.style.color = '#fde68a';
+                } else {
+                    statePill.textContent = 'Idle';
+                    statePill.style.background = 'rgba(148,163,184,0.14)';
+                    statePill.style.borderColor = 'rgba(148,163,184,0.3)';
+                    statePill.style.color = '#cbd5e1';
+                }
+            }
+            const countsPill = document.getElementById('rtm-panel-counts-pill');
+            if (countsPill) {
+                countsPill.innerHTML = `Active: <strong>${converting ? 1 : 0}</strong> &bull; Queued: <strong>${waiting.length}</strong> &bull; Completed: <strong>${completedCnt}</strong>`;
+            }
+
+            // 3. Panel body
+            const bodyEl = document.getElementById('rtm-status-panel-body');
+            if (!bodyEl) return activeQ.length > 0;
+
+            let html = '';
+            // Now Converting
+            if (converting) {
+                const pct = Math.max(0, Math.min(100, Number(converting.progress_pct || 0)));
+                const bookUrl = converting.book_item_id
+                    ? `${catalogDashboardUrl}?q=${encodeURIComponent('id:' + converting.book_item_id)}&open_modal=1`
+                    : '';
+                const audioUrl = converting.audiobook_item_id
+                    ? `${catalogDashboardUrl}?shelf=audiobooks&q=${encodeURIComponent('id:' + converting.audiobook_item_id)}`
+                    : '';
+                html += `
+                    <div style="margin-bottom:1rem;">
+                        <div style="font-size:0.72rem; font-weight:800; color:#4ade80; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:0.45rem;">
+                            <i class="fa-solid fa-wave-square"></i> Now Converting
+                        </div>
+                        <div style="background:rgba(16,185,129,0.08); border:1px solid rgba(74,222,128,0.45); border-radius:11px; padding:0.9rem 1.05rem;">
+                            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.75rem; flex-wrap:wrap;">
+                                <div>
+                                    <div style="font-size:0.98rem; font-weight:800; color:#f8fafc;">${escHtml(converting.title || '')}</div>
+                                    <div style="font-size:0.76rem; color:#94a3b8; margin-top:0.15rem;">
+                                        ${escHtml(converting.authors || '')} &bull; Voice: <code>${escHtml(converting.voice || '')}</code> (${escHtml(converting.rate || '+0%')}) &bull; Updated: ${escHtml(converting.updated_at || '')}
+                                    </div>
+                                </div>
+                                <div style="font-size:1.15rem; font-weight:800; color:#4ade80; font-family:monospace;">${pct.toFixed(1)}%</div>
+                            </div>
+                            <div style="margin:0.6rem 0 0.45rem; width:100%; height:10px; background:rgba(255,255,255,0.1); border-radius:999px; overflow:hidden;">
+                                <div style="width:${Math.max(3, pct)}%; height:100%; background:linear-gradient(90deg, #a855f7, #38bdf8, #34d399); transition:width 0.35s ease;"></div>
+                            </div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.6rem; flex-wrap:wrap; margin-top:0.45rem;">
+                                <div style="font-size:0.78rem; color:#e2e8f0;">
+                                    <strong>${Number(converting.completed_chapters || 0)} / ${Number(converting.total_chapters || 0) || '?'}</strong> chapters &mdash; ${escHtml(converting.current_chapter_title || '')}
+                                </div>
+                                <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
+                                    ${bookUrl ? `<a href="${escHtml(bookUrl)}" class="btn-mini-action" style="text-decoration:none;"><i class="fa-solid fa-book-open"></i> Open Book</a>` : ''}
+                                    ${audioUrl ? `<a href="${escHtml(audioUrl)}" class="btn-mini-action" style="text-decoration:none; background:rgba(16,185,129,0.18); border-color:rgba(52,211,153,0.5); color:#6ee7b7;"><i class="fa-solid fa-headphones"></i> Open Audiobook</a>` : ''}
+                                    <button type="button" class="btn-mini-action" onclick="window.rtmPanelAction('cancel', ${Number(converting.id)});"
+                                        style="background:rgba(244,63,94,0.2); border-color:rgba(244,63,94,0.55); color:#fda4af;">
+                                        <i class="fa-solid fa-stop"></i> Cancel
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>`;
+            } else {
+                html += `<div style="background:rgba(30,41,59,0.55); border:1px dashed rgba(148,163,184,0.3); border-radius:10px; padding:0.75rem 1rem; margin-bottom:1rem; color:#94a3b8; font-size:0.8rem;">
+                    No active Read-to-Me conversion running right now. Open any book card in <a href="${escHtml(catalogDashboardUrl)}" style="color:#38bdf8;">Catalog Search</a> and click <strong>Send to Read-to-Me</strong> to start or queue a conversion.
+                </div>`;
+            }
+
+            // Up Next in Queue
+            html += `<div style="margin-bottom:1rem;">
+                <div style="font-size:0.72rem; font-weight:800; color:#fbbf24; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:0.4rem;">
+                    <i class="fa-solid fa-clock"></i> Up Next in Queue (${waiting.length})
+                </div>`;
+            if (waiting.length === 0) {
+                html += `<div style="font-size:0.77rem; color:#64748b; padding:0.2rem 0;">Queue is empty — any additional books you send to Read-to-Me will wait here and start automatically.</div>`;
+            } else {
+                html += waiting.map((wj, idx) => `
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.6rem; flex-wrap:wrap; background:rgba(30,41,59,0.72); border:1px solid rgba(251,191,36,0.32); border-radius:9px; padding:0.55rem 0.85rem; margin-bottom:0.4rem;">
+                        <div style="min-width:0; flex:1 1 260px;">
+                            <span style="background:rgba(251,191,36,0.2); color:#fde68a; border-radius:999px; padding:0.1rem 0.48rem; font-size:0.7rem; font-weight:800; margin-right:0.4rem;">#${idx + 1}</span>
+                            <strong style="color:#f8fafc;">${escHtml(wj.title || '')}</strong>
+                            <span style="color:#94a3b8; font-size:0.75rem;"> by ${escHtml(wj.authors || '')} &bull; <code>${escHtml(wj.voice || '')}</code> (${escHtml(wj.rate || '+0%')})</span>
+                            ${wj.current_chapter_title ? `<div style="font-size:0.72rem; color:#94a3b8; margin-top:0.15rem;">${escHtml(wj.current_chapter_title)}</div>` : ''}
+                        </div>
+                        <div style="display:flex; gap:0.35rem; align-items:center;">
+                            ${idx > 0 ? `<button type="button" class="btn-mini-action" onclick="window.rtmPanelAction('move_top', ${Number(wj.id)});"
+                                style="background:rgba(56,189,248,0.18); border-color:rgba(56,189,248,0.45); color:#7dd3fc;" title="Move to #1 in waiting queue">↑ Next</button>` : ''}
+                            <button type="button" class="btn-mini-action" onclick="window.rtmPanelAction('cancel', ${Number(wj.id)});"
+                                style="background:rgba(244,63,94,0.18); border-color:rgba(244,63,94,0.45); color:#fda4af;" title="Remove from queue">✕ Remove</button>
+                        </div>
+                    </div>`).join('');
+            }
+            html += `</div>`;
+
+            // Recent Conversions Table
+            if (history.length > 0) {
+                const activeBookIds = new Set(activeQ.map(a => String(a.book_item_id || '')).filter(Boolean));
+                const hasStaleOrFailed = history.some(hj => hj.status !== 'completed' || activeBookIds.has(String(hj.book_item_id || '')));
+                html += `
+                    <div>
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.45rem;">
+                            <div style="font-size:0.72rem; font-weight:800; color:#94a3b8; text-transform:uppercase; letter-spacing:0.04em;">
+                                <i class="fa-solid fa-clock-rotate-left"></i> Recent Conversions (${history.length})
+                            </div>
+                            <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;">
+                                ${hasStaleOrFailed ? `<button type="button" class="btn-mini-action" onclick="window.rtmPanelAction('clear_failed', 0);"
+                                    style="background:rgba(251,191,36,0.16); border-color:rgba(251,191,36,0.48); color:#fde68a;"
+                                    title="Remove cancelled, failed, and superseded older attempts (never deletes generated audio files)">🧹 Clean Failed / Old</button>` : ''}
+                                <button type="button" class="btn-mini-action" onclick="window.rtmPanelAction('clear_history', 0);"
+                                    title="Clear all finished entries from Recent Conversions history (never deletes generated audio files)">🗑 Clear History</button>
+                            </div>
+                        </div>
+                        <div class="table-responsive">
+                            <table class="dash-table">
+                                <thead>
+                                    <tr>
+                                        <th>Book</th>
+                                        <th>Voice / Rate</th>
+                                        <th>Status &amp; Chapters</th>
+                                        <th>Updated</th>
+                                        <th style="text-align:right;">Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${history.slice(0, 20).map(hj => {
+                                        const stBadge = hj.status === 'completed'
+                                            ? `<span style="color:#4ade80; font-weight:700;">✓ Completed</span> <span class="text-muted">(${Number(hj.completed_chapters || 0)}/${Number(hj.total_chapters || 0)} ch)</span>`
+                                            : (hj.status === 'failed'
+                                                ? `<span style="color:#f87171; font-weight:700;">⚠ Failed</span> <span class="text-muted">(${Number(hj.completed_chapters || 0)}/${Number(hj.total_chapters || 0)} ch)</span>`
+                                                : `<span style="color:#fbbf24; font-weight:600;">Cancelled</span> <span class="text-muted">(${Number(hj.completed_chapters || 0)}/${Number(hj.total_chapters || 0)} ch)</span>`);
+                                        const errHtml = (hj.status === 'failed' && hj.error_message)
+                                            ? `<div style="font-size:0.71rem; color:#fca5a5; margin-top:2px; max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escHtml(hj.error_message)}">${escHtml(hj.error_message)}</div>`
+                                            : '';
+                                        const alreadyActive = hj.book_item_id && activeBookIds.has(String(hj.book_item_id));
+                                        const audioUrl = (hj.status === 'completed' && hj.audiobook_item_id && !alreadyActive)
+                                            ? `${catalogDashboardUrl}?shelf=audiobooks&q=${encodeURIComponent('id:' + hj.audiobook_item_id)}`
+                                            : '';
+                                        const primaryBtn = audioUrl
+                                            ? `<a href="${escHtml(audioUrl)}" class="btn-mini-action" style="text-decoration:none; background:rgba(16,185,129,0.18); border-color:rgba(52,211,153,0.5); color:#6ee7b7;"><i class="fa-solid fa-headphones"></i> Audiobook</a>`
+                                            : (alreadyActive
+                                                ? `<span class="text-muted" style="font-size:0.72rem; font-style:italic;">Active above</span>`
+                                                : (hj.book_item_id
+                                                    ? `<button type="button" class="btn-mini-action" onclick="window.rtmPanelResume('${escHtml(hj.book_item_id)}', '${escHtml(hj.voice || 'en-US-AndrewNeural')}', '${escHtml(hj.rate || '+0%')}');"
+                                                        style="background:rgba(168,85,247,0.22); border-color:rgba(192,132,252,0.55); color:#e9d5ff;">↻ Resume / Queue</button>`
+                                                    : ''));
+                                        const delBtn = `<button type="button" class="btn-mini-action" onclick="window.rtmPanelAction('delete', ${Number(hj.id)});"
+                                            style="background:rgba(244,63,94,0.14); border-color:rgba(244,63,94,0.38); color:#fda4af;" title="Remove this entry from history">✕</button>`;
+                                        return `<tr>
+                                            <td><strong style="color:#f8fafc;">${escHtml(hj.title || '')}</strong><div class="text-muted" style="font-size:0.73rem;">${escHtml(hj.authors || '')}</div></td>
+                                            <td style="font-size:0.76rem;"><code>${escHtml(hj.voice || '')}</code><div class="text-muted">${escHtml(hj.rate || '+0%')}</div></td>
+                                            <td style="font-size:0.78rem;">${stBadge}${errHtml}</td>
+                                            <td class="text-muted" style="font-size:0.75rem; white-space:nowrap;">${escHtml(hj.updated_at || '')}</td>
+                                            <td style="text-align:right; white-space:nowrap;"><div style="display:inline-flex; gap:0.35rem; align-items:center;">${primaryBtn}${delBtn}</div></td>
+                                        </tr>`;
+                                    }).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>`;
+            }
+
+            bodyEl.innerHTML = html;
+            bodyEl.dataset.hasData = '1';
+            return activeQ.length > 0;
+        }
+
+        window.MYLIBRARY_OPTIONS = {{ app_options_json|default:'{}'|safe }};
+        window.fetchReadToMeStatusPanel = async function (manual = false) {
+            if (window.MYLIBRARY_OPTIONS && window.MYLIBRARY_OPTIONS.status_rtm_panel_enabled === false) return;
+            if (!document.getElementById('read-to-me-status-panel')) return;
+            if (_rtmFetchInFlight && !manual) return;
+            _rtmFetchInFlight = true;
+            const icon = document.getElementById('rtm-panel-refresh-icon');
+            if (icon && manual) icon.classList.add('fa-spin');
+            try {
+                const resp = await fetch(rtmApiUrl, { headers: { 'Accept': 'application/json' } });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const data = await resp.json();
+                const hasActive = renderReadToMeStatusPanel(data);
+                scheduleRtmFastPoll(hasActive);
+            } catch (err) {
+                const bodyEl = document.getElementById('rtm-status-panel-body');
+                if (bodyEl && !bodyEl.dataset.hasData) {
+                    bodyEl.innerHTML = `<span style="color:#fca5a5;">Unable to load Read-to-Me status (${escHtml(String(err))}).</span>`;
+                }
+                console.error('Read-to-Me status poll error:', err);
+            } finally {
+                _rtmFetchInFlight = false;
+                if (icon && manual) setTimeout(() => icon.classList.remove('fa-spin'), 350);
+            }
+        };
+
+        window.rtmPanelAction = async function (action, jobId) {
+            try {
+                const resp = await fetch(rtmApiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: action, job_id: jobId })
+                });
+                if (!resp.ok && window.showToast) {
+                    window.showToast(`Read-to-Me action failed (HTTP ${resp.status})`, 'error');
+                }
+                await window.fetchReadToMeStatusPanel(true);
+            } catch (err) {
+                if (window.showToast) window.showToast('Read-to-Me action error: ' + err, 'error');
+            }
+        };
+
+        window.rtmPanelResume = async function (bookItemId, voice, rate) {
+            try {
+                const resp = await fetch(rtmApiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'start', book_item_id: bookItemId, voice: voice, rate: rate })
+                });
+                if (resp.ok && window.showToast) {
+                    window.showToast('Queued book in Read-to-Me!', 'success');
+                }
+                await window.fetchReadToMeStatusPanel(true);
+            } catch (err) {
+                if (window.showToast) window.showToast('Resume error: ' + err, 'error');
+            }
+        };
+
+        if (window.MYLIBRARY_OPTIONS?.status_rtm_panel_enabled !== false) {
+            window.fetchReadToMeStatusPanel(false);
+        }
+        (async function loadStatusHealthAlerts() {
+            if (window.MYLIBRARY_OPTIONS && window.MYLIBRARY_OPTIONS.health_alerts_enabled === false) return;
+            const bar = document.getElementById('health-alerts-bar');
+            if (!bar) return;
+            try {
+                const resp = await fetch("{% url 'catalog:api_health_alerts' %}", { headers: { 'Accept': 'application/json' } });
+                if (!resp.ok) return;
+                const d = await resp.json();
+                const alerts = (d && Array.isArray(d.alerts)) ? d.alerts : [];
+                if (!alerts.length) return;
+                bar.style.display = 'flex';
+                bar.innerHTML = alerts.map(a => {
+                    const isErr = a.level === 'error';
+                    const bg = isErr ? 'rgba(239,68,68,0.18)' : 'rgba(245,158,11,0.18)';
+                    const bd = isErr ? 'rgba(248,113,113,0.62)' : 'rgba(251,191,36,0.58)';
+                    const fg = isErr ? '#fecaca' : '#fde68a';
+                    return `<a href="${escHtml(a.href || '#')}" title="${escHtml(a.title || '')}" style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.32rem 0.7rem; border-radius:999px; font-size:0.78rem; font-weight:700; text-decoration:none; background:${bg}; border:1px solid ${bd}; color:${fg};">
+                        <i class="fa-solid ${escHtml(a.icon || 'fa-triangle-exclamation')}"></i>
+                        <span>${escHtml(a.text || '')}</span>
+                    </a>`;
+                }).join('') + `<button type="button" onclick="this.parentElement.style.display='none';" title="Dismiss alerts" style="margin-left:auto; background:transparent; border:1px solid rgba(148,163,184,0.35); color:#94a3b8; border-radius:999px; padding:0.18rem 0.55rem; font-size:0.72rem; cursor:pointer;">✕ Dismiss</button>`;
+            } catch (_) { }
+        })();
 
         window.triggerScanNow = async function(btnEl) {
             const labelEl = document.getElementById('start-scan-now-label');

@@ -67,6 +67,8 @@ fun LibraryScreen(
     onRemoveTag: (Audiobook, String) -> Unit,
     onToggleFinished: (Audiobook) -> Unit,
     onResetProgress: (Audiobook) -> Unit,
+    onOpenBookSync: (Audiobook) -> Unit = {},
+    showMoonSync: Boolean = true,
 ) {
     var detailBookId by remember { mutableStateOf<String?>(null) }
     var showSearchHelp by remember { mutableStateOf(false) }
@@ -121,9 +123,16 @@ fun LibraryScreen(
                     color = MyLibColors.TextMuted,
                 )
             }
-            Row {
-                IconButton(onClick = onSyncWebDav) {
-                    Icon(Icons.Rounded.CloudSync, contentDescription = "Sync WebDAV", tint = MyLibColors.Emerald)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilledTonalButton(
+                    onClick = onSyncWebDav,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = MyLibColors.Emerald.copy(alpha = 0.16f)),
+                ) {
+                    Icon(Icons.Rounded.CloudSync, contentDescription = "Sync Bookmarks", tint = MyLibColors.Emerald, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Sync", color = MyLibColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                 }
                 IconButton(onClick = onRefresh) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = MyLibColors.SkyAccent)
@@ -385,6 +394,8 @@ fun LibraryScreen(
                     onTagClick = { tag -> onSelectTagShelf(tag) },
                     onToggleFinished = { onToggleFinished(book) },
                     onResetProgress = { onResetProgress(book) },
+                    onOpenBookSync = { onOpenBookSync(book) },
+                    showMoonSync = showMoonSync,
                 )
             }
 
@@ -429,6 +440,7 @@ fun LibraryScreen(
             onAuthorClick = { author -> onSelectAuthorShelf(author) },
             onAddTag = { tag -> onAddTag(activeDetailBook, tag) },
             onRemoveTag = { tag -> onRemoveTag(activeDetailBook, tag) },
+            onOpenBookmarkSync = if (showMoonSync) ({ onOpenBookSync(activeDetailBook) }) else null,
         )
     }
 }
@@ -447,6 +459,8 @@ private fun LibraryBookRow(
     onTagClick: (String) -> Unit,
     onToggleFinished: () -> Unit,
     onResetProgress: () -> Unit,
+    onOpenBookSync: () -> Unit,
+    showMoonSync: Boolean = true,
 ) {
     val bm = book.bookmarkState
     val pct = bm?.progressPct ?: 0.0
@@ -560,10 +574,22 @@ private fun LibraryBookRow(
                     Icon(Icons.Rounded.MoreVert, contentDescription = "Book Options", tint = MyLibColors.TextMuted, modifier = Modifier.size(19.dp))
                 }
                 DropdownMenu(expanded = showRowMenu, onDismissRequest = { showRowMenu = false }) {
+                    if (showMoonSync) {
+                        DropdownMenuItem(
+                            text = { Text("Sync Audio ↔ Moon+ Ebook", color = MyLibColors.Emerald, fontWeight = FontWeight.Bold) },
+                            leadingIcon = { Icon(Icons.Rounded.Sync, contentDescription = null, tint = MyLibColors.Emerald) },
+                            onClick = { showRowMenu = false; onOpenBookSync() },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Details, Synopsis & Tags") },
                         leadingIcon = { Icon(Icons.Rounded.Info, contentDescription = null) },
                         onClick = { showRowMenu = false; onOpenDetails() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (book.isDownloaded) "Re-download All Chapters" else "Download for Offline") },
+                        leadingIcon = { Icon(Icons.Rounded.DownloadForOffline, contentDescription = null) },
+                        onClick = { showRowMenu = false; onDownload() },
                     )
                     DropdownMenuItem(
                         text = { Text(if (book.isInteresting) "Remove from Interesting" else "Mark as Interesting") },

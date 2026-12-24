@@ -30,10 +30,16 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 DEFAULT_SERVER_URL = os.environ.get("MYLIBRARY_URL", "http://192.168.1.43:8080/mylibrary").rstrip("/")
 DEFAULT_API_TOKEN = os.environ.get("SCANNER_API_TOKEN", "super-secret-sync-token-12345")
@@ -152,6 +158,8 @@ def _safe_evaluate(page: Any, expression: str, arg: Any = None, retries: int = 6
 def fetch_amazon_via_browser(
     fetch_kindle: bool = True,
     fetch_audible: bool = True,
+    fetch_matchmaker: bool = False,
+    matchmaker_out: Optional[List[Dict[str, Any]]] = None,
     headless: bool = False,
     browser_channel: str = "chrome",
     max_notebook_details: int = 75,
@@ -218,12 +226,13 @@ def fetch_amazon_via_browser(
                     pass
 
             # Verify whether the Kindle Cloud Reader API is authenticated yet
-            def _is_kindle_api_ready() -> bool:
-                if "read.amazon.com" not in page.url or "signin" in page.url.lower() or "landing" in page.url.lower():
+            def _is_kindle_api_ready(target_pg) -> bool:
+                u_cur = (target_pg.url or "").lower()
+                if "read.amazon.com" not in u_cur or "signin" in u_cur or "/ap/" in u_cur or "landing" in u_cur:
                     return False
                 try:
                     return bool(
-                        page.evaluate(
+                        target_pg.evaluate(
                             """async () => {
                                 try {
                                     const r = await fetch('https://read.amazon.com/kindle-library/search?query=&libraryType=BOOKS&sortType=recency&querySize=1', { credentials: 'include' });
@@ -237,15 +246,38 @@ def fetch_amazon_via_browser(
                 except Exception:
                     return False
 
-            if not _is_kindle_api_ready():
+            if not _is_kindle_api_ready(page):
                 print("\n" + "!" * 80)
                 print(" AMAZON SIGN-IN REQUIRED IN THE OPENED BROWSER WINDOW")
                 print(" Please sign in to your Amazon account in the Chrome window that just opened.")
                 print(" (Your session will be saved in `.amazon_session_profile` for future automatic runs!)")
-                print("!" * 80 + "\n")
-                for _ in range(300):
+                print("!" * 80 + "\n", flush=True)
+                for wait_idx in range(300):
                     time.sleep(2)
-                    if "landing" in page.url.lower():
+                    # Check all tabs in case clicking Sign In opened a second tab or redirected to www.amazon.com
+                    open_pages = [pg for pg in context.pages if not pg.is_closed()]
+                    if open_pages:
+                        page = open_pages[-1]
+                    u_low = (page.url or "").lower()
+                    if any(_is_kindle_api_ready(pg) for pg in open_pages):
+                        for pg in open_pages:
+                            if _is_kindle_api_ready(pg):
+                                page = pg
+                                break
+                        print("  [OK] Kindle Cloud Reader session authenticated!", flush=True)
+                        break
+                    # If user completed login and Amazon redirected to www.amazon.com homepage instead of read.amazon.com
+                    if "amazon.com" in u_low and "read.amazon.com" not in u_low and "signin" not in u_low and "/ap/" not in u_low and "cvf/" not in u_low:
+                        print("  [-> ] Sign-in completed on amazon.com — redirecting back to Kindle Cloud Reader...", flush=True)
+                        try:
+                            page.goto("https://read.amazon.com/kindle-library", wait_until="domcontentloaded", timeout=60000)
+                        except Exception:
+                            pass
+                        time.sleep(2)
+                        if _is_kindle_api_ready(page):
+                            print("  [OK] Kindle Cloud Reader session authenticated!", flush=True)
+                            break
+                    if "landing" in u_low and wait_idx % 4 == 0:
                         try:
                             btn = page.locator("#top-sign-in-btn, a:has-text('Sign in'), button:has-text('Sign in')").first
                             if btn.count() > 0:
@@ -253,8 +285,9 @@ def fetch_amazon_via_browser(
                                 time.sleep(2)
                         except Exception:
                             pass
-                    if _is_kindle_api_ready():
-                        break
+                    if wait_idx > 0 and wait_idx % 3 == 0:
+                        short_u = (page.url or "").split("?")[0][:85]
+                        print(f"  [Waiting for sign-in... ({wait_idx * 2}s) active tab: {short_u}]", flush=True)
                 _wait_for_stable_page(page, settle_sec=2.5)
 
             # Ensure post-login redirects have settled on `read.amazon.com`
@@ -419,17 +452,91 @@ def fetch_amazon_via_browser(
                 print(f"  [WARN] Could not inspect Kindle Notebook page: {e}")
 
         if fetch_audible:
-            print("\n[3/3] Fetching Purchased Audible Audiobooks — Books Only, No Podcasts (https://www.audible.com/library/audiobooks)...")
+            print("\n[3/3] Fetching Purchased Audible Audiobooks — Books Only, No Podcasts (https://www.audible.com/library/audiobooks)...", flush=True)
             try:
+                def _audible_url_is_library_path(raw_url: str) -> bool:
+                    try:
+                        sp = urllib.parse.urlsplit(raw_url or "")
+                        host = (sp.netloc or "").lower()
+                        path = (sp.path or "").lower()
+                        return (
+                            "audible." in host
+                            and path.startswith("/library")
+                            and "sign-in" not in path
+                            and "signin" not in path
+                            and "/ap/" not in path
+                        )
+                    except Exception:
+                        return False
+
+                def _is_audible_dom_authenticated(target_pg) -> bool:
+                    if not _audible_url_is_library_path(target_pg.url or ""):
+                        return False
+                    try:
+                        return bool(
+                            target_pg.evaluate(
+                                """() => {
+                                    if (document.querySelector('form[name="signIn"], input#ap_email, input#ap_password')) {
+                                        return false;
+                                    }
+                                    const signInLinks = Array.from(document.querySelectorAll('a[href*="/sign-in"], a[href*="/ap/signin"]'));
+                                    const rows = document.querySelectorAll('div[id^="adbl-library-content-row-"], .adbl-library-content-row');
+                                    if (rows.length > 0) return true;
+                                    if (signInLinks.length > 0) return false;
+                                    return Boolean(document.querySelector('#adbl-library-content-main, .adbl-library-content-main'));
+                                }"""
+                            )
+                        )
+                    except Exception:
+                        return False
+
                 page.goto("https://www.audible.com/library/audiobooks?pageSize=50", wait_until="domcontentloaded", timeout=60000)
-                _wait_for_stable_page(page, settle_sec=2.0)
-                if "audible.com/library" not in page.url.lower() or "signin" in page.url.lower():
-                    print("  Waiting for Audible SSO / sign-in redirect (complete sign-in in Chrome if prompted)...")
-                    for _ in range(300):
-                        time.sleep(1)
-                        u_low = page.url.lower()
-                        if "audible.com/library" in u_low and "signin" not in u_low and "ap/" not in u_low:
+                _wait_for_stable_page(page, settle_sec=2.5)
+                if not _is_audible_dom_authenticated(page):
+                    # If landed on audible.com marketing/header page with a Sign In link, click it automatically
+                    try:
+                        sp0 = urllib.parse.urlsplit(page.url or "")
+                        p0 = (sp0.path or "").lower()
+                        if "sign-in" not in p0 and "signin" not in p0 and "/ap/" not in p0:
+                            si_btn = page.locator('a[href*="/sign-in"], a[href*="/ap/signin"], a:has-text("Sign in")').first
+                            if si_btn.count() > 0:
+                                si_btn.click()
+                                time.sleep(2)
+                    except Exception:
+                        pass
+
+                    print("\n" + "!" * 80)
+                    print(" AUDIBLE SIGN-IN REQUIRED IN THE OPENED CHROME WINDOW")
+                    print(" Please complete Audible / Amazon sign-in in Chrome if prompted.")
+                    print("!" * 80 + "\n", flush=True)
+                    for aud_wait in range(300):
+                        time.sleep(2)
+                        open_pages = [pg for pg in context.pages if not pg.is_closed()]
+                        if open_pages:
+                            page = open_pages[-1]
+                        if any(_is_audible_dom_authenticated(pg) for pg in open_pages):
+                            for pg in open_pages:
+                                if _is_audible_dom_authenticated(pg):
+                                    page = pg
+                                    break
+                            print("  [OK] Audible Library authenticated!", flush=True)
                             break
+                        sp_cur = urllib.parse.urlsplit(page.url or "")
+                        host_cur = (sp_cur.netloc or "").lower()
+                        path_cur = (sp_cur.path or "").lower()
+                        is_auth_flow = any(x in path_cur for x in ("sign-in", "signin", "/ap/", "/cvf/", "auth", "mfa", "otp"))
+                        if "audible." in host_cur and not path_cur.startswith("/library") and not is_auth_flow:
+                            print("  [-> ] Sign-in completed on audible.com — opening Audible Library...", flush=True)
+                            try:
+                                page.goto("https://www.audible.com/library/audiobooks?pageSize=50", wait_until="domcontentloaded", timeout=60000)
+                            except Exception:
+                                pass
+                            time.sleep(2)
+                            if _is_audible_dom_authenticated(page):
+                                print("  [OK] Audible Library authenticated!", flush=True)
+                                break
+                        if aud_wait > 0 and aud_wait % 3 == 0:
+                            print(f"  [Waiting for Audible sign-in... ({aud_wait * 2}s) active tab: {host_cur}{path_cur[:60]}]", flush=True)
                     _wait_for_stable_page(page, settle_sec=2.5)
                 try:
                     page.wait_for_selector('div[id^="adbl-library-content-row-"], .adbl-library-content-row', timeout=12000)
@@ -437,7 +544,7 @@ def fetch_amazon_via_browser(
                     pass
 
                 audible_count = 0
-                for page_num in range(1, 40):
+                for page_num in range(1, 80):
                     if page_num > 1:
                         page.goto(
                             f"https://www.audible.com/library/audiobooks?pageSize=50&page={page_num}",
@@ -446,31 +553,57 @@ def fetch_amazon_via_browser(
                         )
                         _wait_for_stable_page(page, settle_sec=1.5)
 
-                    rows = _safe_evaluate(
+                    eval_res = _safe_evaluate(
                         page,
-                        """() => {
+                        r"""() => {
                             const items = [];
+                            const isInsideHidden = (el) => Boolean(el && el.closest && el.closest('.bc-hidden, [hidden], [aria-hidden="true"], script, style'));
                             const bookRows = document.querySelectorAll('div[id^="adbl-library-content-row-"], .adbl-library-content-row');
                             bookRows.forEach((row) => {
-                                const asinInput = row.querySelector('[data-asin]');
-                                const asin = (row.getAttribute('data-asin') || (asinInput ? asinInput.getAttribute('data-asin') : '') || '').trim();
-                                const titleEl = row.querySelector('.bc-size-headline3, a[href*="/pd/"], .bc-text-bold');
-                                const authorEl = row.querySelector('.authorLabel a, li.authorLabel');
-                                const imgEl = row.querySelector('img.bc-pub-block, img');
+                                const pdLinks = Array.from(row.querySelectorAll('a[href*="/pd/"], a[href*="/podcast/"]'));
+                                const hasPodcastHref = pdLinks.some((a) => /\/podcast\/|-Podcast\/[A-Z0-9]{10}/i.test(a.getAttribute('href') || ''));
                                 const rowText = row.innerText || '';
-                                if (/\\bUnavailable\\b/i.test(rowText) && !/\\bDownload\\b/i.test(rowText)) {
+                                if (hasPodcastHref || /\\bView\\s+episodes\\b|\\bPodcast\\s+episodes\\b/i.test(rowText)) {
                                     return;
                                 }
-                                const actionBtns = Array.from(row.querySelectorAll('button, a.bc-button, span.bc-button-text, [id*="remove-from-library"]'));
-                                const hasRemoveBtn = actionBtns.some((el) => /^Remove(\\s+from\\s+library)?$/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
-                                const isPlus = /Included in Plus|Audible Plus/i.test(rowText) || hasRemoveBtn;
-                                const isFinished = /Finished/i.test(rowText);
+                                const asinEl = Array.from(row.querySelectorAll('[data-asin]')).find((el) => (el.getAttribute('data-asin') || '').trim().length > 0);
+                                let asin = (
+                                    (row.getAttribute('data-asin') || '').trim() ||
+                                    (asinEl ? (asinEl.getAttribute('data-asin') || '').trim() : '') ||
+                                    ((row.id || '').replace(/^adbl-library-content-row-/i, '').trim())
+                                );
+                                if (!asin) {
+                                    for (const a of pdLinks) {
+                                        const m = (a.getAttribute('href') || '').match(/\/pd\/[^/?#]*?([A-Z0-9]{10})(?:[/?#]|$)/i);
+                                        if (m) { asin = m[1].toUpperCase(); break; }
+                                    }
+                                }
+                                const badgeAndBtnEls = Array.from(
+                                    row.querySelectorAll('button, a.bc-button, span.bc-button-text, span.bc-text, [id*="unavailable" i], [class*="unavailable" i], [id*="remove-from-library" i]')
+                                ).filter((el) => !isInsideHidden(el));
+                                const hasUnavailableBadge =
+                                    Boolean(row.querySelector('input[name*="isUnavailable" i][value="true" i]')) ||
+                                    badgeAndBtnEls.some((el) => /^Unavailable$/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
+                                if (hasUnavailableBadge) {
+                                    return;
+                                }
+                                const hasDownloadLink = Boolean(row.querySelector('a[href*="/download" i], a[href*="cds.audible" i]'));
+                                const hasRemoveBtn = badgeAndBtnEls.some((el) => /^Remove(\\s+from\\s+library)?$/i.test((el.textContent || '').replace(/\\s+/g, ' ').trim()));
+                                const isPlus = /Included in Plus|Audible Plus/i.test(rowText) || (hasRemoveBtn && !hasDownloadLink);
+                                const titleCandidates = Array.from(
+                                    row.querySelectorAll('.bc-size-headline3, .bc-list-item a[href*="/pd/"], a[href*="/pd/"]:not(:has(img)), a[href*="/pd/"], .bc-text-bold')
+                                );
+                                const titleEl = titleCandidates.find((el) => ((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().length > 0));
+                                const authorEl = row.querySelector('.authorLabel a, li.authorLabel');
+                                const imgEl = row.querySelector('img.bc-pub-block, img');
+                                const isFinished = /\\bFinished\\b/i.test(rowText) && !/\\bMark as finished\\b/i.test(rowText);
                                 const timeLeftMatch = rowText.match(/(\\d+h\\s*\\d*m|\\d+m)\\s+left/i);
-                                if (titleEl && titleEl.innerText.trim()) {
+                                const cleanTitle = titleEl ? (titleEl.innerText || titleEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                                if (cleanTitle) {
                                     items.push({
                                         asin: asin,
-                                        title: titleEl.innerText.trim(),
-                                        author: authorEl ? authorEl.innerText.replace(/^By:\\s*/i, '').trim() : 'Unknown Author',
+                                        title: cleanTitle,
+                                        author: authorEl ? (authorEl.innerText || authorEl.textContent || '').replace(/^By:\\s*/i, '').replace(/\\s+/g, ' ').trim() : 'Unknown Author',
                                         cover_url: imgEl ? (imgEl.getAttribute('src') || '') : '',
                                         is_plus: isPlus,
                                         is_finished: isFinished,
@@ -478,9 +611,17 @@ def fetch_amazon_via_browser(
                                     });
                                 }
                             });
-                            return items;
+                            const nextEl = document.querySelector(
+                                '.nextButton a:not(.bc-button-disabled):not([aria-disabled="true"]), ' +
+                                'span.nextButton a:not(.bc-button-disabled):not([aria-disabled="true"]), ' +
+                                'a[aria-label*="Next"]:not([aria-disabled="true"]):not(.bc-button-disabled)'
+                            );
+                            const hasNext = Boolean(nextEl && !nextEl.closest('.bc-button-disabled'));
+                            return { rows: items, hasNext: hasNext, rawRowCount: bookRows.length };
                         }""",
-                    ) or []
+                    ) or {}
+                    rows = eval_res.get("rows") if isinstance(eval_res, dict) else (eval_res or [])
+                    has_next = bool(eval_res.get("hasNext")) if isinstance(eval_res, dict) else False
                     if not rows:
                         break
                     new_on_page = 0
@@ -511,15 +652,176 @@ def fetch_amazon_via_browser(
                             "notes_preview": "Finished" if is_fin else t_left,
                             "web_reader_url": f"https://www.audible.com/pd/{r.get('asin')}" if r.get("asin") else "",
                         }
-                    if new_on_page == 0 or len(rows) < 50:
+                    print(
+                        f"    -> [Audible Page {page_num}] +{new_on_page} audiobooks ({audible_count:,} total so far)...",
+                        flush=True,
+                    )
+                    if new_on_page == 0 or not has_next:
                         break
-                print(f"  Discovered {audible_count:,} Audible audiobooks.")
+                print(f"  Discovered {audible_count:,} Audible audiobooks.", flush=True)
             except Exception as e:
                 print(f"  [WARN] Could not inspect Audible library page: {e}")
+
+        if fetch_matchmaker:
+            print("\n[4/4] Scanning Amazon Audible Matchmaker Upgrade Deals (https://www.amazon.com/hz/audible/matchmaker)...", flush=True)
+            try:
+                page.goto(
+                    "https://www.amazon.com/hz/audible/matchmaker?ie=UTF8&*Version*=1&*entries*=0&",
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+                _wait_for_stable_page(page, settle_sec=2.8)
+                cur_u = (page.url or "").lower()
+                if "/ap/signin" in cur_u:
+                    print("\n  [Amazon Sign-In required for Matchmaker — please sign in in the opened Chrome window...]", flush=True)
+                    for mm_wait in range(150):
+                        time.sleep(2)
+                        if "/ap/signin" not in (page.url or "").lower():
+                            _wait_for_stable_page(page, settle_sec=2.5)
+                            break
+
+                is_gate = bool(
+                    _safe_evaluate(
+                        page,
+                        r"""() => {
+                            const u = (location.href || '').toLowerCase();
+                            if (u.includes('/checkpoint/') || u.includes('validatecaptcha')) return true;
+                            const t = (document.body ? (document.body.innerText || '') : '');
+                            return /\bI am human\b|Enter the characters you see below/i.test(t) &&
+                                   !document.querySelector('.mm-upgrade-row[data-asin]');
+                        }""",
+                    )
+                )
+                if is_gate:
+                    print(
+                        "\n  [PAUSE] Amazon displayed a human verification prompt on Matchmaker.\n"
+                        "  If you want to refresh Matchmaker now, complete it manually in the Chrome window (waiting up to 90s)...",
+                        flush=True,
+                    )
+                    for _gw in range(45):
+                        time.sleep(2)
+                        has_cards = int(_safe_evaluate(page, "() => document.querySelectorAll('.mm-upgrade-row[data-asin]').length") or 0)
+                        if has_cards > 0:
+                            _wait_for_stable_page(page, settle_sec=2.0)
+                            break
+
+                # Wait briefly for Matchmaker's initial library scan & click '#adbl-mm-load-more' until all offers load
+                _safe_evaluate(page, "() => window.scrollTo(0, document.body.scrollHeight)")
+                time.sleep(1.2)
+                for step_idx in range(120):
+                    before_cnt = int(_safe_evaluate(page, "() => document.querySelectorAll('.mm-upgrade-row[data-asin]').length") or 0)
+                    clicked_more = bool(
+                        _safe_evaluate(
+                            page,
+                            r"""() => {
+                                const wrap = document.getElementById('adbl-mm-load-more');
+                                if (!wrap || wrap.offsetParent === null || wrap.classList.contains('aok-hidden') || wrap.classList.contains('a-hidden')) {
+                                    return false;
+                                }
+                                const cs = window.getComputedStyle(wrap);
+                                if (!cs || cs.display === 'none' || cs.visibility === 'hidden') {
+                                    return false;
+                                }
+                                wrap.scrollIntoView({ block: 'center' });
+                                const btn = wrap.querySelector('input, button, a, .a-button-inner') || wrap;
+                                btn.click();
+                                return true;
+                            }""",
+                        )
+                    )
+                    if not clicked_more:
+                        break
+                    grew = False
+                    for _w in range(24):
+                        time.sleep(0.35)
+                        after_cnt = int(_safe_evaluate(page, "() => document.querySelectorAll('.mm-upgrade-row[data-asin]').length") or 0)
+                        if after_cnt > before_cnt:
+                            grew = True
+                            print(f"    -> [Matchmaker Batch {step_idx + 1}] {after_cnt:,} upgrade offers loaded...", flush=True)
+                            break
+                    if not grew:
+                        break
+                    time.sleep(0.35)
+
+                mm_rows = _safe_evaluate(
+                    page,
+                    r"""() => {
+                        const out = [];
+                        const seen = new Set();
+                        document.querySelectorAll('.mm-upgrade-row[data-asin]').forEach((upgRow) => {
+                            const asin = (upgRow.getAttribute('data-asin') || '').trim().toUpperCase();
+                            if (!asin || seen.has(asin)) return;
+                            seen.add(asin);
+                            const upgradeBox = upgRow.closest('.adbl-mm-upgrade') || upgRow.parentElement;
+                            const cardEl = upgRow.closest('.a-column.a-span5') || upgRow.closest('.l-mm-upgrade') || upgradeBox;
+                            const titleEl = cardEl ? cardEl.querySelector(`[id="mm-title-${asin}"], [id^="mm-title-"], h4`) : null;
+                            const h4Title = ((titleEl && titleEl.textContent) || '').replace(/\s+/g, ' ').trim();
+                            const attrTitle = (upgRow.getAttribute('data-title') || '').replace(/\s+/g, ' ').trim();
+                            const title = (attrTitle && (h4Title.endsWith('...') || attrTitle.length > h4Title.length)) ? attrTitle : (h4Title || attrTitle);
+                            if (!title) return;
+
+                            let author = '';
+                            let narrator = '';
+                            const bylineEl = upgradeBox ? upgradeBox.querySelector('span.a-color-secondary') : null;
+                            if (bylineEl) {
+                                const lines = (bylineEl.innerText || bylineEl.textContent || '')
+                                    .split(/\r?\n/)
+                                    .map((s) => s.replace(/\s+/g, ' ').trim())
+                                    .filter(Boolean);
+                                for (const ln of lines) {
+                                    if (/^by\s+/i.test(ln) && !author) author = ln.replace(/^by\s+/i, '').trim();
+                                    else if (/^narrated\s+by\s+/i.test(ln) && !narrator) narrator = ln.replace(/^narrated\s+by\s+/i, '').trim();
+                                }
+                            }
+                            const upgPriceEl = cardEl ? cardEl.querySelector(`[id="mm-upgrade-price-${asin}"], [id^="mm-upgrade-price-"]`) : null;
+                            const listPriceEl = cardEl ? cardEl.querySelector(`[id="mm-list-price-${asin}"], [id^="mm-list-price-"]`) : null;
+                            const saveEl = upgradeBox ? upgradeBox.querySelector('.adbl-upgrade-price .a-size-small.a-color-price') : null;
+                            const upgradePrice = upgPriceEl ? upgPriceEl.textContent.replace(/\s+/g, ' ').trim() : '';
+                            const listPrice = listPriceEl ? listPriceEl.textContent.replace(/\s+/g, ' ').trim() : '';
+                            const savings = saveEl ? saveEl.textContent.replace(/\s+/g, ' ').trim() : '';
+
+                            const altAsins = [];
+                            if (cardEl) {
+                                const sampleSpan = cardEl.querySelector('[data-play-audiosample-cloud-player]');
+                                if (sampleSpan) {
+                                    const rawJson = sampleSpan.getAttribute('data-play-audiosample-cloud-player') || '';
+                                    const matches = rawJson.match(/\b(B[0-9A-Z]{9})\b/gi) || [];
+                                    matches.forEach((m) => {
+                                        const up = m.toUpperCase();
+                                        if (up !== asin && !altAsins.includes(up)) altAsins.push(up);
+                                    });
+                                }
+                            }
+                            out.push({
+                                asin,
+                                alt_asins: altAsins,
+                                title,
+                                author: author || 'Unknown Author',
+                                narrator,
+                                upgrade_price: upgradePrice,
+                                list_price: listPrice,
+                                savings
+                            });
+                        });
+                        return out;
+                    }""",
+                ) or []
+                print(f"  Discovered {len(mm_rows):,} Amazon Audible Matchmaker upgrade deal(s).", flush=True)
+                mm_json_path = EXPORT_JSON_PATH.parent / "amazon_matchmaker_deals.json"
+                if mm_rows:
+                    mm_json_path.write_text(json.dumps(mm_rows, indent=2, ensure_ascii=False), encoding="utf-8")
+                    if matchmaker_out is not None:
+                        matchmaker_out.extend(mm_rows)
+                elif mm_json_path.exists():
+                    print(f"  [INFO] No Matchmaker cards captured in this pass; keeping existing snapshot {mm_json_path.name}.", flush=True)
+            except Exception as e:
+                print(f"  [WARN] Could not inspect Amazon Matchmaker page: {e}")
 
         context.close()
 
     items_list = list(all_items.values())
+    if not fetch_kindle and not fetch_audible:
+        return items_list
     merged_snapshot = list(items_list)
     if EXPORT_JSON_PATH.exists() and not (fetch_kindle and fetch_audible):
         try:
@@ -756,7 +1058,7 @@ def fetch_and_sync_ku_history(
             ku_url,
             json={"items": chunk, "incremental": incremental, "reconcile": is_final},
             headers=headers,
-            timeout=120,
+            timeout=300,
         )
         if r_post.ok:
             last_res = r_post.json()
@@ -804,7 +1106,7 @@ def push_items_to_mylibrary(server_url: str, api_token: str, items: List[Dict[st
                 "is_final_chunk": is_final,
             },
             headers=headers,
-            timeout=120,
+            timeout=300,
         )
         if resp.status_code in (200, 201):
             last_res = resp.json()
@@ -822,6 +1124,57 @@ def push_items_to_mylibrary(server_url: str, api_token: str, items: List[Dict[st
     print(f" Missing Owned (Removed)  : {last_res.get('amazon_missing_owned', 0):,}")
     print(f" With Kindle Bookmarks    : {last_res.get('with_bookmarks', 0):,}")
     print(f" Matched to NAS Books     : {last_res.get('matched_catalog_items', 0):,}")
+    print("=" * 88)
+    return last_res
+
+
+def push_matchmaker_deals_to_mylibrary(server_url: str, api_token: str, deals: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Push scraped Amazon Audible Matchmaker discounted upgrade offers to MyLibrary `/api/sync/amazon/`."""
+    url = f"{server_url.rstrip('/')}/api/sync/amazon/"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
+    print(f"\nSyncing {len(deals):,} Amazon Matchmaker upgrade deal(s) to {url}...", flush=True)
+    chunk_size = 500
+    last_res: Dict[str, Any] = {}
+    if not deals:
+        resp = requests.post(
+            url,
+            json={"matchmaker_deals": [], "reset_matchmaker": True, "is_final_matchmaker_chunk": True},
+            headers=headers,
+            timeout=120,
+        )
+        return resp.json() if resp.ok else {"ok": False}
+
+    for start_idx in range(0, len(deals), chunk_size):
+        chunk = deals[start_idx : start_idx + chunk_size]
+        is_final = (start_idx + chunk_size) >= len(deals)
+        resp = requests.post(
+            url,
+            json={
+                "matchmaker_deals": chunk,
+                "reset_matchmaker": (start_idx == 0),
+                "is_final_matchmaker_chunk": is_final,
+            },
+            headers=headers,
+            timeout=300,
+        )
+        if resp.status_code in (200, 201):
+            last_res = resp.json()
+        else:
+            print(f"Error pushing Matchmaker deals ({resp.status_code}): {resp.text[:400]}", file=sys.stderr)
+            return {"ok": False, "status_code": resp.status_code}
+
+    mm_info = last_res.get("matchmaker_sync") or {}
+    print("=" * 88)
+    print(" AMAZON AUDIBLE MATCHMAKER DEALS SYNC COMPLETE")
+    print("=" * 88)
+    print(f" Total Matchmaker Offers  : {mm_info.get('total_offers', len(deals)):,}")
+    print(f" Matched to Catalog Books : {mm_info.get('matched_catalog_books', 0):,}")
+    print(f" Active Deals (Need Audio): {mm_info.get('active_matchmaker_deals', 0):,}")
+    print(f" Already Have Audiobook   : {mm_info.get('already_have_audio', 0):,}")
+    print(f" Free in Kindle+ w/ Audio : {mm_info.get('free_in_ku_audio', 0):,}")
     print("=" * 88)
     return last_res
 
@@ -896,8 +1249,8 @@ def main() -> int:
         "command",
         nargs="?",
         default="sync",
-        choices=["sync", "kindle", "kindle-cloud", "audible", "ku", "ku-history", "import-file"],
-        help="Sync mode: 'sync' (Kindle + Audible), 'kindle', 'audible', 'ku' (Kindle+ Central incremental history), or 'import-file'",
+        choices=["sync", "kindle", "kindle-cloud", "audible", "matchmaker", "import-matchmaker", "ku", "ku-history", "import-file"],
+        help="Sync mode: 'sync' (Kindle + Audible + Matchmaker), 'kindle', 'audible', 'matchmaker' (Audible Matchmaker upgrade deals), 'import-matchmaker', 'ku' (Kindle+ Central history), or 'import-file'",
     )
     parser.add_argument("file", nargs="?", default="", help="JSON/CSV file path when using 'import-file'")
     parser.add_argument("--server", default=DEFAULT_SERVER_URL, help=f"MyLibrary base URL (default: {DEFAULT_SERVER_URL})")
@@ -922,17 +1275,32 @@ def main() -> int:
         sync_kindle_from_file(target_file, args.server, args.token)
         return 0
 
+    if args.command == "import-matchmaker":
+        mm_file = Path(args.file) if args.file else (EXPORT_JSON_PATH.parent / "amazon_matchmaker_deals.json")
+        if not mm_file.exists():
+            print(f"[ERROR] Matchmaker JSON file not found: {mm_file}")
+            return 1
+        saved_deals = json.loads(mm_file.read_text(encoding="utf-8"))
+        push_matchmaker_deals_to_mylibrary(args.server, args.token, saved_deals)
+        return 0
+
     do_kindle = args.command in ("sync", "kindle", "kindle-cloud")
     do_audible = args.command in ("sync", "audible")
+    do_matchmaker = args.command in ("sync", "matchmaker")
+    mm_deals: List[Dict[str, Any]] = []
 
     items = fetch_amazon_via_browser(
         fetch_kindle=do_kindle,
         fetch_audible=do_audible,
+        fetch_matchmaker=do_matchmaker,
+        matchmaker_out=mm_deals,
         headless=args.headless,
         browser_channel=args.browser,
     )
     if items:
         push_items_to_mylibrary(args.server, args.token, items)
+    if do_matchmaker and mm_deals:
+        push_matchmaker_deals_to_mylibrary(args.server, args.token, mm_deals)
     return 0
 
 

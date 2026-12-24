@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import requests
 
 from .isbn.validator import normalize_isbn
-from .models import BookMetadata
+from .models import BookMetadata, clean_html_description
 from .state import StateTracker, normalize_cache_stem, normalize_title_author_key
 
 logger = logging.getLogger(__name__)
@@ -313,11 +313,7 @@ class ScannerStateBridge:
 
 
 def _strip_html_tags(text: Optional[str]) -> Optional[str]:
-    if not text:
-        return None
-    cleaned = re.sub(r"<[^>]+>", " ", text)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned or None
+    return clean_html_description(text, preserve_newlines=True)
 
 
 def seed_cache_from_calibre_db(

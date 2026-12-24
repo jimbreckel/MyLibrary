@@ -647,10 +647,18 @@ const initCatalogSearch = () => {
         const amazonDate = btn.getAttribute('data-amazon-date') || '';
         const amazonUrl = btn.getAttribute('data-amazon-url') || '';
         const counterpartKind = btn.getAttribute('data-counterpart-kind') || '';
-        const counterpartUrl = btn.getAttribute('data-counterpart-url') || '';
+        const rawCounterpartUrl = btn.getAttribute('data-counterpart-url') || '';
+        let counterpartUrl = rawCounterpartUrl.replace('?shelf=audiobooks&q=id:', '?q=id:');
+        if (counterpartUrl && counterpartUrl.includes('q=id:') && !counterpartUrl.includes(',') && !counterpartUrl.includes('open_modal=')) {
+            counterpartUrl += (counterpartUrl.includes('?') ? '&' : '?') + 'open_modal=1';
+        }
         const counterpartLabel = btn.getAttribute('data-counterpart-label') || '';
         const counterpartBadge = btn.getAttribute('data-counterpart-badge') || '';
         const counterpartTooltip = btn.getAttribute('data-counterpart-tooltip') || '';
+        const audibleNotDl = btn.getAttribute('data-audible-not-dl') === 'true';
+        const audibleOwnedAsin = btn.getAttribute('data-audible-owned-asin') || '';
+        const audibleOwnedUrl = btn.getAttribute('data-audible-owned-url') || '';
+        const audibleLibUrl = btn.getAttribute('data-audible-lib-url') || 'https://www.audible.com/library/audiobooks';
         let filesData = [];
         try {
             filesData = JSON.parse(btn.getAttribute('data-files') || '[]');
@@ -860,6 +868,49 @@ const initCatalogSearch = () => {
         typeBadge.style.position = 'static';
         badgeContainer.appendChild(typeBadge);
 
+        // Add Illustrated badge in modal (including inherited Audiobook illustrations)
+        const illusCntAttr = btn.getAttribute('data-illus-count') || '';
+        const illusInherited = btn.getAttribute('data-illus-inherited') === '1';
+        const illusEpubUrl = btn.getAttribute('data-illus-epub-url') || '';
+        const illusEpubName = btn.getAttribute('data-illus-epub-name') || '';
+        const illusEpubSize = Number(btn.getAttribute('data-illus-epub-size') || 0);
+        const illusPdfUrl = btn.getAttribute('data-illus-pdf-url') || '';
+        const illusPdfName = btn.getAttribute('data-illus-pdf-name') || '';
+        const illusPdfSize = Number(btn.getAttribute('data-illus-pdf-size') || 0);
+        const illusStyleLabel = btn.getAttribute('data-illus-style') || '';
+        const modalDlIllusBtn = document.getElementById('modal-btn-download-illus');
+        if (modalDlIllusBtn) {
+            if (illusEpubUrl) {
+                modalDlIllusBtn.href = illusEpubUrl;
+                modalDlIllusBtn.style.display = 'inline-flex';
+                modalDlIllusBtn.title = `Download reversible ${illusEpubName || '[Illustrated].epub'} (original EPUB untouched)`;
+            } else {
+                modalDlIllusBtn.style.display = 'none';
+                modalDlIllusBtn.removeAttribute('href');
+            }
+        }
+        const modalDlQuickRefBtn = document.getElementById('modal-btn-download-quickref');
+        if (modalDlQuickRefBtn) {
+            if (illusPdfUrl) {
+                modalDlQuickRefBtn.href = illusPdfUrl;
+                modalDlQuickRefBtn.style.display = 'inline-flex';
+                modalDlQuickRefBtn.title = `Download searchable vector ${illusPdfName || '[Quick-Reference].pdf'}`;
+            } else {
+                modalDlQuickRefBtn.style.display = 'none';
+                modalDlQuickRefBtn.removeAttribute('href');
+            }
+        }
+        if (illusCntAttr) {
+            const illBadge = document.createElement('a');
+            illBadge.href = '?shelf=illustrated';
+            illBadge.title = illusInherited
+                ? `Inherited AI Scene Illustrations (${illusCntAttr} scenes) from paired book`
+                : `AI Scene Illustrations (${illusCntAttr} scenes)`;
+            illBadge.style.cssText = 'display:inline-flex; align-items:center; gap:0.3rem; padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; cursor:pointer; background:rgba(245,158,11,0.22); border:1px solid rgba(251,191,36,0.68); color:#fde68a;';
+            illBadge.innerHTML = `<i class="fa-solid fa-palette" style="color:#fbbf24;"></i> Illustrated (${illusCntAttr})`;
+            badgeContainer.appendChild(illBadge);
+        }
+
         // Populate top action button & clickable badge for Book <==> Audiobook counterpart navigation
         const modalCounterpartBtn = document.getElementById('modal-btn-counterpart');
         if (modalCounterpartBtn) {
@@ -872,9 +923,15 @@ const initCatalogSearch = () => {
                 modalCounterpartBtn.style.border = isAudioTarget ? '1px solid rgba(192,132,252,0.72)' : '1px solid rgba(52,211,153,0.68)';
                 modalCounterpartBtn.style.color = isAudioTarget ? '#e9d5ff' : '#6ee7b7';
                 modalCounterpartBtn.innerHTML = `<i class="fa-solid ${isAudioTarget ? 'fa-headphones' : 'fa-book-open'}"></i> ${counterpartLabel || (isAudioTarget ? 'Go to Audiobook' : 'Go to Book')} &nearr;`;
+                modalCounterpartBtn.onclick = function () {
+                    modalCounterpartBtn.style.opacity = '0.8';
+                    modalCounterpartBtn.style.pointerEvents = 'none';
+                    modalCounterpartBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Opening ${isAudioTarget ? 'Audiobook' : 'Book'}...`;
+                };
             } else {
                 modalCounterpartBtn.style.display = 'none';
                 modalCounterpartBtn.removeAttribute('href');
+                modalCounterpartBtn.onclick = null;
             }
         }
         if (counterpartUrl && counterpartKind) {
@@ -886,7 +943,21 @@ const initCatalogSearch = () => {
                 ? 'display:inline-flex; align-items:center; gap:0.3rem; padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; cursor:pointer; background:rgba(168,85,247,0.24); border:1px solid rgba(192,132,252,0.7); color:#e9d5ff;'
                 : 'display:inline-flex; align-items:center; gap:0.3rem; padding:0.25rem 0.65rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; cursor:pointer; background:rgba(16,185,129,0.22); border:1px solid rgba(52,211,153,0.68); color:#6ee7b7;';
             cpBadge.innerHTML = `<i class="fa-solid ${isAudioTarget ? 'fa-headphones' : 'fa-book-open'}"></i> ${counterpartBadge || (isAudioTarget ? 'Has Audiobook' : 'Has Book')} &nearr;`;
+            cpBadge.onclick = function () {
+                cpBadge.style.opacity = '0.8';
+                cpBadge.style.pointerEvents = 'none';
+                cpBadge.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Opening...`;
+            };
             badgeContainer.appendChild(cpBadge);
+        }
+
+        // Amazon Kindle+ / Kindle+ w/ Audio / Audible Purchasable Badges + On-Demand Check button
+        const storeAvailSlot = document.createElement('span');
+        storeAvailSlot.id = 'modal-store-avail-slot';
+        storeAvailSlot.style.display = 'contents';
+        badgeContainer.appendChild(storeAvailSlot);
+        if (window.renderModalStoreAvailSlot) {
+            window.renderModalStoreAvailSlot(storeAvailSlot, btn, itemId, Boolean(counterpartUrl && counterpartKind));
         }
 
         // Add Publisher / PubDate / Identifiers as general badges
@@ -1091,6 +1162,23 @@ const initCatalogSearch = () => {
             badgeContainer.appendChild(amzBanner);
         }
 
+        if (audibleNotDl && !counterpartKind) {
+            const audMissingBanner = document.createElement('div');
+            audMissingBanner.style.cssText = 'width:100%; margin-top:0.45rem; padding:0.55rem 0.75rem; border-radius:8px; background:rgba(244,63,94,0.15); border:1px solid rgba(251,113,133,0.62); color:#fda4af; font-size:0.83rem; font-weight:600; display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;';
+            const asinTxt = audibleOwnedAsin ? ` <span style="color:#cbd5e1; font-weight:500; font-family:monospace;">(ASIN: ${escapeHtml(audibleOwnedAsin)})</span>` : '';
+            const titleBtn = audibleOwnedUrl
+                ? `<a href="${escapeHtml(audibleOwnedUrl)}" target="_blank" rel="noopener" style="background:rgba(192,132,252,0.22); border:1px solid rgba(192,132,252,0.55); color:#f3e8ff; font-weight:700; font-size:0.73rem; padding:0.24rem 0.58rem; border-radius:6px; text-decoration:none;">Audible Title &nearr;</a>`
+                : '';
+            audMissingBanner.innerHTML = `
+                <span><i class="fa-solid fa-cloud-arrow-down" style="color:#fb7185;"></i> Purchased on Audible &mdash; <span style="color:#ffe4e6;">Not Downloaded to NAS Audiobooks Yet</span>${asinTxt}</span>
+                <span style="margin-left:auto; display:inline-flex; gap:0.4rem; align-items:center;">
+                    ${titleBtn}
+                    <a href="${escapeHtml(audibleLibUrl)}" target="_blank" rel="noopener" style="background:rgba(251,113,133,0.85); color:#0f172a; font-weight:700; font-size:0.73rem; padding:0.24rem 0.6rem; border-radius:6px; text-decoration:none;">Download from Audible Library &rarr;</a>
+                </span>
+            `;
+            badgeContainer.appendChild(audMissingBanner);
+        }
+
         // Files
         const filesList = document.getElementById('modal-files-list');
         filesList.innerHTML = '';
@@ -1222,6 +1310,31 @@ const initCatalogSearch = () => {
                 filesList.appendChild(li);
             });
         }
+        if (illusEpubUrl) {
+            const illLi = document.createElement('li');
+            illLi.className = 'modal-file-item';
+            illLi.style.borderColor = 'rgba(251,191,36,0.45)';
+            illLi.style.background = 'rgba(245,158,11,0.08)';
+            const illMB = (illusEpubSize / (1024 * 1024)).toFixed(2);
+            const dispName = illusEpubName || `${title || 'Book'} [Illustrated].epub`;
+            illLi.innerHTML = `
+                <div class="modal-file-header">
+                    <span class="modal-file-name">🎨 ${escapeHtml(dispName)} <span class="modal-badge" style="background:rgba(245,158,11,0.2); border-color:rgba(251,191,36,0.55); color:#fde68a; padding:0.15rem 0.45rem; font-size:0.7rem; margin-left:0.5rem;">Illustrated (${escapeHtml(illusCntAttr || '?')} scenes &middot; Reversible Copy)</span></span>
+                    <span class="file-format-tag">EPUB</span>
+                </div>
+                <div class="text-secondary" style="font-size:0.8rem; margin-bottom:0.35rem;">
+                    <span>Size: <strong>${illMB} MB</strong></span> | <span>Style: <strong>${escapeHtml(illusStyleLabel || 'AI Illustrated')}</strong></span> | <span style="color:#6ee7b7;">Original EPUB untouched</span>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:0.45rem; margin-top:0.45rem;">
+                    <a href="${illusEpubUrl}" style="padding:0.28rem 0.68rem; font-size:0.76rem; font-weight:700; border-radius:6px; background:rgba(16,185,129,0.22); border:1px solid rgba(52,211,153,0.65); color:#6ee7b7; text-decoration:none; display:inline-flex; align-items:center; gap:0.3rem;" title="Download reversible [Illustrated].epub copy">
+                        <i class="fa-solid fa-download"></i> Download Illustrated EPUB
+                    </a>
+                    ${illusPdfUrl ? `<a href="${illusPdfUrl}" style="padding:0.28rem 0.68rem; font-size:0.76rem; font-weight:700; border-radius:6px; background:rgba(14,165,233,0.22); border:1px solid rgba(56,189,248,0.68); color:#7dd3fc; text-decoration:none; display:inline-flex; align-items:center; gap:0.3rem;" title="Download searchable vector ${escapeHtml(illusPdfName || '[Quick-Reference].pdf')} (${(illusPdfSize / 1024).toFixed(0)} KB)"><i class="fa-solid fa-file-pdf"></i> Download Quick-Reference PDF</a>` : ''}
+                    ${illusPdfUrl ? `<a href="${illusPdfUrl}?inline=1" target="_blank" style="padding:0.28rem 0.68rem; font-size:0.76rem; font-weight:700; border-radius:6px; background:rgba(56,189,248,0.14); border:1px solid rgba(56,189,248,0.48); color:#bae6fd; text-decoration:none; display:inline-flex; align-items:center; gap:0.3rem;" title="Open Quick-Reference PDF in browser tab"><i class="fa-solid fa-arrow-up-right-from-square"></i> View PDF</a>` : ''}
+                </div>
+            `;
+            filesList.appendChild(illLi);
+        }
 
         // Open modal with glass transition
         overlay.style.display = 'flex';
@@ -1230,10 +1343,32 @@ const initCatalogSearch = () => {
 
         // Always show Table of Contents section in View Details for all item types (Books, Periodicals, Kindle, etc.)
         const playAbBtn = document.getElementById('modal-btn-play-audiobook');
+        const isAb = String(type || '').toUpperCase() === 'AUDIOBOOK' ||
+            filesData.some(f => String(f.file_path || '').startsWith('/audiobooks/') || /^(M4B|MP3|M4A|OPUS|OGG|FLAC|WAV|AAC)$/i.test(String(f.file_format || f.format || '')));
         if (playAbBtn) {
-            const isAb = String(type || '').toUpperCase() === 'AUDIOBOOK' ||
-                filesData.some(f => String(f.file_path || '').startsWith('/audiobooks/') || /^(M4B|MP3|M4A|OPUS|OGG|FLAC|WAV|AAC)$/i.test(String(f.file_format || f.format || '')));
             playAbBtn.style.display = isAb ? 'inline-flex' : 'none';
+        }
+        const modalSyncBtn = document.getElementById('modal-btn-bookmark-sync');
+        const modalSyncDrawer = document.getElementById('modal-bookmark-sync-drawer');
+        if (modalSyncDrawer) modalSyncDrawer.style.display = 'none';
+        if (modalSyncBtn) {
+            modalSyncBtn.style.display = (counterpartUrl && counterpartKind) ? 'inline-flex' : 'none';
+        }
+        const modalRtmBtn = document.getElementById('modal-btn-read-to-me');
+        const modalRtmDrawer = document.getElementById('modal-read-to-me-drawer');
+        if (modalRtmDrawer) modalRtmDrawer.style.display = 'none';
+        const isMagItem = String(type || '').toUpperCase() === 'MAGAZINE';
+        const hasTtsFile = filesData.some(f => {
+            const fmt = String(f.file_format || f.format || '').toUpperCase().replace(/^\./, '');
+            const fn = String(f.file_name || f.file_path || '').toLowerCase();
+            return fmt === 'EPUB' || fmt === 'PDF' || fmt === 'TXT' || fn.endsWith('.epub') || fn.endsWith('.pdf') || fn.endsWith('.txt');
+        });
+        const hasAudioCounterpart = counterpartKind === 'audiobook';
+        if (modalRtmBtn) {
+            modalRtmBtn.style.display = (!isAb && !isMagItem && !hasAudioCounterpart && hasTtsFile) ? 'inline-flex' : 'none';
+            if (!isAb && !isMagItem && hasTtsFile && itemId && typeof window.checkModalReadToMeStatus === 'function') {
+                window.checkModalReadToMeStatus(itemId);
+            }
         }
         const magTocSec = document.getElementById('modal-magazine-toc-section');
         if (magTocSec) {
@@ -8010,6 +8145,345 @@ const initCatalogSearch = () => {
             }
         }
     }
+
+    // ----------------------------------------------------
+    // Amazon Kindle+ & Audible Store Availability Helpers
+    // ----------------------------------------------------
+    (function initStoreAvailabilityUI() {
+        const kuSvg = window.STATIC_KINDLEPLUS_SVG || '/mylibrary/static/img/kindleplus.svg';
+        const kuAudioSvg = window.STATIC_KINDLEPLUSAUDIO_SVG || '/mylibrary/static/img/kindleplusaudio.svg';
+
+        function updateStoreAvailSidebarCounts(counts) {
+            if (!counts || typeof counts !== 'object') return;
+            const fmt = (n) => Number(n || 0).toLocaleString();
+            const elKu = document.getElementById('sidebar-avail-ku-count');
+            if (elKu && counts.ku_any_count !== undefined) elKu.textContent = fmt(counts.ku_any_count);
+            const elKuA = document.getElementById('sidebar-avail-ku-audio-count');
+            if (elKuA && counts.ku_audio_count !== undefined) elKuA.textContent = fmt(counts.ku_audio_count);
+            const elAud = document.getElementById('sidebar-avail-audible-count');
+            if (elAud && counts.audible_purchasable_count !== undefined) elAud.textContent = fmt(counts.audible_purchasable_count);
+            const elSer = document.getElementById('sidebar-avail-series-count');
+            if (elSer && counts.series_count !== undefined) elSer.textContent = fmt(counts.series_count);
+            const elChk = document.getElementById('store-avail-checked-total');
+            if (elChk && counts.checked_total !== undefined) elChk.textContent = fmt(counts.checked_total);
+        }
+
+        function applyAvailToCardDom(itemId, av) {
+            if (!itemId || !av) return;
+            const card = document.getElementById(`card-${itemId}`);
+            if (!card) return;
+            const detBtn = card.querySelector('.btn-details');
+            if (detBtn) {
+                detBtn.setAttribute('data-avail-checked', av.checked ? 'true' : 'false');
+                detBtn.setAttribute('data-avail-ku', av.is_kindle_plus ? 'true' : 'false');
+                detBtn.setAttribute('data-avail-ku-audio', av.is_kindle_plus_audio ? 'true' : 'false');
+                detBtn.setAttribute('data-avail-ku-greyed', av.ku_greyed_out ? 'true' : 'false');
+                detBtn.setAttribute('data-avail-audible', av.is_audible_purchasable ? 'true' : 'false');
+                detBtn.setAttribute('data-avail-amz-url', av.amazon_url || '');
+                detBtn.setAttribute('data-avail-amz-price', av.amazon_price || '');
+                detBtn.setAttribute('data-avail-ku-tip', av.ku_tooltip || '');
+                detBtn.setAttribute('data-avail-aud-url', av.audible_url || '');
+                detBtn.setAttribute('data-avail-aud-price', av.audible_price || '');
+                detBtn.setAttribute('data-avail-aud-rt', av.audible_runtime_label || '');
+                detBtn.setAttribute('data-avail-aud-narr', av.audible_narrator || '');
+                detBtn.setAttribute('data-avail-aud-tip', av.audible_tooltip || '');
+                detBtn.setAttribute('data-avail-series-title', av.series_title || '');
+                detBtn.setAttribute('data-avail-series-pos', av.series_position || '');
+                detBtn.setAttribute('data-avail-series-tot', String(av.series_total || 0));
+                detBtn.setAttribute('data-avail-series-badge', av.series_badge || '');
+                detBtn.setAttribute('data-avail-series-tip', av.series_tooltip || '');
+                detBtn.setAttribute('data-avail-series-q', av.series_search_q || '');
+                detBtn.setAttribute('data-avail-series-amz-url', av.series_amazon_url || '');
+                detBtn.setAttribute('data-avail-series-state', av.series_read_state || '');
+            }
+
+            const hasCounterpart = Boolean(detBtn && detBtn.getAttribute('data-counterpart-url'));
+            const pillsSlot = card.querySelector('.card-store-avail-pills');
+            if (pillsSlot) {
+                let html = '';
+                const kuGreyCss = av.ku_greyed_out
+                    ? 'color:#94a3b8; border-color:rgba(148,163,184,0.34); background:rgba(30,41,59,0.55); filter:grayscale(1); opacity:0.62;'
+                    : '';
+                if (av.is_kindle_plus_audio) {
+                    html += `<a href="${escapeHtml(av.amazon_url || '#')}" target="_blank" rel="noopener" onclick="event.stopPropagation();" class="pubdate-pill" style="text-decoration:none; display:inline-flex; align-items:center; gap:0.3rem; font-weight:700; ${kuGreyCss || 'color:#fdba74; border-color:rgba(251,146,60,0.68); background:rgba(234,88,12,0.18);'}" title="${escapeHtml(av.ku_tooltip || '')}"><img src="${escapeHtml(kuAudioSvg)}" alt="Kindle+ Audio" style="height:11px; width:auto;"><span>Avail &nearr;</span></a>`;
+                } else if (av.is_kindle_plus) {
+                    html += `<a href="${escapeHtml(av.amazon_url || '#')}" target="_blank" rel="noopener" onclick="event.stopPropagation();" class="pubdate-pill" style="text-decoration:none; display:inline-flex; align-items:center; gap:0.3rem; font-weight:700; ${kuGreyCss || 'color:#5eead4; border-color:rgba(45,212,191,0.62); background:rgba(20,184,166,0.16);'}" title="${escapeHtml(av.ku_tooltip || '')}"><img src="${escapeHtml(kuSvg)}" alt="Kindle+" style="height:10px; width:auto;"><span>Avail &nearr;</span></a>`;
+                }
+                if (av.is_audible_purchasable && !hasCounterpart) {
+                    const prTxt = av.audible_price ? ` ${escapeHtml(av.audible_price)}` : '';
+                    html += `<a href="${escapeHtml(av.audible_url || '#')}" target="_blank" rel="noopener" onclick="event.stopPropagation();" class="pubdate-pill" style="text-decoration:none; display:inline-flex; align-items:center; gap:0.28rem; font-weight:700; color:#fde68a; border-color:rgba(245,158,11,0.62); background:rgba(245,158,11,0.16);" title="${escapeHtml(av.audible_tooltip || '')}"><i class="fa-solid fa-headphones" style="color:#fbbf24;"></i><span>Audible${prTxt} &nearr;</span></a>`;
+                }
+                if (av.series_badge) {
+                    const sqHref = `?q=${encodeURIComponent(av.series_search_q || ('series:"' + (av.series_title || '') + '"'))}`;
+                    const sState = av.series_read_state || '';
+                    const serPillCss = sState === 'next'
+                        ? 'color:#a7f3d0; border-color:rgba(52,211,153,0.62); background:rgba(16,185,129,0.20);'
+                        : 'color:#94a3b8; border-color:rgba(148,163,184,0.34); background:rgba(30,41,59,0.55); opacity:0.82;';
+                    const serIconColor = sState === 'next' ? '#34d399' : '#64748b';
+                    html += `<a href="${escapeHtml(sqHref)}" onclick="event.stopPropagation();" class="pubdate-pill" style="text-decoration:none; display:inline-flex; align-items:center; gap:0.28rem; font-weight:700; ${serPillCss} max-width:235px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(av.series_tooltip || '')}"><i class="fa-solid fa-layer-group" style="color:${serIconColor};"></i><span style="overflow:hidden; text-overflow:ellipsis;">${escapeHtml(av.series_badge)}</span></a>`;
+                }
+                pillsSlot.innerHTML = html;
+            }
+
+            const hdr = card.querySelector('.card-header-image');
+            if (hdr && !hdr.querySelector('.card-ku-badge')) {
+                let existingHdrBadge = hdr.querySelector('.card-store-ku-header-badge');
+                if (av.is_kindle_plus || av.is_kindle_plus_audio) {
+                    if (!existingHdrBadge) {
+                        existingHdrBadge = document.createElement('a');
+                        existingHdrBadge.className = 'card-store-ku-header-badge';
+                        existingHdrBadge.target = '_blank';
+                        existingHdrBadge.rel = 'noopener';
+                        existingHdrBadge.onclick = (ev) => ev.stopPropagation();
+                        hdr.appendChild(existingHdrBadge);
+                    }
+                    const isAudio = Boolean(av.is_kindle_plus_audio);
+                    const isGrey = Boolean(av.ku_greyed_out);
+                    existingHdrBadge.href = av.amazon_url || '#';
+                    existingHdrBadge.title = av.ku_tooltip || '';
+                    existingHdrBadge.style.cssText = `position:absolute; top:8px; left:8px; text-decoration:none; display:inline-flex; align-items:center; gap:5px; background:rgba(15,23,42,0.92); border:1px solid ${isGrey ? 'rgba(148,163,184,0.36); filter:grayscale(1); opacity:0.58' : (isAudio ? 'rgba(251,146,60,0.82)' : 'rgba(45,212,191,0.78)')}; padding:0.18rem 0.5rem; border-radius:999px; backdrop-filter:blur(4px); box-shadow:0 2px 8px rgba(0,0,0,0.45);`;
+                    existingHdrBadge.innerHTML = `<img src="${escapeHtml(isAudio ? kuAudioSvg : kuSvg)}" alt="Kindle+ Available" style="height:${isAudio ? '13px' : '12px'}; width:auto; display:block;"><span style="color:${isGrey ? '#94a3b8' : '#5eead4'}; font-size:0.63rem; font-weight:800;">Avail &nearr;</span>`;
+                } else if (existingHdrBadge) {
+                    existingHdrBadge.remove();
+                }
+            }
+        }
+
+        window.renderModalStoreAvailSlot = function (slotEl, detBtn, itemId, hasCounterpart) {
+            if (!slotEl || !detBtn) return;
+            slotEl.innerHTML = '';
+            const eligible = detBtn.getAttribute('data-avail-eligible') === 'true';
+            const checked = detBtn.getAttribute('data-avail-checked') === 'true';
+            const isKu = detBtn.getAttribute('data-avail-ku') === 'true';
+            const isKuAudio = detBtn.getAttribute('data-avail-ku-audio') === 'true';
+            const isKuGreyed = detBtn.getAttribute('data-avail-ku-greyed') === 'true';
+            const isAud = detBtn.getAttribute('data-avail-audible') === 'true';
+            const amzUrl = detBtn.getAttribute('data-avail-amz-url') || '';
+            const kuTip = detBtn.getAttribute('data-avail-ku-tip') || '';
+            const audUrl = detBtn.getAttribute('data-avail-aud-url') || '';
+            const audPrice = detBtn.getAttribute('data-avail-aud-price') || '';
+            const audRt = detBtn.getAttribute('data-avail-aud-rt') || '';
+            const audTip = detBtn.getAttribute('data-avail-aud-tip') || '';
+            const seriesBadge = detBtn.getAttribute('data-avail-series-badge') || '';
+            const seriesTip = detBtn.getAttribute('data-avail-series-tip') || '';
+            const seriesQ = detBtn.getAttribute('data-avail-series-q') || '';
+            const seriesAmzUrl = detBtn.getAttribute('data-avail-series-amz-url') || '';
+            const seriesState = detBtn.getAttribute('data-avail-series-state') || '';
+
+            if (seriesBadge) {
+                const serLink = document.createElement('a');
+                serLink.href = `${BASE_PREFIX}/?q=${encodeURIComponent(seriesQ || seriesBadge)}`;
+                serLink.title = seriesTip || 'Click to view all books in this series in MyLibrary';
+                const serModCss = seriesState === 'next'
+                    ? 'background:rgba(16,185,129,0.20); border:1px solid rgba(52,211,153,0.65); color:#a7f3d0;'
+                    : 'background:rgba(30,41,59,0.55); border:1px solid rgba(148,163,184,0.34); color:#94a3b8; opacity:0.84;';
+                const serModIconColor = seriesState === 'next' ? '#34d399' : '#64748b';
+                serLink.style.cssText = `display:inline-flex; align-items:center; gap:0.35rem; padding:0.25rem 0.68rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; ${serModCss}`;
+                serLink.innerHTML = `<i class="fa-solid fa-layer-group" style="color:${serModIconColor};"></i> <span>${escapeHtml(seriesBadge)}</span>`;
+                slotEl.appendChild(serLink);
+
+                if (seriesAmzUrl) {
+                    const amzSer = document.createElement('a');
+                    amzSer.href = seriesAmzUrl;
+                    amzSer.target = '_blank';
+                    amzSer.rel = 'noopener';
+                    amzSer.title = 'Open the full series page on Amazon';
+                    amzSer.style.cssText = 'display:inline-flex; align-items:center; gap:0.28rem; padding:0.25rem 0.55rem; border-radius:6px; font-size:0.75rem; font-weight:700; text-decoration:none; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.38); color:#7dd3fc;';
+                    amzSer.innerHTML = `<i class="fa-brands fa-amazon"></i> <span>Series Page &nearr;</span>`;
+                    slotEl.appendChild(amzSer);
+                }
+            }
+
+            if (isKuAudio && amzUrl) {
+                const a = document.createElement('a');
+                a.href = amzUrl;
+                a.target = '_blank';
+                a.rel = 'noopener';
+                a.title = kuTip || 'Available on Amazon Kindle+ with Included Audible Audiobook';
+                a.style.cssText = isKuGreyed
+                    ? 'display:inline-flex; align-items:center; gap:0.38rem; padding:0.25rem 0.68rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; background:rgba(30,41,59,0.55); border:1px solid rgba(148,163,184,0.35); color:#94a3b8; filter:grayscale(1); opacity:0.65;'
+                    : 'display:inline-flex; align-items:center; gap:0.38rem; padding:0.25rem 0.68rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; background:rgba(234,88,12,0.2); border:1px solid rgba(251,146,60,0.72); color:#fdba74;';
+                a.innerHTML = `<img src="${escapeHtml(kuAudioSvg)}" alt="Kindle+ Audio" style="height:13px; width:auto;"> <span>Available on Kindle+ (w/ Audio) &nearr;</span>`;
+                slotEl.appendChild(a);
+            } else if (isKu && amzUrl) {
+                const a = document.createElement('a');
+                a.href = amzUrl;
+                a.target = '_blank';
+                a.rel = 'noopener';
+                a.title = kuTip || 'Available on Amazon Kindle+';
+                a.style.cssText = isKuGreyed
+                    ? 'display:inline-flex; align-items:center; gap:0.38rem; padding:0.25rem 0.68rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; background:rgba(30,41,59,0.55); border:1px solid rgba(148,163,184,0.35); color:#94a3b8; filter:grayscale(1); opacity:0.65;'
+                    : 'display:inline-flex; align-items:center; gap:0.38rem; padding:0.25rem 0.68rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; background:rgba(20,184,166,0.2); border:1px solid rgba(45,212,191,0.68); color:#5eead4;';
+                a.innerHTML = `<img src="${escapeHtml(kuSvg)}" alt="Kindle+" style="height:12px; width:auto;"> <span>Available on Kindle+ &nearr;</span>`;
+                slotEl.appendChild(a);
+            }
+
+            if (isAud && audUrl && !hasCounterpart) {
+                const metaParts = [audPrice, audRt].filter(Boolean).join(' • ');
+                const a = document.createElement('a');
+                a.href = audUrl;
+                a.target = '_blank';
+                a.rel = 'noopener';
+                a.title = audTip || 'Available for purchase on Audible';
+                a.style.cssText = 'display:inline-flex; align-items:center; gap:0.35rem; padding:0.25rem 0.68rem; border-radius:6px; font-size:0.78rem; font-weight:700; text-decoration:none; background:rgba(245,158,11,0.18); border:1px solid rgba(245,158,11,0.65); color:#fde68a;';
+                a.innerHTML = `<i class="fa-solid fa-headphones" style="color:#fbbf24;"></i> <span>Audible Available${metaParts ? ' (' + escapeHtml(metaParts) + ')' : ''} &nearr;</span>`;
+                slotEl.appendChild(a);
+            }
+
+            if (eligible && itemId) {
+                const chkBtn = document.createElement('button');
+                chkBtn.type = 'button';
+                chkBtn.style.cssText = 'display:inline-flex; align-items:center; gap:0.3rem; padding:0.25rem 0.65rem; border-radius:6px; font-size:0.77rem; font-weight:700; cursor:pointer; background:rgba(45,212,191,0.13); border:1px solid rgba(45,212,191,0.42); color:#99f6e4;';
+                chkBtn.innerHTML = checked
+                    ? '<i class="fa-solid fa-rotate"></i> Re-check Kindle+ / Audible'
+                    : '<i class="fa-solid fa-magnifying-glass"></i> Check Kindle+ / Audible';
+                chkBtn.title = 'Check Amazon Kindle+ & Audible purchasability for this book now';
+                chkBtn.addEventListener('click', () => {
+                    window.checkItemStoreAvailability(itemId, chkBtn);
+                });
+                slotEl.appendChild(chkBtn);
+            }
+        };
+
+        window.checkItemStoreAvailability = async function (itemId, triggerBtn) {
+            if (!itemId) return;
+            const origHtml = triggerBtn ? triggerBtn.innerHTML : '';
+            if (triggerBtn) {
+                triggerBtn.disabled = true;
+                triggerBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Checking Amazon &amp; Audible...';
+            }
+            try {
+                const resp = await fetch(`${BASE_PREFIX}/api/store-availability/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'check_item', item_id: itemId })
+                });
+                const data = await resp.json();
+                if (!resp.ok || !data.ok) {
+                    throw new Error(data.error || `HTTP ${resp.status}`);
+                }
+                if (data.counts) updateStoreAvailSidebarCounts(data.counts);
+                const av = data.availability;
+                if (av) {
+                    applyAvailToCardDom(itemId, av);
+                    const card = document.getElementById(`card-${itemId}`);
+                    const detBtn = card ? card.querySelector('.btn-details') : null;
+                    const slotEl = document.getElementById('modal-store-avail-slot');
+                    if (slotEl && detBtn && window._activeModalItem && window._activeModalItem.itemId === itemId) {
+                        const hasCp = Boolean(detBtn.getAttribute('data-counterpart-url'));
+                        window.renderModalStoreAvailSlot(slotEl, detBtn, itemId, hasCp);
+                    }
+                    const foundParts = [];
+                    if (av.is_kindle_plus_audio) foundParts.push('Kindle+ w/ Audiobook');
+                    else if (av.is_kindle_plus) foundParts.push('Kindle+');
+                    if (av.is_audible_purchasable) foundParts.push(`Audible (${av.audible_price || 'Available'})`);
+                    if (av.series_badge) foundParts.push(av.series_badge);
+                    if (window.showToast) {
+                        if (foundParts.length) {
+                            window.showToast(`Found on ${foundParts.join(' & ')}!`, 'success');
+                        } else if (data.throttled) {
+                            window.showToast('Audible checked; Amazon search is in polite rate-limit cooldown.', 'warning');
+                        } else {
+                            window.showToast('Checked: Not currently in Kindle+ or Audible store.', 'info');
+                        }
+                    }
+                }
+            } catch (err) {
+                if (window.showToast) window.showToast(`Store check failed: ${err.message}`, 'error');
+                if (triggerBtn) {
+                    triggerBtn.disabled = false;
+                    triggerBtn.innerHTML = origHtml;
+                }
+            }
+        };
+
+        function applyWorkerSnapshotToBanner(snap) {
+            if (!snap || !snap.ok) return;
+            if (snap.counts) updateStoreAvailSidebarCounts(snap.counts);
+            const pill = document.getElementById('store-avail-worker-pill');
+            const stTxt = document.getElementById('store-avail-worker-status-txt');
+            const tierEl = document.getElementById('store-avail-worker-tier');
+            const titleEl = document.getElementById('store-avail-worker-title');
+            const btn = document.getElementById('btn-toggle-store-avail-worker');
+            if (stTxt) stTxt.textContent = snap.worker_status || 'IDLE';
+            if (tierEl && snap.current_tier) tierEl.textContent = snap.current_tier;
+            if (titleEl) {
+                titleEl.textContent = snap.current_title ? `(${snap.current_title.slice(0, 48)})` : '';
+            }
+            if (pill) {
+                if (!snap.enabled) {
+                    pill.style.background = 'rgba(148,163,184,0.22)';
+                    pill.style.borderColor = 'rgba(148,163,184,0.5)';
+                    pill.style.color = '#cbd5e1';
+                } else if (snap.in_amazon_cooldown) {
+                    pill.style.background = 'rgba(245,158,11,0.22)';
+                    pill.style.borderColor = 'rgba(245,158,11,0.55)';
+                    pill.style.color = '#fde68a';
+                } else {
+                    pill.style.background = 'rgba(16,185,129,0.22)';
+                    pill.style.borderColor = 'rgba(52,211,153,0.55)';
+                    pill.style.color = '#6ee7b7';
+                }
+            }
+            if (btn) {
+                btn.setAttribute('data-enabled', snap.enabled ? 'true' : 'false');
+                if (snap.enabled) {
+                    btn.style.background = 'rgba(245,158,11,0.18)';
+                    btn.style.borderColor = 'rgba(245,158,11,0.5)';
+                    btn.style.color = '#fde68a';
+                    btn.innerHTML = '<i class="fa-solid fa-pause"></i> Pause Worker';
+                } else {
+                    btn.style.background = 'rgba(16,185,129,0.22)';
+                    btn.style.borderColor = 'rgba(52,211,153,0.55)';
+                    btn.style.color = '#6ee7b7';
+                    btn.innerHTML = '<i class="fa-solid fa-play"></i> Resume Worker';
+                }
+            }
+        }
+
+        window.toggleStoreAvailWorker = async function (btn) {
+            const curEnabled = btn ? btn.getAttribute('data-enabled') === 'true' : true;
+            if (btn) btn.disabled = true;
+            try {
+                const resp = await fetch(`${BASE_PREFIX}/api/store-availability/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'control', enabled: !curEnabled })
+                });
+                const snap = await resp.json();
+                applyWorkerSnapshotToBanner(snap);
+            } catch (err) {
+                if (window.showToast) window.showToast(`Worker update failed: ${err.message}`, 'error');
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        };
+
+        if (document.getElementById('store-avail-worker-banner')) {
+            setInterval(async () => {
+                if (document.hidden) return;
+                try {
+                    const r = await fetch(`${BASE_PREFIX}/api/store-availability/`);
+                    if (r.ok) applyWorkerSnapshotToBanner(await r.json());
+                } catch (_) { }
+            }, 8000);
+        }
+
+        // Auto-open target item modal when arriving via 'Go to Audiobook' / 'Go to Book' (?open_modal=1)
+        try {
+            const urlParams = new URLSearchParams(window.location.search);
+            if (urlParams.get('open_modal') === '1') {
+                const cards = document.querySelectorAll('.btn-details');
+                if (cards.length === 1 && typeof window.openDetailsModal === 'function') {
+                    window.openDetailsModal(cards[0]);
+                }
+                urlParams.delete('open_modal');
+                const cleanQs = urlParams.toString();
+                const cleanUrl = window.location.pathname + (cleanQs ? `?${cleanQs}` : '') + window.location.hash;
+                window.history.replaceState({}, '', cleanUrl);
+            }
+        } catch (_) { }
+    })();
 };
 
 if (document.readyState === 'loading') {

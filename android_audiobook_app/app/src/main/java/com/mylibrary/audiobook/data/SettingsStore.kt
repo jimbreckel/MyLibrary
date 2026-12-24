@@ -27,6 +27,18 @@ data class AppSettings(
     val autoCheckUpdates: Boolean = true,
     val autoSyncWebDav: Boolean = true,
     val localFolderUris: List<String> = emptyList(),
+    val collapsedShelfGroups: Set<String> = setOf("publishers"),
+    val tagShelfSortMode: String = "count",
+    val autoUpdatePartialRtmOnWifi: Boolean = true,
+    val autoDownloadCompletedRtmOnWifi: Boolean = false,
+    val autoPruneFinishedDownloadsDays: Int = 0,
+    val moonAutoSyncMode: String = "notify",
+    val featureShelvesTab: Boolean = true,
+    val featureReadToMe: Boolean = true,
+    val featureMoonSync: Boolean = true,
+    val featureOfflineChapterBadges: Boolean = true,
+    val featureCarBedsideMode: Boolean = true,
+    val featureSceneIllustrations: Boolean = true,
 )
 
 class SettingsStore(context: Context) {
@@ -40,6 +52,13 @@ class SettingsStore(context: Context) {
 
     private fun load(): AppSettings {
         val rawFolders = prefs.getStringSet("local_folder_uris", emptySet())?.toList()?.sorted() ?: emptyList()
+        val hasSavedCollapsed = prefs.contains("collapsed_shelf_groups")
+        val rawCollapsed = if (hasSavedCollapsed) {
+            prefs.getStringSet("collapsed_shelf_groups", emptySet())?.toSet() ?: emptySet()
+        } else {
+            setOf("publishers")
+        }
+        val tagSort = prefs.getString("tag_shelf_sort_mode", "count") ?: "count"
         return AppSettings(
             myLibraryLanUrl = prefs.getString("mylibrary_lan_url", "http://192.168.1.43:8080/mylibrary")
                 ?.trimEnd('/') ?: "http://192.168.1.43:8080/mylibrary",
@@ -65,6 +84,18 @@ class SettingsStore(context: Context) {
             autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
             autoSyncWebDav = prefs.getBoolean("auto_sync_webdav", true),
             localFolderUris = rawFolders,
+            collapsedShelfGroups = rawCollapsed,
+            tagShelfSortMode = tagSort,
+            autoUpdatePartialRtmOnWifi = prefs.getBoolean("auto_update_partial_rtm_wifi", true),
+            autoDownloadCompletedRtmOnWifi = prefs.getBoolean("auto_dl_completed_rtm_wifi", false),
+            autoPruneFinishedDownloadsDays = prefs.getInt("auto_prune_finished_dl_days", 0).coerceIn(0, 365),
+            moonAutoSyncMode = prefs.getString("moon_auto_sync_mode", "notify") ?: "notify",
+            featureShelvesTab = prefs.getBoolean("feature_shelves_tab", true),
+            featureReadToMe = prefs.getBoolean("feature_read_to_me", true),
+            featureMoonSync = prefs.getBoolean("feature_moon_sync", true),
+            featureOfflineChapterBadges = prefs.getBoolean("feature_offline_chapter_badges", true),
+            featureCarBedsideMode = prefs.getBoolean("feature_car_bedside_mode", true),
+            featureSceneIllustrations = prefs.getBoolean("feature_scene_illustrations", true),
         )
     }
 
@@ -91,8 +122,37 @@ class SettingsStore(context: Context) {
             .putBoolean("auto_check_updates", next.autoCheckUpdates)
             .putBoolean("auto_sync_webdav", next.autoSyncWebDav)
             .putStringSet("local_folder_uris", next.localFolderUris.toSet())
+            .putStringSet("collapsed_shelf_groups", next.collapsedShelfGroups.toSet())
+            .putString("tag_shelf_sort_mode", next.tagShelfSortMode)
+            .putBoolean("auto_update_partial_rtm_wifi", next.autoUpdatePartialRtmOnWifi)
+            .putBoolean("auto_dl_completed_rtm_wifi", next.autoDownloadCompletedRtmOnWifi)
+            .putInt("auto_prune_finished_dl_days", next.autoPruneFinishedDownloadsDays.coerceIn(0, 365))
+            .putString("moon_auto_sync_mode", next.moonAutoSyncMode)
+            .putBoolean("feature_shelves_tab", next.featureShelvesTab)
+            .putBoolean("feature_read_to_me", next.featureReadToMe)
+            .putBoolean("feature_moon_sync", next.featureMoonSync)
+            .putBoolean("feature_offline_chapter_badges", next.featureOfflineChapterBadges)
+            .putBoolean("feature_car_bedside_mode", next.featureCarBedsideMode)
+            .putBoolean("feature_scene_illustrations", next.featureSceneIllustrations)
             .apply()
         _settings.value = load()
+    }
+
+    fun setShelfGroupCollapsed(groupKey: String, collapsed: Boolean) {
+        update { s ->
+            val nextSet = if (collapsed) s.collapsedShelfGroups + groupKey else s.collapsedShelfGroups - groupKey
+            s.copy(collapsedShelfGroups = nextSet)
+        }
+    }
+
+    fun setAllShelfGroupsCollapsed(allKeys: Set<String>, collapsed: Boolean) {
+        update { s ->
+            s.copy(collapsedShelfGroups = if (collapsed) allKeys else emptySet())
+        }
+    }
+
+    fun setTagShelfSortMode(mode: String) {
+        update { s -> s.copy(tagShelfSortMode = mode) }
     }
 
     fun addLocalFolderUri(uri: String) {

@@ -50,6 +50,16 @@ fun SettingsScreen(
     var btSkipSeeks by remember(settings.bluetoothSkipSeeksInsteadOfChapter) { mutableStateOf(settings.bluetoothSkipSeeksInsteadOfChapter) }
     var autoSyncReconnect by remember(settings.autoSyncOnReconnect) { mutableStateOf(settings.autoSyncOnReconnect) }
     var autoUpdate by remember(settings.autoCheckUpdates) { mutableStateOf(settings.autoCheckUpdates) }
+    var autoUpdatePartialRtm by remember(settings.autoUpdatePartialRtmOnWifi) { mutableStateOf(settings.autoUpdatePartialRtmOnWifi) }
+    var autoDownloadCompletedRtm by remember(settings.autoDownloadCompletedRtmOnWifi) { mutableStateOf(settings.autoDownloadCompletedRtmOnWifi) }
+    var autoPruneDays by remember(settings.autoPruneFinishedDownloadsDays) { mutableIntStateOf(settings.autoPruneFinishedDownloadsDays) }
+    var moonAutoSyncMode by remember(settings.moonAutoSyncMode) { mutableStateOf(settings.moonAutoSyncMode) }
+    var featureShelvesTab by remember(settings.featureShelvesTab) { mutableStateOf(settings.featureShelvesTab) }
+    var featureReadToMe by remember(settings.featureReadToMe) { mutableStateOf(settings.featureReadToMe) }
+    var featureMoonSync by remember(settings.featureMoonSync) { mutableStateOf(settings.featureMoonSync) }
+    var featureOfflineChapterBadges by remember(settings.featureOfflineChapterBadges) { mutableStateOf(settings.featureOfflineChapterBadges) }
+    var featureCarBedsideMode by remember(settings.featureCarBedsideMode) { mutableStateOf(settings.featureCarBedsideMode) }
+    var featureSceneIllustrations by remember(settings.featureSceneIllustrations) { mutableStateOf(settings.featureSceneIllustrations) }
     var showPassword by remember { mutableStateOf(false) }
 
     fun persistNow() {
@@ -73,6 +83,16 @@ fun SettingsScreen(
                 bluetoothSkipSeeksInsteadOfChapter = btSkipSeeks,
                 autoSyncOnReconnect = autoSyncReconnect,
                 autoCheckUpdates = autoUpdate,
+                autoUpdatePartialRtmOnWifi = autoUpdatePartialRtm,
+                autoDownloadCompletedRtmOnWifi = autoDownloadCompletedRtm,
+                autoPruneFinishedDownloadsDays = autoPruneDays,
+                moonAutoSyncMode = moonAutoSyncMode,
+                featureShelvesTab = featureShelvesTab,
+                featureReadToMe = featureReadToMe,
+                featureMoonSync = featureMoonSync,
+                featureOfflineChapterBadges = featureOfflineChapterBadges,
+                featureCarBedsideMode = featureCarBedsideMode,
+                featureSceneIllustrations = featureSceneIllustrations,
             )
         )
     }
@@ -87,6 +107,76 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Settings & WebDAV Sync", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = MyLibColors.TextPrimary)
+
+        // Section 0: Feature Enable / Disable Switches
+        SectionCard(title = "Features (Enable / Disable)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Shelves Browser Tab", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Show Shelves tab (Tags, Authors, Publishers, Smart Shelves)", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = featureShelvesTab, onCheckedChange = { featureShelvesTab = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Read-to-Me Tab & Progress Bar", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Show Read-to-Me Queue tab, live hint bar & queue polling", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = featureReadToMe, onCheckedChange = { featureReadToMe = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Moon+ Reader Ebook Sync", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Show Moon+ sync buttons, \"Moon+ is Ahead\" banner & Wi-Fi checks", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = featureMoonSync, onCheckedChange = { featureMoonSync = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Per-Chapter Offline Badges", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Show ✓ X/X Offline and X/Y Offline • Update pills on downloads", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = featureOfflineChapterBadges, onCheckedChange = { featureOfflineChapterBadges = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Car / Bedside Mode", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Show big-button Car / Bedside mode toggle in Now Playing", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = featureCarBedsideMode, onCheckedChange = { featureCarBedsideMode = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("AI Scene Art in Player", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text("Cross-fade cover art to synchronized scene illustrations while listening", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                }
+                Switch(checked = featureSceneIllustrations, onCheckedChange = { featureSceneIllustrations = it; persistNow() })
+            }
+        }
 
         // Section 1: MyLibrary Server
         SectionCard(title = "MyLibrary NAS Server") {
@@ -270,18 +360,40 @@ fun SettingsScreen(
                 }
                 Switch(checked = skipSilence, onCheckedChange = { skipSilence = it; persistNow() })
             }
-            Text("Default Volume Boost", color = MyLibColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                listOf(0, 3, 6, 9, 12).forEach { db ->
-                    FilterChip(
-                        selected = volumeBoostDb == db,
-                        onClick = { volumeBoostDb = db; persistNow() },
-                        label = { Text(if (db == 0) "Off" else "+${db}dB", fontSize = 11.sp) },
-                        modifier = Modifier.weight(1f),
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Volume Boost", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text(
+                        if (volumeBoostDb > 0) "Enabled (+${volumeBoostDb}dB loudness gain)" else "Disabled (standard playback level)",
+                        color = MyLibColors.TextMuted,
+                        fontSize = 11.sp,
                     )
+                }
+                Switch(
+                    checked = volumeBoostDb > 0,
+                    onCheckedChange = { on ->
+                        volumeBoostDb = if (on) 6 else 0
+                        persistNow()
+                    },
+                )
+            }
+            if (volumeBoostDb > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(3, 6, 9, 12).forEach { db ->
+                        FilterChip(
+                            selected = volumeBoostDb == db,
+                            onClick = { volumeBoostDb = db; persistNow() },
+                            label = { Text("+${db}dB", fontSize = 11.sp) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
         }
@@ -313,7 +425,95 @@ fun SettingsScreen(
             }
         }
 
-        // Section 4: Over-the-Air App Updates
+        // Section 4: Offline & Sync Automation
+        SectionCard(title = "Offline & Sync Automation") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-update partial Read-to-Me downloads", color = if (featureReadToMe) MyLibColors.TextPrimary else MyLibColors.TextMuted, fontSize = 14.sp)
+                    Text(
+                        if (featureReadToMe) "Pulls newly built chapters when back on home Wi-Fi" else "Disabled in Features above",
+                        color = MyLibColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(enabled = featureReadToMe, checked = autoUpdatePartialRtm, onCheckedChange = { autoUpdatePartialRtm = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-download completed Read-to-Me books", color = if (featureReadToMe) MyLibColors.TextPrimary else MyLibColors.TextMuted, fontSize = 14.sp)
+                    Text(
+                        if (featureReadToMe) "Saves newly finished Read-to-Me audiobooks on home Wi-Fi" else "Disabled in Features above",
+                        color = MyLibColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(enabled = featureReadToMe, checked = autoDownloadCompletedRtm, onCheckedChange = { autoDownloadCompletedRtm = it; persistNow() })
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-delete finished downloads", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text(
+                        if (autoPruneDays > 0) "Removes finished books older than ${autoPruneDays}d" else "Disabled (keep all downloads)",
+                        color = MyLibColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(
+                    checked = autoPruneDays > 0,
+                    onCheckedChange = { on ->
+                        autoPruneDays = if (on) 14 else 0
+                        persistNow()
+                    },
+                )
+            }
+            if (autoPruneDays > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(7 to "7d", 14 to "14d", 30 to "30d").forEach { (d, lbl) ->
+                        FilterChip(
+                            selected = autoPruneDays == d,
+                            onClick = { autoPruneDays = d; persistNow() },
+                            label = { Text(lbl, fontSize = 11.sp) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+            Text("Moon+ Reader Wi-Fi Auto-Sync", color = if (featureMoonSync) MyLibColors.TextSecondary else MyLibColors.TextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            if (featureMoonSync) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("off" to "Off", "notify" to "Notify", "auto_furthest" to "Auto-Apply").forEach { (m, lbl) ->
+                        FilterChip(
+                            selected = moonAutoSyncMode == m,
+                            onClick = { moonAutoSyncMode = m; persistNow() },
+                            label = { Text(lbl, fontSize = 11.sp) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            } else {
+                Text("Disabled in Features above", color = MyLibColors.TextMuted, fontSize = 11.sp)
+            }
+        }
+
+        // Section 5: Over-the-Air App Updates
         SectionCard(title = "App Updates (LAN / WebDAV)") {
             Row(
                 modifier = Modifier.fillMaxWidth(),

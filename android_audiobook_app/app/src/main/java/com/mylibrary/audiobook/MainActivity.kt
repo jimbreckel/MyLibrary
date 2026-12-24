@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,9 +15,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -26,6 +29,7 @@ import com.mylibrary.audiobook.ui.*
 
 class MainActivity : ComponentActivity() {
     private val openPlayerTrigger = mutableIntStateOf(0)
+    private val resumeTrigger = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,9 +38,18 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             MyLibraryAudioTheme {
-                MyLibraryAudioRoot(openPlayerSignal = openPlayerTrigger.intValue)
+                MyLibraryAudioRoot(
+                    openPlayerSignal = openPlayerTrigger.intValue,
+                    resumeSignal = resumeTrigger.intValue,
+                )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTrigger.intValue += 1
+        (application as? MyLibraryAudioApp)?.networkSyncMonitor?.triggerFlush(force = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -55,11 +68,24 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MyLibraryAudioRoot(
     openPlayerSignal: Int = 0,
+    resumeSignal: Int = 0,
     vm: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
+    val tabBackStack = remember { mutableStateListOf<Int>() }
+    var cameFromShelves by remember { mutableStateOf(false) }
     var showFullPlayer by remember { mutableStateOf(false) }
+
+    fun navigateToTab(targetTab: Int, fromShelfJump: Boolean = false) {
+        if (targetTab != selectedTab) {
+            tabBackStack.remove(targetTab)
+            tabBackStack.add(selectedTab)
+            while (tabBackStack.size > 8) tabBackStack.removeAt(0)
+            selectedTab = targetTab
+        }
+        cameFromShelves = fromShelfJump
+    }
 
     val settings by vm.settings.collectAsState()
     val playerState by vm.playerState.collectAsState()
@@ -83,6 +109,23 @@ private fun MyLibraryAudioRoot(
             showFullPlayer = true
         }
     }
+    LaunchedEffect(resumeSignal) {
+        if (resumeSignal > 0) {
+            vm.onAppResumed()
+        }
+    }
+    LaunchedEffect(settings.featureShelvesTab, settings.featureReadToMe) {
+        if (selectedTab == 1 && !settings.featureShelvesTab) {
+            tabBackStack.remove(1)
+            selectedTab = 0
+        }
+        if (selectedTab == 3 && !settings.featureReadToMe) {
+            tabBackStack.remove(3)
+            selectedTab = 0
+        }
+        if (!settings.featureShelvesTab) tabBackStack.remove(1)
+        if (!settings.featureReadToMe) tabBackStack.remove(3)
+    }
     val downloadedBooks by vm.downloadedBooks.collectAsState()
     val localFolderBooks by vm.localFolderBooks.collectAsState()
     val downloadsLoading by vm.downloadsLoading.collectAsState()
@@ -97,6 +140,15 @@ private fun MyLibraryAudioRoot(
     val availableUpdate by vm.availableUpdate.collectAsState()
     val updateStatusText by vm.updateStatusText.collectAsState()
     val updateDownloadProgress by vm.updateDownloadProgress.collectAsState()
+    val readToMeState by vm.readToMeState.collectAsState()
+    val serverChapterCounts by vm.serverChapterCounts.collectAsState()
+    val standaloneSyncBook by vm.standaloneSyncBook.collectAsState()
+    val standaloneSyncStatus by vm.standaloneSyncStatus.collectAsState()
+    val standaloneSyncBusy by vm.standaloneSyncBusy.collectAsState()
+    val standaloneSyncFeedback by vm.standaloneSyncFeedback.collectAsState()
+    val standaloneSyncFeedbackError by vm.standaloneSyncFeedbackError.collectAsState()
+    val linkSearchResults by vm.linkSearchResults.collectAsState()
+    val linkSearchLoading by vm.linkSearchLoading.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -148,30 +200,117 @@ private fun MyLibraryAudioRoot(
         }
     }
 
-    if (showFullPlayer && playerState.currentBook != null) {
-        NowPlayingScreen(
-            playerState = playerState,
-            controller = vm.playerController,
-            shakeEnabled = settings.shakeToExtendSleep,
-            shakeExtendMinutes = settings.shakeExtendMinutes,
-            webDavStatus = lastSyncStatus,
-            onToggleShake = { enabled ->
-                vm.settingsStore.update { it.copy(shakeToExtendSleep = enabled) }
-                vm.playerController.refreshShakeListenerState()
-            },
-            onToggleInteresting = { book -> vm.toggleBookInteresting(book) },
-            onCollapse = { showFullPlayer = false },
-            onSyncBookmarksNow = { vm.syncAllBookmarksNow() },
-            onOpenPdf = openCompanionPdf,
-        )
-        return
+    val hasActiveShelfFilter = onlyInteresting || newAdditionsDays > 0 ||
+        !selectedTagShelf.isNullOrBlank() || !selectedAuthorShelf.isNullOrBlank() ||
+        !selectedPublisherShelf.isNullOrBlank() || libraryFilter != "all"
+
+    val canNavigateBack = showFullPlayer ||
+        (selectedTab == 0 && (cameFromShelves || hasActiveShelfFilter || searchQuery.isNotBlank())) ||
+        tabBackStack.isNotEmpty() ||
+        selectedTab != 0
+
+    BackHandler(enabled = canNavigateBack) {
+        when {
+            showFullPlayer -> {
+                showFullPlayer = false
+            }
+            selectedTab == 0 && cameFromShelves -> {
+                cameFromShelves = false
+                vm.clearCatalogShelfFilters()
+                if (tabBackStack.lastOrNull() == 1) {
+                    tabBackStack.removeAt(tabBackStack.lastIndex)
+                }
+                selectedTab = 1
+            }
+            selectedTab == 0 && hasActiveShelfFilter -> {
+                vm.clearCatalogShelfFilters()
+            }
+            selectedTab == 0 && searchQuery.isNotBlank() -> {
+                vm.updateSearchQuery("")
+                vm.refreshLibrary()
+            }
+            tabBackStack.isNotEmpty() -> {
+                val prev = tabBackStack.removeAt(tabBackStack.lastIndex)
+                selectedTab = prev
+            }
+            selectedTab != 0 -> {
+                selectedTab = 0
+            }
+        }
     }
 
+    if (showFullPlayer && playerState.currentBook != null) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            NowPlayingScreen(
+                playerState = playerState,
+                controller = vm.playerController,
+                shakeEnabled = settings.shakeToExtendSleep,
+                shakeExtendMinutes = settings.shakeExtendMinutes,
+                webDavStatus = lastSyncStatus,
+                onToggleShake = { enabled ->
+                    vm.settingsStore.update { it.copy(shakeToExtendSleep = enabled) }
+                    vm.playerController.refreshShakeListenerState()
+                },
+                onToggleInteresting = { book -> vm.toggleBookInteresting(book) },
+                onCollapse = { showFullPlayer = false },
+                onSyncBookmarksNow = { vm.syncAllBookmarksNow() },
+                onOpenPdf = openCompanionPdf,
+                onRefreshBookSync = { vm.refreshCurrentBookmarkSync() },
+                onRunBookSync = { mode -> vm.syncCurrentBookBookmarks(mode) },
+                onRevertBookSync = { histId -> vm.revertCurrentBookSync(histId) },
+                linkSearchResults = linkSearchResults,
+                linkSearchLoading = linkSearchLoading,
+                onSearchEbooksForLink = { q ->
+                    playerState.currentBook?.id?.let { vm.searchEbooksForBookLink(it, q) }
+                },
+                onSetBookEbookLink = { bid, fid, fname, po ->
+                    playerState.currentBook?.id?.let {
+                        vm.setBookEbookLink(it, bid, fid, fname, po, isStandalone = false)
+                    }
+                },
+                onDeleteBookEbookLink = {
+                    playerState.currentBook?.id?.let { vm.deleteBookEbookLink(it, isStandalone = false) }
+                },
+                onAutoDetectBookEbookLink = {
+                    playerState.currentBook?.id?.let { vm.autoDetectBookEbookLink(it, isStandalone = false) }
+                },
+                readToMeConverting = readToMeState.currentConverting,
+                readToMeWaitingCount = readToMeState.waitingJobs.size,
+                onOpenReadToMeQueue = {
+                    showFullPlayer = false
+                    navigateToTab(3)
+                    vm.refreshReadToMeQueue(silent = false)
+                },
+                showMoonSync = settings.featureMoonSync,
+                showReadToMe = settings.featureReadToMe,
+                showCarBedsideMode = settings.featureCarBedsideMode,
+                showSceneIllustrations = settings.featureSceneIllustrations,
+            )
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            )
+        }
+    } else {
     Scaffold(
         containerColor = MyLibColors.BgDeep,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             Column {
+                val rtmHead = readToMeState.currentConverting
+                if (settings.featureReadToMe && selectedTab != 3 && rtmHead != null) {
+                    ReadToMeProgressHintBar(
+                        queueState = rtmHead,
+                        waitingCount = readToMeState.waitingJobs.size,
+                        onClick = {
+                            navigateToTab(3)
+                            vm.refreshReadToMeQueue(silent = false)
+                        },
+                    )
+                }
                 if (playerState.currentBook != null) {
                     MiniPlayerBar(
                         playerState = playerState,
@@ -184,27 +323,52 @@ private fun MyLibraryAudioRoot(
                 NavigationBar(containerColor = MyLibColors.BgSurface) {
                     NavigationBarItem(
                         selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
+                        onClick = { navigateToTab(0, fromShelfJump = false) },
                         icon = { Icon(Icons.Rounded.Headphones, contentDescription = "Library") },
-                        label = { Text("Library") },
+                        label = { Text("Library", maxLines = 1) },
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1; vm.refreshShelves() },
-                        icon = { Icon(Icons.Rounded.CollectionsBookmark, contentDescription = "Shelves") },
-                        label = { Text("Shelves") },
-                    )
+                    if (settings.featureShelvesTab) {
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { navigateToTab(1); vm.refreshShelves() },
+                            icon = { Icon(Icons.Rounded.CollectionsBookmark, contentDescription = "Shelves") },
+                            label = { Text("Shelves", maxLines = 1) },
+                        )
+                    }
                     NavigationBarItem(
                         selected = selectedTab == 2,
-                        onClick = { selectedTab = 2; vm.refreshDownloads() },
+                        onClick = { navigateToTab(2); vm.refreshDownloads() },
                         icon = { Icon(Icons.Rounded.DownloadDone, contentDescription = "Downloads") },
-                        label = { Text("Downloads") },
+                        label = { Text("Downloads", maxLines = 1) },
                     )
+                    if (settings.featureReadToMe) {
+                        NavigationBarItem(
+                            selected = selectedTab == 3,
+                            onClick = { navigateToTab(3); vm.refreshReadToMeQueue(silent = false) },
+                            icon = {
+                                val qCount = readToMeState.activeQueue.size
+                                if (qCount > 0) {
+                                    BadgedBox(
+                                        badge = {
+                                            Badge(containerColor = MyLibColors.Emerald) {
+                                                Text("$qCount")
+                                            }
+                                        }
+                                    ) {
+                                        Icon(Icons.Rounded.RecordVoiceOver, contentDescription = "Read-to-Me Queue")
+                                    }
+                                } else {
+                                    Icon(Icons.Rounded.RecordVoiceOver, contentDescription = "Read-to-Me Queue")
+                                }
+                            },
+                            label = { Text("Read-to-Me", maxLines = 1) },
+                        )
+                    }
                     NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = { selectedTab = 3 },
+                        selected = selectedTab == 4,
+                        onClick = { navigateToTab(4) },
                         icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
-                        label = { Text("Settings") },
+                        label = { Text("Settings", maxLines = 1) },
                     )
                 }
             }
@@ -255,6 +419,8 @@ private fun MyLibraryAudioRoot(
                     onRemoveTag = { b, t -> vm.removeBookTag(b, t) },
                     onToggleFinished = { vm.toggleBookFinished(it) },
                     onResetProgress = { vm.resetBookProgress(it) },
+                    onOpenBookSync = { vm.openBookSyncModal(it) },
+                    showMoonSync = settings.featureMoonSync,
                 )
 
                 1 -> ShelvesScreen(
@@ -264,31 +430,63 @@ private fun MyLibraryAudioRoot(
                         val bm = it.bookmarkState
                         bm != null && bm.progressPct > 0.1 && !bm.effectivelyFinished
                     },
+                    finishedCount = libraryBooks.count { it.bookmarkState?.effectivelyFinished == true },
+                    unfinishedCount = (shelvesSummary.totalAudiobooks - libraryBooks.count { it.bookmarkState?.effectivelyFinished == true }).coerceAtLeast(0),
+                    downloadedCount = downloadedBooks.size + localFolderBooks.size,
+                    activeLibraryFilter = libraryFilter,
+                    onlyInteresting = onlyInteresting,
+                    newAdditionsDays = newAdditionsDays,
+                    selectedTagShelf = selectedTagShelf,
+                    selectedAuthorShelf = selectedAuthorShelf,
+                    selectedPublisherShelf = selectedPublisherShelf,
+                    collapsedGroups = settings.collapsedShelfGroups,
+                    tagSortMode = settings.tagShelfSortMode,
+                    onToggleGroupCollapsed = { key, collapsed -> vm.settingsStore.setShelfGroupCollapsed(key, collapsed) },
+                    onSetAllGroupsCollapsed = { keys, collapsed -> vm.settingsStore.setAllShelfGroupsCollapsed(keys, collapsed) },
+                    onTagSortModeChange = { mode -> vm.settingsStore.setTagShelfSortMode(mode) },
                     onRefresh = { vm.refreshShelves(forceRefresh = true) },
+                    onOpenAllAudiobooks = {
+                        vm.clearCatalogShelfFilters()
+                        navigateToTab(0, fromShelfJump = true)
+                    },
                     onOpenInteresting = {
                         vm.selectInterestingShelf(true)
-                        selectedTab = 0
+                        navigateToTab(0, fromShelfJump = true)
                     },
                     onOpenNewAdditions = { days ->
                         vm.selectNewAdditionsShelf(days)
-                        selectedTab = 0
+                        navigateToTab(0, fromShelfJump = true)
                     },
                     onOpenInProgress = {
                         vm.clearCatalogShelfFilters()
                         vm.updateLibraryFilter("in_progress")
-                        selectedTab = 0
+                        navigateToTab(0, fromShelfJump = true)
+                    },
+                    onOpenFinished = {
+                        vm.clearCatalogShelfFilters()
+                        vm.updateLibraryFilter("finished")
+                        navigateToTab(0, fromShelfJump = true)
+                    },
+                    onOpenUnfinished = {
+                        vm.clearCatalogShelfFilters()
+                        vm.updateLibraryFilter("unfinished")
+                        navigateToTab(0, fromShelfJump = true)
+                    },
+                    onOpenDownloadsTab = {
+                        vm.refreshDownloads()
+                        navigateToTab(2)
                     },
                     onOpenTagShelf = { tag ->
                         vm.selectTagShelf(tag)
-                        selectedTab = 0
+                        navigateToTab(0, fromShelfJump = true)
                     },
                     onOpenAuthorShelf = { author ->
                         vm.selectAuthorShelf(author)
-                        selectedTab = 0
+                        navigateToTab(0, fromShelfJump = true)
                     },
                     onOpenPublisherShelf = { pub ->
                         vm.selectPublisherShelf(pub)
-                        selectedTab = 0
+                        navigateToTab(0, fromShelfJump = true)
                     },
                 )
 
@@ -304,9 +502,26 @@ private fun MyLibraryAudioRoot(
                     onSyncWebDav = { vm.syncAllBookmarksNow() },
                     onPlayBook = { book -> vm.playBook(book) { showFullPlayer = true } },
                     onDeleteAppDownload = { vm.deleteDownload(it) },
+                    onOpenBookSync = { vm.openBookSyncModal(it) },
+                    serverChapterCounts = serverChapterCounts,
+                    onUpdateDownload = { vm.downloadBook(it) },
+                    showMoonSync = settings.featureMoonSync,
+                    showOfflineChapterBadges = settings.featureOfflineChapterBadges,
                 )
 
-                3 -> SettingsScreen(
+                3 -> ReadToMeQueueScreen(
+                    queueState = readToMeState,
+                    activeDownloads = activeDownloads,
+                    downloadedBookIds = downloadedBooks.mapTo(HashSet()) { it.id },
+                    onRefresh = { vm.refreshReadToMeQueue(silent = false) },
+                    onPlayAudiobookId = { abId -> vm.playReadToMeAudiobook(abId) { showFullPlayer = true } },
+                    onDownloadJob = { job -> vm.downloadReadToMeAudiobook(job) },
+                    onPrioritizeJob = { jobId -> vm.prioritizeReadToMeJob(jobId) },
+                    onCancelJob = { jobId -> vm.cancelReadToMeJob(jobId) },
+                    onResumeJob = { job -> vm.resumeReadToMeJob(job) },
+                )
+
+                4 -> SettingsScreen(
                     settings = settings,
                     webDavTestResult = webDavTestResult,
                     lastSyncStatus = lastSyncStatus,
@@ -324,6 +539,32 @@ private fun MyLibraryAudioRoot(
                 )
             }
         }
+    }
+    } // end else Scaffold
+
+    // Standalone Audio <-> Moon+ Ebook Bookmark Sync Sheet (launchable from Library or Downloads!)
+    val syncBook = standaloneSyncBook
+    if (syncBook != null && settings.featureMoonSync) {
+        BookmarkSyncSheet(
+            bookTitle = syncBook.title,
+            syncStatus = standaloneSyncStatus,
+            busy = standaloneSyncBusy,
+            feedbackMessage = standaloneSyncFeedback,
+            feedbackIsError = standaloneSyncFeedbackError,
+            onDismiss = { vm.closeBookSyncModal() },
+            onRefresh = { vm.refreshStandaloneBookSync() },
+            onSync = { mode -> vm.runStandaloneBookSync(mode) },
+            onRevert = { histId -> vm.revertStandaloneBookSync(histId) },
+            onSyncWebDavAll = { vm.syncAllBookmarksNow() },
+            linkSearchResults = linkSearchResults,
+            linkSearchLoading = linkSearchLoading,
+            onSearchEbooks = { q -> vm.searchEbooksForBookLink(syncBook.id, q) },
+            onSetLink = { bid, fid, fname, po ->
+                vm.setBookEbookLink(syncBook.id, bid, fid, fname, po, isStandalone = true)
+            },
+            onDeleteLink = { vm.deleteBookEbookLink(syncBook.id, isStandalone = true) },
+            onAutoLink = { vm.autoDetectBookEbookLink(syncBook.id, isStandalone = true) },
+        )
     }
 
     // Automatic In-App OTA Update Prompt

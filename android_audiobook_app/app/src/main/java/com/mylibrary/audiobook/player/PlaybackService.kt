@@ -61,6 +61,7 @@ class PlaybackService : MediaLibraryService() {
         val rawPlayer = ExoPlayer.Builder(this)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .setSeekBackIncrementMs(15_000L)
             .setSeekForwardIncrementMs(30_000L)
             .build()

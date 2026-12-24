@@ -3,6 +3,8 @@ package com.mylibrary.audiobook.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -115,9 +117,14 @@ fun MiniPlayerBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "Ch.${playerState.chapterIndex + 1}: ${playerState.chapterTitle}",
-                    color = MyLibColors.SkyAccent,
+                    text = if (playerState.isAtEndOfBook) {
+                        "✓ At End of Book (Ch.${playerState.chapterIndex + 1}/${book.chapters.size})"
+                    } else {
+                        "Ch.${playerState.chapterIndex + 1}: ${playerState.chapterTitle}"
+                    },
+                    color = if (playerState.isAtEndOfBook) MyLibColors.Emerald else MyLibColors.SkyAccent,
                     fontSize = 12.sp,
+                    fontWeight = if (playerState.isAtEndOfBook) FontWeight.Bold else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -160,8 +167,12 @@ fun MiniPlayerBar(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = "Play/Pause",
+                    imageVector = when {
+                        playerState.isPlaying -> Icons.Rounded.Pause
+                        playerState.isAtEndOfBook -> Icons.Rounded.Replay
+                        else -> Icons.Rounded.PlayArrow
+                    },
+                    contentDescription = if (playerState.isAtEndOfBook) "Restart Book" else "Play/Pause",
                     tint = Color.White,
                 )
             }
@@ -358,6 +369,8 @@ fun BookmarksSheet(
     onJumpToBookmark: (BookmarkPin) -> Unit,
     onDeleteBookmark: (String) -> Unit,
     onSyncNow: () -> Unit,
+    bookmarkSync: BookmarkSyncStatus? = null,
+    onOpenEbookSync: (() -> Unit)? = null,
 ) {
     var noteInput by remember { mutableStateOf("") }
     val sortedBookmarks = remember(bookmarks) {
@@ -401,7 +414,29 @@ fun BookmarksSheet(
                 TextButton(onClick = onSyncNow) {
                     Icon(Icons.Rounded.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp), tint = MyLibColors.Emerald)
                     Spacer(Modifier.width(4.dp))
-                    Text("Sync", fontSize = 12.sp, color = MyLibColors.Emerald)
+                    Text("Sync WebDAV", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MyLibColors.Emerald)
+                }
+            }
+
+            if (onOpenEbookSync != null) {
+                OutlinedButton(
+                    onClick = { onDismiss(); onOpenEbookSync() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MyLibColors.Emerald.copy(alpha = 0.65f)),
+                ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = null, tint = MyLibColors.Emerald, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    val syncSummary = when {
+                        bookmarkSync?.hasPair == true && bookmarkSync.hasEbookPo ->
+                            "Sync Audio (${String.format("%.1f%%", bookmarkSync.audioPct)}) ↔ Moon+ Ebook (${String.format("%.1f%%", bookmarkSync.ebookPct)})"
+                        bookmarkSync?.hasPair == true ->
+                            "Audio ↔ Moon+ Ebook Bookmark Sync"
+                        else ->
+                            "Sync Audio ↔ Moon+ Ebook Position"
+                    }
+                    Text(syncSummary, color = MyLibColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
 
@@ -800,6 +835,7 @@ fun BookDetailSheet(
     onAuthorClick: (String) -> Unit,
     onAddTag: (String) -> Unit,
     onRemoveTag: (String) -> Unit,
+    onOpenBookmarkSync: (() -> Unit)? = null,
 ) {
     var newTagInput by remember { mutableStateOf("") }
 
@@ -888,14 +924,35 @@ fun BookDetailSheet(
                         maxLines = 1,
                     )
                 }
-                if (!book.isDownloaded && book.source == AudiobookSource.MYLIBRARY_STREAM) {
+                if (book.source != AudiobookSource.LOCAL_DOWNLOADS) {
                     OutlinedButton(
                         onClick = { onDownload(); onDismiss() },
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     ) {
-                        Icon(Icons.Rounded.DownloadForOffline, contentDescription = "Download", tint = MyLibColors.SkyAccent, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.DownloadForOffline, contentDescription = "Download", tint = MyLibColors.SkyAccent, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (book.isDownloaded) "Update" else "Download",
+                            color = MyLibColors.SkyLight,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
                     }
+                }
+            }
+
+            if (onOpenBookmarkSync != null && book.source != AudiobookSource.LOCAL_DOWNLOADS) {
+                OutlinedButton(
+                    onClick = { onDismiss(); onOpenBookmarkSync() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MyLibColors.Emerald.copy(alpha = 0.6f)),
+                ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = null, tint = MyLibColors.Emerald, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Sync Audio ↔ Moon+ Ebook Bookmark", color = MyLibColors.Emerald, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
 
@@ -964,6 +1021,830 @@ fun BookDetailSheet(
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BookmarkSyncSheet(
+    bookTitle: String = "",
+    syncStatus: BookmarkSyncStatus?,
+    busy: Boolean,
+    feedbackMessage: String? = null,
+    feedbackIsError: Boolean = false,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onSync: (String) -> Unit,
+    onRevert: (Int) -> Unit,
+    onSyncWebDavAll: (() -> Unit)? = null,
+    linkSearchResults: EbookLinkSearchResult? = null,
+    linkSearchLoading: Boolean = false,
+    onSearchEbooks: ((String) -> Unit)? = null,
+    onSetLink: ((String, String, String, String) -> Unit)? = null,
+    onDeleteLink: (() -> Unit)? = null,
+    onAutoLink: (() -> Unit)? = null,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MyLibColors.BgSurface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 12.dp)
+                .verticalScroll(androidx.compose.foundation.rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Audio ↔ Ebook Bookmark Sync",
+                        color = MyLibColors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    val subTitle = syncStatus?.audioTitle?.ifBlank { bookTitle } ?: bookTitle
+                    if (subTitle.isNotBlank()) {
+                        Text(
+                            text = subTitle,
+                            color = MyLibColors.TextMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                TextButton(onClick = onRefresh, enabled = !busy) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = MyLibColors.SkyLight, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Refresh", color = MyLibColors.SkyLight, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (syncStatus == null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(color = MyLibColors.Emerald, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("Checking MyLibrary & Moon+ WebDAV bookmarks...", color = MyLibColors.TextSecondary, fontSize = 13.sp)
+                }
+            } else if (!syncStatus.hasPair) {
+                LinkedEbookBookmarkCard(
+                    syncStatus = syncStatus,
+                    busy = busy,
+                    linkSearchResults = linkSearchResults,
+                    linkSearchLoading = linkSearchLoading,
+                    onSearchEbooks = onSearchEbooks,
+                    onSetLink = onSetLink,
+                    onDeleteLink = onDeleteLink,
+                    onAutoLink = onAutoLink,
+                )
+                if (!feedbackMessage.isNullOrBlank()) {
+                    val accent = if (feedbackIsError) Color(0xFFFBBF24) else MyLibColors.Emerald
+                    Surface(
+                        color = accent.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (feedbackIsError) Icons.Rounded.Info else Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = feedbackMessage,
+                                color = MyLibColors.TextPrimary,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                    }
+                }
+            } else {
+                LinkedEbookBookmarkCard(
+                    syncStatus = syncStatus,
+                    busy = busy,
+                    linkSearchResults = linkSearchResults,
+                    linkSearchLoading = linkSearchLoading,
+                    onSearchEbooks = onSearchEbooks,
+                    onSetLink = onSetLink,
+                    onDeleteLink = onDeleteLink,
+                    onAutoLink = onAutoLink,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MyLibColors.BgCard)
+                            .border(1.dp, MyLibColors.PurpleLight.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .padding(10.dp),
+                    ) {
+                        Text("🎧 Audiobook", color = MyLibColors.PurpleLight, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = syncStatus.audioLabel.ifBlank { String.format("%.1f%%", syncStatus.audioPct) },
+                            color = MyLibColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MyLibColors.BgCard)
+                            .border(
+                                1.dp,
+                                if (syncStatus.hasEbookPo) MyLibColors.Emerald.copy(alpha = 0.55f) else MyLibColors.SkyAccent.copy(alpha = 0.4f),
+                                RoundedCornerShape(10.dp),
+                            )
+                            .padding(10.dp),
+                    ) {
+                        Text("📖 Ebook (Moon+)", color = MyLibColors.SkyAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = syncStatus.ebookLabel.ifBlank { String.format("%.1f%%", syncStatus.ebookPct) },
+                            color = if (syncStatus.hasEbookPo) MyLibColors.Emerald else MyLibColors.TextMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (syncStatus.ebookPoFile.isNotBlank()) {
+                            Text(
+                                text = syncStatus.ebookPoFile,
+                                color = MyLibColors.TextMuted,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = { onSync("furthest") },
+                    enabled = !busy && (syncStatus.furthestPct > 0.0),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = MyLibColors.Emerald),
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(color = Color.Black, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Syncing...", fontWeight = FontWeight.ExtraBold, color = Color.Black)
+                    } else {
+                        Text(
+                            text = "Sync to Furthest (${String.format("%.1f%%", syncStatus.furthestPct)})",
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.Black,
+                        )
+                    }
+                }
+
+                if (!feedbackMessage.isNullOrBlank()) {
+                    val accent = if (feedbackIsError) Color(0xFFFBBF24) else MyLibColors.Emerald
+                    Surface(
+                        color = accent.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (feedbackIsError) Icons.Rounded.Info else Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = feedbackMessage,
+                                color = MyLibColors.TextPrimary,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { onSync("audio") },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = "Set Moon+ ← Audio (${String.format("%.0f%%", syncStatus.audioPct)})",
+                            color = MyLibColors.PurpleSoft,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onSync("ebook") },
+                        enabled = !busy && syncStatus.hasEbookPo,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = if (syncStatus.hasEbookPo) {
+                                "Set Audio ← Moon+ (${String.format("%.0f%%", syncStatus.ebookPct)})"
+                            } else {
+                                "No Moon+ .po Found"
+                            },
+                            color = if (syncStatus.hasEbookPo) MyLibColors.SkyLight else MyLibColors.TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                Text("Sync History (tap Revert to undo)", color = MyLibColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                if (syncStatus.history.isEmpty()) {
+                    Text("No sync history yet.", color = MyLibColors.TextMuted, fontSize = 12.sp)
+                } else {
+                    syncStatus.history.take(8).forEach { h ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MyLibColors.BgCard)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(h.summary.ifBlank { h.mode }, color = MyLibColors.TextPrimary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text("${h.createdAt} • ${h.sourceDevice}", color = MyLibColors.TextMuted, fontSize = 10.sp)
+                            }
+                            if (!h.reverted && h.mode != "revert") {
+                                TextButton(onClick = { onRevert(h.id) }, enabled = !busy) {
+                                    Text("Revert", color = Color(0xFFFBBF24), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                Text(if (h.reverted) "Reverted" else "Undo", color = MyLibColors.TextMuted, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (onSyncWebDavAll != null) {
+                HorizontalDivider(color = MyLibColors.BorderSubtle)
+                OutlinedButton(
+                    onClick = { onSyncWebDavAll() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(Icons.Rounded.CloudSync, contentDescription = null, tint = MyLibColors.SkyAccent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Sync All Audiobook Positions (WebDAV)", color = MyLibColors.SkyLight, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun LinkedEbookBookmarkCard(
+    syncStatus: BookmarkSyncStatus,
+    busy: Boolean,
+    linkSearchResults: EbookLinkSearchResult?,
+    linkSearchLoading: Boolean,
+    onSearchEbooks: ((String) -> Unit)?,
+    onSetLink: ((String, String, String, String) -> Unit)?,
+    onDeleteLink: (() -> Unit)?,
+    onAutoLink: (() -> Unit)?,
+) {
+    var showEditor by remember { mutableStateOf(false) }
+    var queryText by remember { mutableStateOf("") }
+    var poOverride by remember(syncStatus.ebookPoFile, syncStatus.linkedEbook?.moonPoFile) {
+        mutableStateOf(syncStatus.linkedEbook?.moonPoFile?.ifBlank { syncStatus.ebookPoFile } ?: "")
+    }
+
+    val linked = syncStatus.linkedEbook
+    val isUnlinked = syncStatus.isUnlinked || linked?.unlinked == true
+    val (badgeLabel, badgeColor) = when {
+        isUnlinked -> "UNLINKED" to Color(0xFFFBBF24)
+        linked?.mode == "manual" -> "MANUAL LINK" to MyLibColors.SkyLight
+        syncStatus.hasPair -> "SAVED IN BOOKMARK" to MyLibColors.Emerald
+        else -> "NO EBOOK LINK" to MyLibColors.TextMuted
+    }
+
+    Surface(
+        color = MyLibColors.BgCard,
+        shape = RoundedCornerShape(10.dp),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (syncStatus.hasPair) badgeColor.copy(alpha = 0.45f) else MyLibColors.BorderSubtle
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = if (isUnlinked || !syncStatus.hasPair) Icons.Rounded.LinkOff else Icons.Rounded.Link,
+                        contentDescription = null,
+                        tint = badgeColor,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Linked Ebook / EPUB",
+                        color = MyLibColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(badgeColor.copy(alpha = 0.16f))
+                        .border(1.dp, badgeColor.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        color = badgeColor,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    )
+                }
+            }
+
+            if (syncStatus.hasPair) {
+                val displayBookTitle = syncStatus.bookTitle.ifBlank { linked?.bookTitle.orEmpty() }
+                val displayAuthors = syncStatus.bookAuthors.ifBlank { linked?.bookAuthors.orEmpty() }
+                val activeFileId = linked?.epubFileId.orEmpty()
+                val activeFileName = linked?.epubFileName?.ifBlank {
+                    syncStatus.attachedFiles.firstOrNull()?.fileName.orEmpty()
+                } ?: syncStatus.attachedFiles.firstOrNull()?.fileName.orEmpty()
+
+                if (displayBookTitle.isNotBlank()) {
+                    Text(
+                        text = displayBookTitle + if (displayAuthors.isNotBlank()) " — $displayAuthors" else "",
+                        color = MyLibColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (activeFileName.isNotBlank()) {
+                    Text(
+                        text = "EPUB: $activeFileName",
+                        color = MyLibColors.SkyLight,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val poFile = syncStatus.ebookPoFile.ifBlank { linked?.moonPoFile.orEmpty() }
+                if (poFile.isNotBlank()) {
+                    Text(
+                        text = "Moon+ .po: $poFile",
+                        color = MyLibColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                // 1-tap edition switcher when this book has multiple attached EPUB/ebook files
+                if (syncStatus.attachedFiles.size > 1 && onSetLink != null) {
+                    Text(
+                        text = "Attached Ebook Editions (${syncStatus.attachedFiles.size}) — tap to switch:",
+                        color = MyLibColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        syncStatus.attachedFiles.forEach { f ->
+                            val isSelected = (activeFileId.isNotBlank() && f.fileId == activeFileId) ||
+                                (activeFileId.isBlank() && f.fileName == activeFileName)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (isSelected) MyLibColors.SkyAccent.copy(alpha = 0.16f) else MyLibColors.BgSurface)
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) MyLibColors.SkyLight.copy(alpha = 0.7f) else MyLibColors.BorderSubtle,
+                                        RoundedCornerShape(7.dp),
+                                    )
+                                    .clickable(enabled = !busy) {
+                                        onSetLink(
+                                            syncStatus.bookItemId,
+                                            f.fileId,
+                                            f.fileName,
+                                            linked?.moonPoFile.orEmpty(),
+                                        )
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = f.fileName,
+                                        color = if (isSelected) MyLibColors.TextPrimary else MyLibColors.TextSecondary,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${f.fileFormat} • ${String.format("%.2f MB", f.fileSizeMb)}",
+                                        color = MyLibColors.TextMuted,
+                                        fontSize = 9.sp,
+                                    )
+                                }
+                                Text(
+                                    text = if (isSelected) "Linked ✓" else "Use",
+                                    color = if (isSelected) MyLibColors.Emerald else MyLibColors.SkyLight,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(start = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 1-tap Moon+ .po switcher when multiple matching Moon+ .po files exist
+                if (syncStatus.candidatePoFiles.size > 1 && onSetLink != null) {
+                    Text(
+                        text = "Moon+ Bookmark (.po) Files — tap to switch:",
+                        color = MyLibColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        syncStatus.candidatePoFiles.take(4).forEach { po ->
+                            val isSelected = po.poFile == syncStatus.ebookPoFile
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (isSelected) MyLibColors.Emerald.copy(alpha = 0.14f) else MyLibColors.BgSurface)
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) MyLibColors.Emerald.copy(alpha = 0.65f) else MyLibColors.BorderSubtle,
+                                        RoundedCornerShape(7.dp),
+                                    )
+                                    .clickable(enabled = !busy) {
+                                        onSetLink(
+                                            syncStatus.bookItemId,
+                                            linked?.epubFileId.orEmpty(),
+                                            linked?.epubFileName.orEmpty(),
+                                            po.poFile,
+                                        )
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "${po.poFile} (${String.format("%.1f%%", po.pct)})",
+                                    color = if (isSelected) MyLibColors.TextPrimary else MyLibColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = if (isSelected) "Active ✓" else "Select",
+                                    color = if (isSelected) MyLibColors.Emerald else MyLibColors.SkyLight,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(start = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = if (isUnlinked) {
+                        "Ebook link was deleted from this audiobook's bookmark. Tap Auto-Link to re-detect automatically, or Search & Link to choose an EPUB manually."
+                    } else {
+                        "No matching ebook (EPUB/PDF/MOBI) was auto-detected in MyLibrary yet. Tap Search & Link to connect an ebook to this audiobook's bookmark."
+                    },
+                    color = MyLibColors.TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+
+            // Link management action buttons: Change/Search, Auto-Link, Delete Link
+            if (onSearchEbooks != null || onAutoLink != null || onDeleteLink != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onSearchEbooks != null && onSetLink != null) {
+                        OutlinedButton(
+                            onClick = {
+                                val next = !showEditor
+                                showEditor = next
+                                if (next) {
+                                    onSearchEbooks(queryText.ifBlank { "__auto__" })
+                                }
+                            },
+                            enabled = !busy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = MyLibColors.SkyLight, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (showEditor) "Hide Picker" else if (syncStatus.hasPair) "Change EPUB" else "Search & Link",
+                                color = MyLibColors.SkyLight,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                    if (onAutoLink != null) {
+                        OutlinedButton(
+                            onClick = {
+                                showEditor = false
+                                onAutoLink()
+                            },
+                            enabled = !busy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = MyLibColors.Emerald, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Auto-Link", color = MyLibColors.Emerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (onDeleteLink != null && (syncStatus.hasPair || (linked != null && !linked.unlinked))) {
+                        OutlinedButton(
+                            onClick = {
+                                showEditor = false
+                                onDeleteLink()
+                            },
+                            enabled = !busy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = Color(0xFFF87171), modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Unlink", color = Color(0xFFF87171), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Expandable Search & Link Ebook / Moon+ .po Picker
+            if (showEditor && onSearchEbooks != null && onSetLink != null) {
+                HorizontalDivider(color = MyLibColors.BorderSubtle)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = queryText,
+                        onValueChange = { queryText = it },
+                        placeholder = {
+                            Text("Search MyLibrary ebooks (title/author)...", fontSize = 11.sp, color = MyLibColors.TextMuted)
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = { onSearchEbooks(queryText.ifBlank { "__auto__" }) }
+                        ),
+                        modifier = Modifier.weight(1f),
+                        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = MyLibColors.TextPrimary),
+                    )
+                    Button(
+                        onClick = { onSearchEbooks(queryText.ifBlank { "__auto__" }) },
+                        enabled = !linkSearchLoading && !busy,
+                        colors = ButtonDefaults.buttonColors(containerColor = MyLibColors.SkyAccent),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Find", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                val poChoices = linkSearchResults?.moonPoFiles.orEmpty()
+                if (poChoices.isNotEmpty()) {
+                    Text(
+                        text = "Optional Moon+ .po Bookmark Override:",
+                        color = MyLibColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (poOverride.isBlank()) MyLibColors.SkyAccent.copy(alpha = 0.14f) else MyLibColors.BgSurface)
+                                .clickable { poOverride = "" }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Auto-match Moon+ .po for chosen book", color = MyLibColors.TextSecondary, fontSize = 10.sp)
+                            if (poOverride.isBlank()) {
+                                Text("Default ✓", color = MyLibColors.SkyLight, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        poChoices.take(5).forEach { po ->
+                            val sel = poOverride == po.poFile
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (sel) MyLibColors.Emerald.copy(alpha = 0.16f) else MyLibColors.BgSurface)
+                                    .clickable { poOverride = po.poFile }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "${po.poFile} (${String.format("%.1f%%", po.pct)})",
+                                    color = if (sel) MyLibColors.TextPrimary else MyLibColors.TextMuted,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (sel) {
+                                    Text("Selected ✓", color = MyLibColors.Emerald, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (linkSearchLoading) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(color = MyLibColors.SkyLight, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Searching MyLibrary ebooks...", color = MyLibColors.TextSecondary, fontSize = 12.sp)
+                    }
+                } else if (linkSearchResults != null) {
+                    if (linkSearchResults.candidates.isEmpty()) {
+                        Text(
+                            text = "No matching ebooks found. Try a shorter title or author keyword.",
+                            color = MyLibColors.TextMuted,
+                            fontSize = 11.sp,
+                        )
+                    } else {
+                        Text(
+                            text = "Tap Link on any ebook / EPUB file below to save it into this audiobook's bookmark:",
+                            color = MyLibColors.TextSecondary,
+                            fontSize = 10.sp,
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            linkSearchResults.candidates.take(12).forEach { cand ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(MyLibColors.BgSurface)
+                                        .border(1.dp, MyLibColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                        .padding(9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        text = cand.title,
+                                        color = MyLibColors.TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (cand.authors.isNotBlank()) {
+                                        Text(
+                                            text = cand.authors,
+                                            color = MyLibColors.TextMuted,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    val chosenPo = poOverride.ifBlank { cand.defaultPoFile }
+                                    if (chosenPo.isNotBlank()) {
+                                        Text(
+                                            text = "Moon+: $chosenPo",
+                                            color = MyLibColors.Emerald,
+                                            fontSize = 9.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (cand.files.isEmpty()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                onSetLink(cand.bookItemId, "", "", chosenPo)
+                                                showEditor = false
+                                            },
+                                            enabled = !busy,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(30.dp),
+                                        ) {
+                                            Text("Link Book", color = MyLibColors.Emerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    } else {
+                                        cand.files.forEach { f ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(MyLibColors.BgCard)
+                                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = f.fileName,
+                                                        color = MyLibColors.SkyLight,
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        text = "${f.fileFormat} • ${String.format("%.2f MB", f.fileSizeMb)}",
+                                                        color = MyLibColors.TextMuted,
+                                                        fontSize = 9.sp,
+                                                    )
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        onSetLink(cand.bookItemId, f.fileId, f.fileName, chosenPo)
+                                                        showEditor = false
+                                                    },
+                                                    enabled = !busy,
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                ) {
+                                                    Text("Link", color = MyLibColors.Emerald, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

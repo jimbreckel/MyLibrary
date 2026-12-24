@@ -1,27 +1,33 @@
 #!/bin/bash
 # ==============================================================================
-# MyLibrary Automated Daily & Weekly NAS Backup
+# MyLibrary Automated Daily & Weekly NAS Backup (PostgreSQL 18 Incremental)
 # ==============================================================================
 # Policy:
 #   1. Stage-and-Verify First:
-#      Dumps all databases and configs into a temporary .staging directory and
-#      verifies archive headers, SQLite integrity, tar listings, and SHA-256
-#      checksums BEFORE touching any existing backup. If anything fails, all
-#      previous daily and weekly backups remain 100% untouched.
-#   2. Daily Rotation (2 verified copies):
+#      Captures the PostgreSQL 18 cluster via pg_basebackup (throttled to 64 MB/s,
+#      spread checkpoint, CRC32C manifest), verifies every block/file via
+#      pg_verifybackup, backs up SQLite + app/DevStack configs, and checks
+#      SHA-256 checksums BEFORE touching any existing backup. If anything fails,
+#      all previous daily and weekly backups remain 100% untouched.
+#   2. Weekly FULL Baseline (every Sunday, or --force-full / --force-weekly):
+#      Takes a complete plain-format pg_basebackup of the cluster (~51 GB,
+#      ~13-15 min at 64 MB/s) and promotes it via hardlinks (cp -al) into:
+#        /volume1/syspool_backup/MyLibrary/weekly/
+#      Keeps up to 2 weekly snapshots (never deleting a base referenced by an
+#      active daily incremental backup).
+#   3. Daily INCREMENTAL (Mon-Sat, anchored to weekly/latest full backup):
+#      Uses PostgreSQL 18 native `pg_basebackup --incremental=<manifest>` to
+#      copy only changed 8 KB blocks + WAL (~1-3 min, tiny I/O footprint).
+#      Automatically falls back to a FULL backup if no valid weekly base exists
+#      or if WAL summaries expired.
+#   4. Daily Rotation (2 verified copies):
 #      Keeps 2 verified daily backups across distinct calendar days in:
 #        /volume1/syspool_backup/MyLibrary/daily/
-#      Re-running on the same calendar day replaces only today's earlier copy
-#      after verification, never evicting yesterday's known-good backup.
-#   3. Weekly Rotation (up to 2 weeks / 2 verified weekly copies):
-#      Every Sunday (or when weekly/ is empty, or with --force-weekly), promotes
-#      the verified daily snapshot via hardlinks (cp -al) into:
-#        /volume1/syspool_backup/MyLibrary/weekly/
-#      and prunes weekly snapshots older than the 2 most recent weeks.
 #
 # Usage:
-#   ./backup_mylibrary.sh                 # Normal scheduled daily (+Sunday weekly) run
-#   ./backup_mylibrary.sh --force-weekly  # Force weekly snapshot promotion on this run
+#   ./backup_mylibrary.sh                 # Scheduled run (FULL on Sun / no base, INCREMENTAL Mon-Sat)
+#   ./backup_mylibrary.sh --force-full    # Force a FULL pg_basebackup (+ promote weekly anchor)
+#   ./backup_mylibrary.sh --force-weekly  # Alias to force a FULL backup + weekly promotion
 #   ./backup_mylibrary.sh --status        # Print current daily & weekly backup inventory
 # ==============================================================================
 
@@ -46,14 +52,13 @@ SCANNER_SQLITE="${SCANNER_SQLITE:-${MYLIBRARY_DIR}/nas_scanner/scanner_state.db}
 PG_CONTAINER="${PG_CONTAINER:-devstack_postgres}"
 PG_USER="${PG_USER:-admin}"
 BOOK_DB="${BOOK_DB:-BookDB}"
-REQUIRED_TABLES="${REQUIRED_TABLES:-catalog_catalogitem catalog_filelocation processed_files ai_usage_daily}"
-EXTRA_DBS=("sfconnect_multitenant")
+PG_MAX_RATE="${PG_MAX_RATE:-64M}"
+MAX_INC_BASE_AGE_DAYS="${MAX_INC_BASE_AGE_DAYS:-10}"
 
 DAILY_KEEP=2
 WEEKLY_KEEP=2
 WEEKLY_PROMOTE_DOW=7  # 7 = Sunday (ISO day of week: 1=Mon .. 7=Sun)
 MIN_CATALOG_ITEMS="${MIN_CATALOG_ITEMS:-1000}"
-MIN_DUMP_BYTES="${MIN_DUMP_BYTES:-104857600}"
 
 DOCKER_BIN="/usr/local/bin/docker"
 if [ ! -x "${DOCKER_BIN}" ]; then
@@ -61,14 +66,16 @@ if [ ! -x "${DOCKER_BIN}" ]; then
 fi
 
 FORCE_WEEKLY=0
+FORCE_FULL=0
 SHOW_STATUS_ONLY=0
 for arg in "$@"; do
     case "${arg}" in
-        --force-weekly) FORCE_WEEKLY=1 ;;
+        --force-full) FORCE_FULL=1 ;;
+        --force-weekly) FORCE_WEEKLY=1; FORCE_FULL=1 ;;
         --status) SHOW_STATUS_ONLY=1 ;;
         *)
             echo "Unknown option: ${arg}" >&2
-            echo "Usage: $0 [--force-weekly] [--status]" >&2
+            echo "Usage: $0 [--force-full] [--force-weekly] [--status]" >&2
             exit 2
             ;;
     esac
@@ -114,12 +121,14 @@ write_status_json() {
     local weekly_path="$4"
     local dur_sec="$5"
     local total_bytes="$6"
+    local backup_mode="${7:-}"
+    local base_snap="${8:-}"
 
     local daily_list weekly_list
     daily_list="$(find "${DAILY_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'daily_*' -printf '%f\n' 2>/dev/null | sort || true)"
     weekly_list="$(find "${WEEKLY_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'weekly_*' -printf '%f\n' 2>/dev/null | sort || true)"
 
-    python3 - "${STATUS_JSON}" "${APP_STATUS_JSON}" "${ok_flag}" "${msg}" "${snap_path}" "${weekly_path}" "${dur_sec}" "${total_bytes}" "${daily_list}" "${weekly_list}" <<'PY' || true
+    python3 - "${STATUS_JSON}" "${APP_STATUS_JSON}" "${ok_flag}" "${msg}" "${snap_path}" "${weekly_path}" "${dur_sec}" "${total_bytes}" "${daily_list}" "${weekly_list}" "${backup_mode}" "${base_snap}" <<'PY' || true
 import json, os, sys
 from datetime import datetime, timezone
 
@@ -134,7 +143,9 @@ from datetime import datetime, timezone
     total_bytes,
     daily_raw,
     weekly_raw,
-) = sys.argv[1:11]
+    backup_mode,
+    base_snap,
+) = sys.argv[1:13]
 
 daily_snaps = [x for x in daily_raw.splitlines() if x.strip()]
 weekly_snaps = [x for x in weekly_raw.splitlines() if x.strip()]
@@ -142,6 +153,8 @@ weekly_snaps = [x for x in weekly_raw.splitlines() if x.strip()]
 payload = {
     "ok": ok_flag == "true",
     "message": msg,
+    "backup_mode": backup_mode,
+    "base_snapshot": base_snap,
     "updated_at": datetime.now(timezone.utc).isoformat(),
     "latest_daily_snapshot": snap_path,
     "latest_weekly_snapshot": weekly_path,
@@ -182,9 +195,12 @@ TS_STR="$(date '+%Y-%m-%d_%H%M%S')"
 ISO_WEEK="$(date '+%G-W%V')"
 DOW="$(date '+%u')"
 
-STAGE_DIR="${STAGING_ROOT}/run_${TS_STR}_$$"
+STAGE_NAME="run_${TS_STR}_$$"
+STAGE_DIR="${STAGING_ROOT}/${STAGE_NAME}"
 FINAL_DAILY_DIR=""
 FINAL_WEEKLY_DIR=""
+BACKUP_MODE="full"
+BASE_WEEKLY_NAME=""
 
 cleanup_on_exit() {
     local rc=$?
@@ -197,7 +213,7 @@ cleanup_on_exit() {
             chmod -R u+w "${STAGE_DIR}" 2>/dev/null || true
             rm -rf "${STAGE_DIR}" 2>/dev/null || true
         fi
-        write_status_json "false" "Backup failed (exit ${rc}); previous backups intact" "" "" "${dur}" "0"
+        write_status_json "false" "Backup failed (exit ${rc}); previous backups intact" "" "" "${dur}" "0" "${BACKUP_MODE}" "${BASE_WEEKLY_NAME}"
     fi
 }
 trap cleanup_on_exit EXIT
@@ -208,7 +224,7 @@ find "${STAGING_ROOT}" -mindepth 1 -maxdepth 1 -type d -mtime +2 -exec chmod -R 
 mkdir -p "${STAGE_DIR}"
 log "======================================================================"
 log "Starting MyLibrary NAS Backup (date=${DATE_STR}, week=${ISO_WEEK}, stage=${STAGE_DIR})"
-log "Policy: Daily keep=${DAILY_KEEP} distinct days | Weekly keep=${WEEKLY_KEEP} weeks"
+log "Policy: PostgreSQL 18 Native Incremental | Weekly FULL keep=${WEEKLY_KEEP} | Daily keep=${DAILY_KEEP} | MaxRate=${PG_MAX_RATE}"
 log "======================================================================"
 
 if [ -z "${DOCKER_BIN}" ] || [ ! -x "${DOCKER_BIN}" ]; then
@@ -216,10 +232,15 @@ if [ -z "${DOCKER_BIN}" ] || [ ! -x "${DOCKER_BIN}" ]; then
     exit 1
 fi
 
-# Verify PostgreSQL container is healthy before starting dump
+# Verify PostgreSQL container is healthy before starting
 if ! "${DOCKER_BIN}" exec "${PG_CONTAINER}" pg_isready -U "${PG_USER}" >/dev/null 2>&1; then
     log "ERROR: PostgreSQL container '${PG_CONTAINER}' is not ready."
     exit 1
+fi
+
+PG_IMAGE="$("${DOCKER_BIN}" inspect --format '{{.Config.Image}}' "${PG_CONTAINER}" 2>/dev/null || true)"
+if [ -z "${PG_IMAGE}" ]; then
+    PG_IMAGE="postgres:18"
 fi
 
 # Gentle I/O & CPU scheduling so web UI and NAS operations stay responsive
@@ -231,7 +252,49 @@ if command -v nice >/dev/null 2>&1; then
     NICE_WRAP+=(nice -n 19)
 fi
 
-# 1. Capture live row counts for manifest & sanity check
+# Decide FULL vs INCREMENTAL (anchored to weekly/latest full pg_base backup)
+MODE_REASON=""
+BASE_WEEKLY_HOST=""
+BASE_MANIFEST_IN_CONTAINER=""
+if [ "${FORCE_FULL}" -eq 1 ]; then
+    BACKUP_MODE="full"
+    MODE_REASON="forced (--force-full / --force-weekly)"
+elif [ "${DOW}" -eq "${WEEKLY_PROMOTE_DOW}" ]; then
+    BACKUP_MODE="full"
+    MODE_REASON="scheduled Sunday weekly full backup"
+else
+    if [ -L "${WEEKLY_DIR}/latest" ]; then
+        BASE_WEEKLY_HOST="$(readlink -f "${WEEKLY_DIR}/latest" 2>/dev/null || true)"
+    fi
+    if [ -n "${BASE_WEEKLY_HOST}" ] && [ -f "${BASE_WEEKLY_HOST}/pg_base/backup_manifest" ] && [ -s "${BASE_WEEKLY_HOST}/pg_base/backup_manifest" ]; then
+        BASE_EPOCH="$(stat -c '%Y' "${BASE_WEEKLY_HOST}/pg_base/backup_manifest" 2>/dev/null || echo 0)"
+        BASE_AGE_DAYS=$(( (START_EPOCH - BASE_EPOCH) / 86400 ))
+        if [ "${BASE_AGE_DAYS}" -lt "${MAX_INC_BASE_AGE_DAYS}" ]; then
+            BACKUP_MODE="incremental"
+            BASE_WEEKLY_NAME="$(basename "${BASE_WEEKLY_HOST}")"
+            BASE_MANIFEST_IN_CONTAINER="/backup/weekly/${BASE_WEEKLY_NAME}/pg_base/backup_manifest"
+            MODE_REASON="anchored to ${BASE_WEEKLY_NAME} (age=${BASE_AGE_DAYS}d)"
+        else
+            BACKUP_MODE="full"
+            MODE_REASON="latest weekly base ${BASE_WEEKLY_NAME:-unknown} is ${BASE_AGE_DAYS}d old (>=${MAX_INC_BASE_AGE_DAYS}d)"
+        fi
+    else
+        BACKUP_MODE="full"
+        MODE_REASON="no valid PostgreSQL 18 weekly full pg_base manifest found"
+    fi
+fi
+log "Selected backup mode: ${BACKUP_MODE^^} (${MODE_REASON})"
+
+# Verify summarize_wal is enabled (required for incremental backups)
+SUMM_WAL="$("${DOCKER_BIN}" exec "${PG_CONTAINER}" psql -U "${PG_USER}" -d postgres -At -c "SHOW summarize_wal;" 2>/dev/null || echo "off")"
+if [ "${SUMM_WAL}" != "on" ]; then
+    log "WARNING: summarize_wal is '${SUMM_WAL}' (expected 'on'). Switching to FULL backup."
+    BACKUP_MODE="full"
+    BASE_WEEKLY_NAME=""
+    BASE_MANIFEST_IN_CONTAINER=""
+fi
+
+# 1. Capture live row counts for manifest & sanity check + globals.sql reference
 log "[1/6] Querying BookDB row counts and dumping PostgreSQL cluster globals..."
 if [ "${BOOK_DB}" = "BookDB" ]; then
     BOOKDB_COUNTS="$(
@@ -257,48 +320,71 @@ if [ ! -s "${STAGE_DIR}/globals.sql" ] || ! grep -q "PostgreSQL database cluster
     exit 1
 fi
 
-# 2. Dump auxiliary databases in devstack_postgres
-log "[2/6] Dumping auxiliary databases (${EXTRA_DBS[*]})..."
-for db_name in "${EXTRA_DBS[@]}"; do
-    db_exists="$("${DOCKER_BIN}" exec "${PG_CONTAINER}" psql -U "${PG_USER}" -d postgres -At -c "SELECT 1 FROM pg_database WHERE datname='${db_name}';" || true)"
-    if [ "${db_exists}" = "1" ]; then
-        dump_file="${STAGE_DIR}/${db_name}.dump"
-        "${NICE_WRAP[@]}" "${DOCKER_BIN}" exec "${PG_CONTAINER}" \
-            pg_dump -U "${PG_USER}" -Fc --compress=zstd:3 "${db_name}" > "${dump_file}"
-        toc_lines="$("${DOCKER_BIN}" exec -i "${PG_CONTAINER}" pg_restore --list < "${dump_file}" | wc -l)"
-        if [ "${toc_lines}" -lt 5 ]; then
-            log "ERROR: ${db_name}.dump failed pg_restore --list verification (toc_lines=${toc_lines})."
-            exit 1
-        fi
-        log "      Verified ${db_name}.dump (toc_entries=${toc_lines}, size=$(du -h "${dump_file}" | awk '{print $1}'))"
+# 2. Take PostgreSQL 18 physical backup via pg_basebackup (FULL or INCREMENTAL)
+PG_BASE_HOST="${STAGE_DIR}/pg_base"
+PG_BASE_IN_CONTAINER="/backup/.staging/${STAGE_NAME}/pg_base"
+
+run_pg_basebackup_full() {
+    "${NICE_WRAP[@]}" "${DOCKER_BIN}" run --rm \
+        --network "container:${PG_CONTAINER}" \
+        -v "${BACKUP_ROOT}:/backup" \
+        "${PG_IMAGE}" \
+        pg_basebackup -h 127.0.0.1 -p 5432 -U "${PG_USER}" \
+        --format=plain \
+        --checkpoint=spread \
+        --wal-method=stream \
+        --manifest-checksums=CRC32C \
+        --max-rate="${PG_MAX_RATE}" \
+        -D "${PG_BASE_IN_CONTAINER}"
+}
+
+if [ "${BACKUP_MODE}" = "incremental" ]; then
+    log "[2/6] Taking PostgreSQL 18 INCREMENTAL pg_basebackup (base=${BASE_WEEKLY_NAME}, max-rate=${PG_MAX_RATE})..."
+    if ! "${NICE_WRAP[@]}" "${DOCKER_BIN}" run --rm \
+        --network "container:${PG_CONTAINER}" \
+        -v "${BACKUP_ROOT}:/backup" \
+        "${PG_IMAGE}" \
+        pg_basebackup -h 127.0.0.1 -p 5432 -U "${PG_USER}" \
+        --format=plain \
+        --checkpoint=spread \
+        --wal-method=stream \
+        --manifest-checksums=CRC32C \
+        --max-rate="${PG_MAX_RATE}" \
+        --incremental="${BASE_MANIFEST_IN_CONTAINER}" \
+        -D "${PG_BASE_IN_CONTAINER}"; then
+        log "WARNING: Incremental pg_basebackup failed (e.g. missing WAL summaries). Falling back to FULL backup..."
+        chmod -R u+w "${PG_BASE_HOST}" 2>/dev/null || true
+        rm -rf "${PG_BASE_HOST}"
+        BACKUP_MODE="full"
+        BASE_WEEKLY_NAME=""
+        BASE_MANIFEST_IN_CONTAINER=""
+        run_pg_basebackup_full
     fi
-done
+else
+    log "[2/6] Taking PostgreSQL 18 FULL pg_basebackup (image=${PG_IMAGE}, max-rate=${PG_MAX_RATE})..."
+    run_pg_basebackup_full
+fi
 
-# 3. Dump primary BookDB with PostgreSQL 18 native zstd:3 compression & verify TOC
-log "[3/6] Dumping primary PostgreSQL database '${BOOK_DB}' (custom format, zstd:3)..."
-BOOK_DUMP="${STAGE_DIR}/${BOOK_DB}.dump"
-"${NICE_WRAP[@]}" "${DOCKER_BIN}" exec "${PG_CONTAINER}" \
-    pg_dump -U "${PG_USER}" -Fc --compress=zstd:3 "${BOOK_DB}" > "${BOOK_DUMP}"
-
-BOOK_DUMP_BYTES="$(stat -c '%s' "${BOOK_DUMP}")"
-if [ "${BOOK_DUMP_BYTES}" -lt "${MIN_DUMP_BYTES}" ]; then
-    log "ERROR: ${BOOK_DB}.dump is unexpectedly small (${BOOK_DUMP_BYTES} bytes < ${MIN_DUMP_BYTES})."
+if [ ! -s "${PG_BASE_HOST}/backup_manifest" ]; then
+    log "ERROR: ${PG_BASE_HOST}/backup_manifest is missing or empty!"
     exit 1
 fi
 
-log "      Verifying ${BOOK_DB}.dump archive integrity via pg_restore --list..."
-BOOK_TOC_FILE="${STAGE_DIR}/${BOOK_DB}.toc.txt"
-"${NICE_WRAP[@]}" "${DOCKER_BIN}" exec -i "${PG_CONTAINER}" pg_restore --list < "${BOOK_DUMP}" > "${BOOK_TOC_FILE}"
-BOOK_TOC_COUNT="$(wc -l < "${BOOK_TOC_FILE}")"
+PG_BASE_BYTES="$(du -sb "${PG_BASE_HOST}" | awk '{print $1}')"
+PG_BASE_HUMAN="$(du -sh "${PG_BASE_HOST}" | awk '{print $1}')"
+log "      Completed ${BACKUP_MODE^^} pg_basebackup (size=${PG_BASE_HUMAN})"
 
-for required_tbl in ${REQUIRED_TABLES}; do
-    if ! grep -q "${required_tbl}" "${BOOK_TOC_FILE}"; then
-        log "ERROR: Required table '${required_tbl}' missing from ${BOOK_DB}.dump TOC!"
-        exit 1
-    fi
-done
-rm -f "${BOOK_TOC_FILE}"
-log "      Verified ${BOOK_DB}.dump (${BOOK_TOC_COUNT} TOC entries, size=$(du -h "${BOOK_DUMP}" | awk '{print $1}'))"
+# 3. Verify PostgreSQL 18 backup cryptographically via pg_verifybackup
+log "[3/6] Verifying ${BACKUP_MODE^^} backup with pg_verifybackup..."
+"${NICE_WRAP[@]}" "${DOCKER_BIN}" run --rm \
+    -v "${BACKUP_ROOT}:/backup" \
+    "${PG_IMAGE}" \
+    pg_verifybackup "${PG_BASE_IN_CONTAINER}"
+if [ "${BACKUP_MODE}" = "incremental" ]; then
+    log "      Verified INCREMENTAL pg_basebackup via pg_verifybackup (base=${BASE_WEEKLY_NAME}, size=${PG_BASE_HUMAN})"
+else
+    log "      Verified FULL pg_basebackup via pg_verifybackup (size=${PG_BASE_HUMAN})"
+fi
 
 # 4. Consistent hot backup of SQLite scanner_state.db
 if [ -f "${SCANNER_SQLITE}" ] && [ -s "${SCANNER_SQLITE}" ]; then
@@ -349,10 +435,13 @@ if [ -d "${DEVSTACK_DIR}" ]; then
 fi
 
 # 6. Compute & verify SHA-256 checksums + manifest.json
+# (Top-level archives + pg_base/backup_manifest; every data file inside pg_base/
+#  was already CRC32C verified by pg_verifybackup above.)
 log "[6/6] Computing and verifying SHA-256 checksums..."
 (
     cd "${STAGE_DIR}"
-    sha256sum ./* > SHA256SUMS.tmp
+    find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%P\n' | sort | xargs -r sha256sum > SHA256SUMS.tmp
+    sha256sum pg_base/backup_manifest >> SHA256SUMS.tmp
     mv SHA256SUMS.tmp SHA256SUMS
     sha256sum -c SHA256SUMS >/dev/null
 )
@@ -361,11 +450,23 @@ TOTAL_STAGE_BYTES="$(du -sb "${STAGE_DIR}" | awk '{print $1}')"
 END_EPOCH="$(date +%s)"
 DURATION_SEC=$((END_EPOCH - START_EPOCH))
 
-python3 - "${STAGE_DIR}/manifest.json" "${TS_STR}" "${DATE_STR}" "${ISO_WEEK}" "${CATALOG_ITEM_COUNT}" "${PROCESSED_FILES_COUNT}" "${TOTAL_STAGE_BYTES}" "${DURATION_SEC}" <<'PY'
+python3 - "${STAGE_DIR}/manifest.json" "${TS_STR}" "${DATE_STR}" "${ISO_WEEK}" "${CATALOG_ITEM_COUNT}" "${PROCESSED_FILES_COUNT}" "${TOTAL_STAGE_BYTES}" "${DURATION_SEC}" "${BACKUP_MODE}" "${BASE_WEEKLY_NAME}" "${PG_BASE_BYTES}" <<'PY'
 import json, os, sys
 from datetime import datetime, timezone
 
-manifest_path, ts_str, date_str, iso_week, cat_cnt, proc_cnt, total_bytes, dur_sec = sys.argv[1:9]
+(
+    manifest_path,
+    ts_str,
+    date_str,
+    iso_week,
+    cat_cnt,
+    proc_cnt,
+    total_bytes,
+    dur_sec,
+    backup_mode,
+    base_snap,
+    pg_base_bytes,
+) = sys.argv[1:12]
 stage_dir = os.path.dirname(manifest_path)
 files = {}
 for fn in sorted(os.listdir(stage_dir)):
@@ -373,10 +474,30 @@ for fn in sorted(os.listdir(stage_dir)):
     if os.path.isfile(fp):
         files[fn] = os.path.getsize(fp)
 
+if backup_mode == "incremental":
+    pg_label = f"pg_base/ (PostgreSQL 18 INCREMENTAL vs {base_snap})"
+    restore_examples = {
+        "verify_backup": "docker run --rm -v /volume1/syspool_backup/MyLibrary:/backup postgres:18 pg_verifybackup /backup/daily/<snap>/pg_base",
+        "combine_restore": f"docker run --rm -v /volume1/syspool_backup/MyLibrary:/backup postgres:18 pg_combinebackup -o /backup/restore_merged /backup/weekly/{base_snap}/pg_base /backup/daily/<snap>/pg_base",
+        "restore_app_configs": "tar -xzf mylibrary_app.tar.gz -C /volume1/common/",
+    }
+else:
+    pg_label = "pg_base/ (PostgreSQL 18 FULL)"
+    restore_examples = {
+        "verify_backup": "docker run --rm -v /volume1/syspool_backup/MyLibrary:/backup postgres:18 pg_verifybackup /backup/weekly/<snap>/pg_base",
+        "restore_cluster": "Stop devstack_postgres, replace /volume1/common/DevStack/data/postgres/18/docker with pg_base/, start devstack_postgres",
+        "restore_app_configs": "tar -xzf mylibrary_app.tar.gz -C /volume1/common/",
+    }
+
+files[pg_label] = int(pg_base_bytes or 0)
+
 manifest = {
     "snapshot_timestamp": ts_str,
     "snapshot_date": date_str,
     "iso_week": iso_week,
+    "backup_mode": backup_mode,
+    "base_snapshot": base_snap,
+    "pg_base_size_bytes": int(pg_base_bytes or 0),
     "created_at_utc": datetime.now(timezone.utc).isoformat(),
     "verified": True,
     "duration_seconds": int(dur_sec),
@@ -387,20 +508,16 @@ manifest = {
         "processed_files": int(proc_cnt),
     },
     "files": files,
-    "restore_examples": {
-        "verify_bookdb": "docker exec -i devstack_postgres pg_restore --list < BookDB.dump | head -n 40",
-        "restore_bookdb": "docker exec -i devstack_postgres pg_restore -U admin -d BookDB --clean --if-exists --no-owner < BookDB.dump",
-        "restore_app_configs": "tar -xzf mylibrary_app.tar.gz -C /volume1/common/",
-    },
+    "restore_examples": restore_examples,
 }
 with open(manifest_path, "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, indent=2)
     fh.write("\n")
 PY
 
-# Mark archive files read-only against accidental modification (world-readable for web dashboard)
-chmod 444 "${STAGE_DIR}"/*
-chmod 755 "${STAGE_DIR}"
+# Mark directories traversable (755) and files read-only (444)
+find "${STAGE_DIR}" -type d -exec chmod 755 {} +
+find "${STAGE_DIR}" -type f -exec chmod 444 {} +
 
 # ==============================================================================
 # ATOMIC PROMOTION & ROTATION (only reached after 100% verification passes!)
@@ -408,10 +525,9 @@ chmod 755 "${STAGE_DIR}"
 FINAL_DAILY_DIR="${DAILY_DIR}/daily_${TS_STR}"
 mv "${STAGE_DIR}" "${FINAL_DAILY_DIR}"
 ln -sfn "${FINAL_DAILY_DIR}" "${DAILY_DIR}/latest"
-log "Promoted verified daily snapshot -> ${FINAL_DAILY_DIR}"
+log "Promoted verified ${BACKUP_MODE^^} daily snapshot -> ${FINAL_DAILY_DIR}"
 
-# 1) Same-day deduplication: if an earlier snapshot from TODAY (daily_YYYY-MM-DD_*) exists,
-#    remove only that older same-day snapshot so yesterday's backup is NEVER evicted by a manual re-run!
+# 1) Same-day deduplication: remove only earlier snapshots from TODAY
 while IFS= read -r same_day_old; do
     [ -z "${same_day_old}" ] && continue
     if [ "${same_day_old}" != "${FINAL_DAILY_DIR}" ]; then
@@ -434,18 +550,13 @@ if [ "${DAILY_COUNT}" -gt "${DAILY_KEEP}" ]; then
     done
 fi
 
-# 3) Weekly backup promotion & rotation (up to ${WEEKLY_KEEP} weeks)
-EXISTING_WEEKLY_COUNT="$(find "${WEEKLY_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'weekly_*' | wc -l)"
+# 3) Weekly FULL anchor promotion & rotation (up to ${WEEKLY_KEEP} weeks)
+#    Promote whenever BACKUP_MODE == "full" so weekly/latest is always a verified FULL pg_base anchor.
 SHOULD_PROMOTE_WEEKLY=0
-if [ "${FORCE_WEEKLY}" -eq 1 ]; then
+WEEKLY_REASON=""
+if [ "${BACKUP_MODE}" = "full" ]; then
     SHOULD_PROMOTE_WEEKLY=1
-    WEEKLY_REASON="forced (--force-weekly)"
-elif [ "${EXISTING_WEEKLY_COUNT}" -eq 0 ]; then
-    SHOULD_PROMOTE_WEEKLY=1
-    WEEKLY_REASON="initial baseline (weekly/ was empty)"
-elif [ "${DOW}" -eq "${WEEKLY_PROMOTE_DOW}" ]; then
-    SHOULD_PROMOTE_WEEKLY=1
-    WEEKLY_REASON="scheduled Sunday weekly snapshot"
+    WEEKLY_REASON="${MODE_REASON}"
 fi
 
 if [ "${SHOULD_PROMOTE_WEEKLY}" -eq 1 ]; then
@@ -464,10 +575,32 @@ if [ "${SHOULD_PROMOTE_WEEKLY}" -eq 1 ]; then
         mv "${WEEKLY_STAGE}" "${FINAL_WEEKLY_DIR}"
     fi
 
-    # Remove any other directory from the exact same ISO week (if date differed via --force-weekly)
+    # Remove any other directory from the exact same ISO week (only if not referenced by active daily)
+    ACTIVE_BASES="$(python3 - "${DAILY_DIR}" <<'PY'
+import json, os, sys
+daily_dir = sys.argv[1]
+refs = set()
+for name in os.listdir(daily_dir):
+    mf = os.path.join(daily_dir, name, "manifest.json")
+    if os.path.isfile(mf):
+        try:
+            d = json.load(open(mf, encoding="utf-8"))
+            b = d.get("base_snapshot") or ""
+            if b:
+                refs.add(b)
+        except Exception:
+            pass
+print(" ".join(sorted(refs)))
+PY
+)"
     while IFS= read -r same_week_dir; do
         [ -z "${same_week_dir}" ] && continue
         if [ "${same_week_dir}" != "${FINAL_WEEKLY_DIR}" ]; then
+            sw_name="$(basename "${same_week_dir}")"
+            if [[ " ${ACTIVE_BASES} " == *" ${sw_name} "* ]]; then
+                log "Keeping ${sw_name} (still referenced by active daily incremental)"
+                continue
+            fi
             chmod -R u+w "${same_week_dir}" 2>/dev/null || true
             rm -rf "${same_week_dir}"
         fi
@@ -475,15 +608,20 @@ if [ "${SHOULD_PROMOTE_WEEKLY}" -eq 1 ]; then
 
     chmod 755 "${FINAL_WEEKLY_DIR}"
     ln -sfn "${FINAL_WEEKLY_DIR}" "${WEEKLY_DIR}/latest"
-    log "Promoted verified weekly snapshot (${WEEKLY_REASON}) -> ${FINAL_WEEKLY_DIR}"
+    log "Promoted verified FULL weekly anchor (${WEEKLY_REASON}) -> ${FINAL_WEEKLY_DIR}"
 
-    # Rotate weekly backups to keep up to ${WEEKLY_KEEP} weeks
+    # Rotate weekly backups to keep up to ${WEEKLY_KEEP} weeks (never deleting referenced base)
     mapfile -t ALL_WEEKLIES < <(find "${WEEKLY_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'weekly_*' | sort)
     WEEKLY_TOTAL="${#ALL_WEEKLIES[@]}"
     if [ "${WEEKLY_TOTAL}" -gt "${WEEKLY_KEEP}" ]; then
         W_REMOVE=$((WEEKLY_TOTAL - WEEKLY_KEEP))
         for ((i = 0; i < W_REMOVE; i++)); do
             old_weekly="${ALL_WEEKLIES[$i]}"
+            ow_name="$(basename "${old_weekly}")"
+            if [[ " ${ACTIVE_BASES} " == *" ${ow_name} "* ]]; then
+                log "Keeping old weekly anchor ${ow_name} (still referenced by active daily incremental)"
+                continue
+            fi
             log "Rotating out old weekly snapshot (keeping ${WEEKLY_KEEP} weeks): ${old_weekly}"
             chmod -R u+w "${old_weekly}" 2>/dev/null || true
             rm -rf "${old_weekly}"
@@ -500,10 +638,10 @@ if [ -f "${LOG_FILE}" ] && [ "$(stat -c '%s' "${LOG_FILE}")" -gt 10485760 ]; the
     mv "${LOG_FILE}" "${LOG_FILE}.1"
 fi
 
-write_status_json "true" "Backup completed and verified" "${FINAL_DAILY_DIR}" "${FINAL_WEEKLY_DIR}" "${DURATION_SEC}" "${TOTAL_STAGE_BYTES}"
+STATUS_MSG="Backup completed and verified (PostgreSQL 18 ${BACKUP_MODE^^})"
+write_status_json "true" "${STATUS_MSG}" "${FINAL_DAILY_DIR}" "${FINAL_WEEKLY_DIR}" "${DURATION_SEC}" "${TOTAL_STAGE_BYTES}" "${BACKUP_MODE}" "${BASE_WEEKLY_NAME}"
 
 HUMAN_SIZE="$(du -sh "${FINAL_DAILY_DIR}" | awk '{print $1}')"
-log "SUCCESS: Backup finished in ${DURATION_SEC}s (size=${HUMAN_SIZE})."
+log "SUCCESS: Backup finished in ${DURATION_SEC}s (mode=${BACKUP_MODE^^}, size=${HUMAN_SIZE})."
 log "         Active daily snapshots:  $(find "${DAILY_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'daily_*' -printf '%f ' | sort)"
 log "         Active weekly snapshots: $(find "${WEEKLY_DIR}" -mindepth 1 -maxdepth 1 -type d -name 'weekly_*' -printf '%f ' | sort)"
-log "======================================================================"

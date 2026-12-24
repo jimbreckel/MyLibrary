@@ -10,7 +10,7 @@ import time
 from typing import Any, Dict, List, Optional
 import requests
 
-from ..models import BookMetadata, is_non_english_for_book
+from ..models import BookMetadata, clean_html_description, is_non_english_for_book
 from ..isbn.validator import clean_isbn, normalize_isbn
 from .base import BaseProvider
 
@@ -59,11 +59,7 @@ def _set_gb_cooldown(seconds: float = 900.0) -> None:
 
 def _clean_description(raw: Optional[str]) -> Optional[str]:
     """Strip HTML tags and unescape entities from book descriptions."""
-    if not raw:
-        return None
-    unescaped = html.unescape(raw)
-    clean = re.sub(r"<[^>]+>", " ", unescaped)
-    return re.sub(r"\s+", " ", clean).strip()
+    return clean_html_description(raw, preserve_newlines=True)
 
 
 class GoogleBooksProvider(BaseProvider):

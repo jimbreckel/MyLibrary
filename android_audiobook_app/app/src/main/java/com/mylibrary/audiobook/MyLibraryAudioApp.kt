@@ -34,14 +34,24 @@ class MyLibraryAudioApp : Application() {
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(this)
-        apiClient = MyLibraryApiClient(settingsStore)
+        apiClient = MyLibraryApiClient(settingsStore, context = this)
         webDavClient = WebDavBookmarkClient(settingsStore)
         bookmarkRepository = BookmarkRepository(this, settingsStore, webDavClient, apiClient)
         downloader = AudiobookDownloader(this, apiClient)
         localScanner = LocalDownloadsScanner(this, settingsStore)
-        playerController = AudiobookPlayerController(this, settingsStore, bookmarkRepository)
+        playerController = AudiobookPlayerController(
+            context = this,
+            settingsStore = settingsStore,
+            bookmarkRepository = bookmarkRepository,
+            apiClient = apiClient,
+            downloader = downloader,
+            offlineBookLookup = { bookId ->
+                downloader.listDownloadedBooks(bookmarkRepository.loadAllLocal())
+                    .firstOrNull { it.id == bookId }
+            },
+        )
         appUpdater = AppUpdater(this, settingsStore, apiClient)
-        networkSyncMonitor = NetworkSyncMonitor(this, settingsStore, bookmarkRepository)
+        networkSyncMonitor = NetworkSyncMonitor(this, settingsStore, bookmarkRepository, apiClient)
         networkSyncMonitor.start()
     }
 }

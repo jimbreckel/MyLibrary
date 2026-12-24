@@ -1223,6 +1223,19 @@
         );
         return;
       }
+      if (action === 'CANCEL_KU_AUTOMATION') {
+        safeSendMessage({ type: 'CANCEL_KU_AUTOMATION' }, (resp) => {
+          window.postMessage(
+            {
+              source: 'MYLIBRARY_EXTENSION',
+              reqId,
+              ...(resp || { ok: true, cancelled: true })
+            },
+            '*'
+          );
+        });
+        return;
+      }
       if (action === 'RETURN_ALL_KU' || action === 'RETURN_AND_CHECKOUT_KU_AUDIO') {
         runLongBackgroundJob(
           {
@@ -1319,6 +1332,1633 @@
     // mount a floating "MyLibrary Device & Download Cleaner" banner that drives the real page!
     if (/amazon\.com\/hz\/mycd\/digital-console/i.test(location.href)) {
       mountMycdDeviceCleanerBanner();
+    }
+
+    // If we are on Amazon Audible Matchmaker (/hz/audible/matchmaker or /gp/audible/matchmaker),
+    // augment every matched audiobook offer with MyLibrary NAS Audiobook, Purchased Audible, and Kindle+ Audio status!
+    if (window.top === window.self && /amazon\.[a-z.]+\/(?:hz|gp)\/audible\/matchmaker/i.test(location.href)) {
+      initAmazonMatchmakerEnhancer();
+    }
+  }
+
+  function initAmazonMatchmakerEnhancer() {
+    if (window.__mylibMatchmakerInitialized) return;
+    window.__mylibMatchmakerInitialized = true;
+
+    const mmItemsByKey = new Map(); // asin -> entry
+    const mmDpCacheKey = 'mylib_mm_dp_probe_v1';
+    let mmDpCache = {};
+    try {
+      mmDpCache = JSON.parse(sessionStorage.getItem(mmDpCacheKey) || '{}') || {};
+    } catch (_) {
+      mmDpCache = {};
+    }
+    const saveMmDpCache = () => {
+      try {
+        sessionStorage.setItem(mmDpCacheKey, JSON.stringify(mmDpCache));
+      } catch (_) {}
+    };
+
+    let activeFilter = 'all'; // 'all' | 'candidates' | 'human_voice' | 'ku_audio' | 'ku_any' | 'on_mylib_need_audio' | 'on_mylib_any' | 'not_on_mylib' | 'have_audio'
+    const mmScopeStorageKey = 'mylibrary_matchmaker_scope_v1';
+    let mylibScopeFilter = 'all'; // 'all' | 'hide_have_audio' | 'hide_on_mylib' | 'only_on_mylib'
+    try {
+      const savedScope = sessionStorage.getItem(mmScopeStorageKey);
+      if (savedScope && ['all', 'hide_have_audio', 'hide_on_mylib', 'only_on_mylib'].includes(savedScope)) {
+        mylibScopeFilter = savedScope;
+      }
+    } catch (_) {}
+
+    let isLoadingAllMore = false;
+    let isDeepProbing = false;
+    let deepProbeAborted = false;
+    let pendingCheckQueue = [];
+    let checkBatchInFlight = false;
+    let isKuBatchRunning = false;
+    let activeCheckingOutAsin = '';
+    const MM_KU_BATCH_STORAGE_KEY = 'mylibrary_ku_batch_state_v1';
+
+    function loadMmKuBatchState() {
+      return new Promise((resolve) => {
+        try {
+          if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            chrome.storage.local.get({ [MM_KU_BATCH_STORAGE_KEY]: null }, (res) => {
+              resolve((res && res[MM_KU_BATCH_STORAGE_KEY]) || null);
+            });
+            return;
+          }
+        } catch (_) {}
+        resolve(null);
+      });
+    }
+
+    function saveMmKuBatchState(st) {
+      return new Promise((resolve) => {
+        try {
+          if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            if (!st) {
+              chrome.storage.local.remove(MM_KU_BATCH_STORAGE_KEY, () => {
+                refreshMmKuContinueButtonUI();
+                resolve();
+              });
+            } else {
+              st.updatedAt = Date.now();
+              chrome.storage.local.set({ [MM_KU_BATCH_STORAGE_KEY]: st }, () => {
+                refreshMmKuContinueButtonUI();
+                resolve();
+              });
+            }
+            return;
+          }
+        } catch (_) {}
+        resolve();
+      });
+    }
+
+    async function refreshMmKuContinueButtonUI() {
+      const wrap = document.getElementById('mylib-mm-ku-in-progress-wrap');
+      const lbl = document.getElementById('mylib-mm-ku-continue-lbl');
+      if (!wrap || !lbl) return;
+      const st = await loadMmKuBatchState();
+      if (!st) {
+        wrap.style.display = 'none';
+        return;
+      }
+      const doneSet = new Set([...(st.borrowedAsins || []), ...(st.skippedAsins || [])]);
+      const remCands = (st.candidates || []).filter((c) => c && c.asin && !doneSet.has(String(c.asin).toUpperCase()));
+      const remGoal = Math.max(0, (st.totalGoal || 19) - (st.borrowedAsins || []).length);
+      if (remGoal <= 0 || remCands.length === 0) {
+        await saveMmKuBatchState(null);
+        wrap.style.display = 'none';
+        return;
+      }
+      const borrowedSoFar = (st.borrowedAsins || []).length;
+      lbl.textContent = `▶ Continue In-Progress (${borrowedSoFar}/${st.totalGoal || 19} done · ${remGoal} left)`;
+      wrap.style.display = 'inline-flex';
+    }
+
+    function injectMatchmakerStyles() {
+      if (document.getElementById('mylib-matchmaker-styles')) return;
+      const st = document.createElement('style');
+      st.id = 'mylib-matchmaker-styles';
+      st.textContent = `
+        #mylib-matchmaker-toolbar {
+          background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+          color: #f8fafc;
+          border: 1px solid rgba(56, 189, 248, 0.45);
+          border-radius: 12px;
+          padding: 12px 16px;
+          margin: 10px auto 16px auto;
+          max-width: 1240px;
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+          font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          font-size: 13px;
+        }
+        .mylib-mm-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 5px 11px;
+          border-radius: 999px;
+          font-size: 12px;
+          font-weight: 700;
+          cursor: pointer;
+          border: 1px solid rgba(148, 163, 184, 0.35);
+          background: rgba(30, 41, 59, 0.85);
+          color: #cbd5e1;
+          transition: all 0.15s ease;
+        }
+        .mylib-mm-pill:hover {
+          border-color: rgba(125, 211, 252, 0.7);
+          color: #fff;
+        }
+        .mylib-mm-pill.active {
+          box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45);
+          color: #fff;
+        }
+        .mylib-mm-action-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 5px 11px;
+          border-radius: 8px;
+          font-size: 12px;
+          font-weight: 700;
+          cursor: pointer;
+          border: 1px solid rgba(56, 189, 248, 0.55);
+          background: rgba(14, 165, 233, 0.22);
+          color: #e0f2fe;
+        }
+        .mylib-mm-action-btn:hover {
+          background: rgba(14, 165, 233, 0.36);
+        }
+        .mylib-mm-action-btn:disabled {
+          opacity: 0.55;
+          cursor: default;
+        }
+        .mylib-mm-card-panel {
+          margin: 8px 0 10px 0;
+          padding: 8px 10px;
+          border-radius: 10px;
+          background: #0f172a;
+          color: #f1f5f9;
+          border: 1.5px solid #334155;
+          font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          font-size: 12px;
+          line-height: 1.4;
+          text-align: left;
+          box-shadow: 0 4px 12px rgba(15, 23, 42, 0.16);
+        }
+        .mylib-mm-card-panel.state-have-audio {
+          border-color: #22c55e;
+          background: linear-gradient(135deg, #052e16 0%, #0f172a 100%);
+        }
+        .mylib-mm-card-panel.state-ku-audio {
+          border-color: #f97316;
+          background: linear-gradient(135deg, #431407 0%, #0f172a 100%);
+        }
+        .mylib-mm-card-panel.state-candidate {
+          border-color: #38bdf8;
+          background: linear-gradient(135deg, #0c4a6e 0%, #0f172a 100%);
+        }
+        .mylib-mm-tag {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding: 2px 8px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 700;
+          text-decoration: none !important;
+          white-space: nowrap;
+        }
+        .mylib-mm-dimmed-buy .mm-buy-button {
+          opacity: 0.5;
+        }
+        .mylib-mm-scope-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding: 3px 9px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 700;
+          cursor: pointer;
+          border: 1px solid rgba(148, 163, 184, 0.32);
+          background: rgba(15, 23, 42, 0.72);
+          color: #cbd5e1;
+          transition: all 0.15s ease;
+        }
+        .mylib-mm-scope-pill:hover {
+          border-color: rgba(125, 211, 252, 0.68);
+          color: #fff;
+        }
+        .mylib-mm-scope-pill.active {
+          background: rgba(56, 189, 248, 0.24);
+          border-color: rgba(56, 189, 248, 0.85);
+          color: #f0f9ff;
+          box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+        }
+        #mylib-mm-ku-tools-drawer {
+          margin-top: 10px;
+          padding: 10px 12px;
+          border-radius: 10px;
+          background: linear-gradient(135deg, rgba(67, 20, 7, 0.55) 0%, rgba(15, 23, 42, 0.92) 100%);
+          border: 1px solid rgba(251, 146, 60, 0.55);
+          display: none;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .mylib-mm-ku-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 6px 11px;
+          border-radius: 8px;
+          font-size: 11.8px;
+          font-weight: 700;
+          cursor: pointer;
+          transition: all 0.15s ease;
+          white-space: nowrap;
+        }
+        .mylib-mm-ku-btn:disabled {
+          opacity: 0.55;
+          cursor: default;
+        }
+      `;
+      (document.head || document.documentElement).appendChild(st);
+    }
+
+    function classifyEntry(entry) {
+      const lib = entry.libResult || {};
+      const aud = lib.audio_status || {};
+      const probe = entry.dpProbe || {};
+
+      const hasNasAudio = Boolean(aud.has_nas_audiobook);
+      const purchasedAudible = Boolean(aud.purchased_on_audible);
+      const inAudiblePlus = Boolean(aud.in_audible_plus);
+      const alreadyHaveAudio = hasNasAudio || purchasedAudible;
+
+      const isKuAudio = Boolean(aud.is_kindle_plus_audio || probe.is_kindle_plus_audio);
+      const isKuAny = Boolean(aud.is_kindle_plus || probe.is_kindle_plus || isKuAudio);
+      const hasNasEbook = Boolean(aud.has_nas_ebook || (lib.in_library && !hasNasAudio));
+      const inMyLibraryAny = Boolean(hasNasAudio || hasNasEbook || lib.in_library);
+      const onMyLibraryNeedAudio = Boolean(hasNasEbook && !alreadyHaveAudio);
+      const notOnMyLibrary = !inMyLibraryAny;
+      const kindleAsin = aud.avail_amazon_asin || probe.kindle_asin || '';
+      const isVirtualVoice = /virtual\s+voice/i.test(entry.narrator || '');
+      const isBuyCandidate = !alreadyHaveAudio && !isKuAudio;
+
+      return {
+        hasNasAudio,
+        purchasedAudible,
+        inAudiblePlus,
+        alreadyHaveAudio,
+        isKuAudio,
+        isKuAny,
+        hasNasEbook,
+        inMyLibraryAny,
+        onMyLibraryNeedAudio,
+        notOnMyLibrary,
+        kindleAsin,
+        isVirtualVoice,
+        isBuyCandidate,
+        aud,
+        probe
+      };
+    }
+
+    function setMmKuStatusLine(html, borderColor) {
+      const el = document.getElementById('mylib-mm-ku-status-line');
+      if (!el) return;
+      if (!html) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+        return;
+      }
+      el.style.display = 'block';
+      el.style.borderColor = borderColor || 'rgba(251, 146, 60, 0.55)';
+      el.innerHTML = html;
+    }
+
+    function refreshMatchmakerAllCardsCheck() {
+      const allEntries = Array.from(mmItemsByKey.values());
+      allEntries.forEach((e) => {
+        if (!pendingCheckQueue.includes(e)) pendingCheckQueue.push(e);
+      });
+      pumpMyLibraryCheckQueue();
+    }
+
+    async function collectEligibleMatchmakerKuCandidates(mode) {
+      const wantAnyKu = (mode === 'ku_any');
+      const eligibleEntries = [];
+      for (const entry of mmItemsByKey.values()) {
+        const c = classifyEntry(entry);
+        if (c.alreadyHaveAudio) continue;
+        if (wantAnyKu ? !c.isKuAny : !c.isKuAudio) continue;
+        eligibleEntries.push(entry);
+      }
+
+      // Ensure each eligible Matchmaker card has its paired Kindle Edition B0... ASIN resolved
+      const out = [];
+      const seenAsins = new Set();
+      for (let i = 0; i < eligibleEntries.length; i++) {
+        const ent = eligibleEntries[i];
+        let c = classifyEntry(ent);
+        if (!c.kindleAsin && (!ent.dpProbe || !ent.dpProbe.checked) && !deepProbeAborted) {
+          setMmKuStatusLine(`⚡ Resolving paired Kindle Edition ASIN (${i + 1}/${eligibleEntries.length}): <strong>${escapeHtml(ent.title.slice(0, 42))}</strong>...`, 'rgba(56,189,248,0.55)');
+          await probeSingleMatchmakerOfferOnAmazon(ent);
+          c = classifyEntry(ent);
+        }
+        const borrowAsin = (c.kindleAsin || (ent.altAsins && ent.altAsins[0]) || ent.asin || '').trim().toUpperCase();
+        if (!borrowAsin || !/^B[0-9A-Z]{9}$/.test(borrowAsin) || seenAsins.has(borrowAsin)) continue;
+        seenAsins.add(borrowAsin);
+        const catId = (ent.libResult && ent.libResult.matched_items && ent.libResult.matched_items[0] && ent.libResult.matched_items[0].id) || '';
+        out.push({
+          asin: borrowAsin,
+          title: ent.title || borrowAsin,
+          author: ent.author || '',
+          has_audiobook: Boolean(c.isKuAudio),
+          catalog_item_id: catId
+        });
+      }
+      return out;
+    }
+
+    async function runMatchmakerKuBatchCheckout({ returnFirst = true, matchmakerOnly = false } = {}, btnEl = null) {
+      if (isKuBatchRunning) return;
+      const existingSt = await loadMmKuBatchState();
+      if (returnFirst && !matchmakerOnly && existingSt && (existingSt.borrowedAsins || []).length > 0 && (existingSt.borrowedAsins || []).length < (existingSt.totalGoal || 19)) {
+        const doneN = existingSt.borrowedAsins.length;
+        const leftN = (existingSt.totalGoal || 19) - doneN;
+        if (!window.confirm(
+          `⚠️ You have an unfinished batch in progress (${doneN}/19 already borrowed — ${leftN} left)!\n\n` +
+          `• Click CANCEL and use the green "▶ Continue In-Progress (${doneN}/19 done · ${leftN} left)" button to KEEP your ${doneN} borrowed book(s) and finish the remaining ${leftN}.\n` +
+          `• Or click OK only if you want to RETURN everything and start a brand-new batch of 19.`
+        )) {
+          refreshMmKuContinueButtonUI();
+          return;
+        }
+      }
+
+      const isAnyKuTab = (activeFilter === 'ku_any');
+      const sourceShelf = isAnyKuTab ? 'avail_ku' : 'avail_ku_audio';
+      const targetDesc = matchmakerOnly
+        ? `free Kindle+ ${isAnyKuTab ? '' : 'Audio '}titles on this Matchmaker page`
+        : `next 19 free Kindle+ ${isAnyKuTab ? '' : 'Audio '}titles (prioritizing this Matchmaker page first, then MyLibrary's Kindle+ ${isAnyKuTab ? 'Available' : 'Audio Available'} shelf)`;
+      const step2Txt = returnFirst
+        ? '2. Return ALL currently active Kindle+ borrows & Audible+ loans\n'
+        : '2. KEEP your currently borrowed Kindle+ books (no returns)\n';
+
+      if (!window.confirm(
+        'This will:\n' +
+        '1. Sync newly added NAS audiobooks (U:\\Media\\Audiobooks) & clear downloaded titles\n' +
+        step2Txt +
+        `3. Borrow ${matchmakerOnly ? 'all eligible' : 'up to 19'} ${targetDesc} (strictly $0.00 free KU borrows only — never buys anything)\n\n` +
+        'Proceed?'
+      )) {
+        return;
+      }
+
+      isKuBatchRunning = true;
+      if (btnEl) btnEl.disabled = true;
+      try {
+        setMmKuStatusLine('🔄 Step 1/3: Syncing NAS Audiobooks (<code>U:\\Media\\Audiobooks</code>) &amp; clearing newly downloaded titles...', 'rgba(56,189,248,0.55)');
+        await new Promise((resolve) => safeSendMessage({ type: 'RECONCILE_KU_AND_NAS_AUDIO' }, resolve));
+
+        setMmKuStatusLine(`🔍 Step 2/3: Collecting ${escapeHtml(targetDesc)}...`, 'rgba(251,146,60,0.55)');
+        const mmCandidates = await collectEligibleMatchmakerKuCandidates(isAnyKuTab ? 'ku_any' : 'ku_audio');
+        const combined = [...mmCandidates];
+        const seenAsins = new Set(combined.map((x) => x.asin));
+
+        if (!matchmakerOnly) {
+          const preferIds = mmCandidates.map((x) => x.catalog_item_id).filter(Boolean);
+          const nextResp = await new Promise((resolve) => {
+            safeSendMessage({
+              type: 'FETCH_NEXT_KU_AUDIO_CANDIDATES',
+              limit: 40,
+              source: sourceShelf,
+              preferIds
+            }, resolve);
+          });
+          const extra = (nextResp && Array.isArray(nextResp.items)) ? nextResp.items : [];
+          for (const item of extra) {
+            const a = String(item.asin || '').trim().toUpperCase();
+            if (!a || seenAsins.has(a)) continue;
+            seenAsins.add(a);
+            combined.push({
+              asin: a,
+              title: item.title || a,
+              author: item.author || '',
+              has_audiobook: Boolean(item.has_audiobook)
+            });
+          }
+        }
+
+        if (!combined.length) {
+          await saveMmKuBatchState(null);
+          setMmKuStatusLine('✅ No remaining eligible free Kindle+ Audio titles left to borrow!', 'rgba(74,222,128,0.65)');
+          return;
+        }
+
+        const goalCount = matchmakerOnly ? Math.min(19, combined.length) : 19;
+        await saveMmKuBatchState({
+          shelf: `matchmaker_${sourceShelf}`,
+          totalGoal: goalCount,
+          returnsDone: !Boolean(returnFirst),
+          borrowedAsins: [],
+          skippedAsins: [],
+          candidates: combined.map((c) => ({
+            asin: String(c.asin || '').toUpperCase(),
+            title: c.title || '',
+            author: c.author || ''
+          }))
+        });
+
+        const actionVerb = returnFirst ? 'Returning active KU borrows, then checking out' : 'Keeping current borrows &amp; checking out';
+        setMmKuStatusLine(
+          `⏳ Step 3/3: ${actionVerb} up to <strong>${goalCount}</strong> free <code>$0.00</code> Kindle+ title(s) (${mmCandidates.length} from Matchmaker${!matchmakerOnly ? ` + ${Math.max(0, combined.length - mmCandidates.length)} from MyLibrary shelf` : ''})... ` +
+          `<span style="color:#94a3b8;">(If Amazon shows an "I am human" check, clear it in the opened tab to auto-resume.)</span>`,
+          'rgba(251,146,60,0.65)'
+        );
+
+        const extResp = await new Promise((resolve) => {
+          safeSendMessage({
+            type: 'RETURN_AND_CHECKOUT_KU_AUDIO',
+            returnFirst: Boolean(returnFirst),
+            targetCount: goalCount,
+            items: combined
+          }, resolve);
+        });
+
+        const latest = (await loadMmKuBatchState()) || { totalGoal: goalCount, borrowedAsins: [], skippedAsins: [], candidates: combined };
+        if (extResp) {
+          if (extResp.returnedCount > 0 || Boolean(returnFirst)) latest.returnsDone = true;
+          if (Array.isArray(extResp.borrowedItems)) {
+            extResp.borrowedItems.forEach((b) => {
+              const a = String((b && b.asin) || '').toUpperCase();
+              if (a && !latest.borrowedAsins.includes(a)) latest.borrowedAsins.push(a);
+            });
+          }
+          if (Array.isArray(extResp.skippedItems)) {
+            extResp.skippedItems.forEach((s) => {
+              const a = String((s && s.asin) || '').toUpperCase();
+              if (a && !latest.skippedAsins.includes(a)) latest.skippedAsins.push(a);
+            });
+          }
+        }
+
+        const totalDoneNow = (latest.borrowedAsins || []).length;
+        const stillLeft = Math.max(0, (latest.totalGoal || goalCount) - totalDoneNow);
+
+        if (!extResp || !extResp.ok) {
+          await saveMmKuBatchState(latest);
+          setMmKuStatusLine(
+            `⚠️ Paused (${totalDoneNow}/${latest.totalGoal || goalCount} borrowed — ${stillLeft} left): ${escapeHtml((extResp && extResp.error) || 'Stopped')}. Click <strong>▶ Continue In-Progress</strong> anytime to finish!`,
+            'rgba(251,191,36,0.65)'
+          );
+          return;
+        }
+
+        if (stillLeft > 0 && extResp.stoppedReason && !extResp.hitBorrowLimit) {
+          await saveMmKuBatchState(latest);
+          setMmKuStatusLine(
+            `⏸ Paused at <strong>${totalDoneNow}/${latest.totalGoal || goalCount}</strong> borrowed (${escapeHtml(extResp.stoppedReason)}). Click <strong>▶ Continue In-Progress</strong> to finish the rest!`,
+            'rgba(251,191,36,0.65)'
+          );
+          return;
+        }
+
+        await saveMmKuBatchState(null);
+        const retSummary = returnFirst ? `Returned <strong>${extResp.returnedCount || 0}</strong> previous borrow(s) &amp; ` : '';
+        const stopExtra = extResp.stoppedReason ? ` <span style="color:#fcd34d;">(${escapeHtml(extResp.stoppedReason)})</span>` : '';
+        setMmKuStatusLine(
+          `✅ ${retSummary}Borrowed <strong>${extResp.borrowedCount || totalDoneNow}</strong> free Kindle+ audiobook title(s)!${stopExtra} Use the <strong>📋 Just Borrowed List</strong> below to Copy &amp; select them in Epubor Audible.`,
+          'rgba(74,222,128,0.65)'
+        );
+        await loadAndRenderMmJustBorrowedPanel(true);
+        refreshMatchmakerAllCardsCheck();
+      } catch (err) {
+        setMmKuStatusLine(`❌ Checkout error: ${escapeHtml(err && err.message ? err.message : String(err))}`, 'rgba(248,113,113,0.65)');
+      } finally {
+        isKuBatchRunning = false;
+        if (btnEl) btnEl.disabled = false;
+        refreshMmKuContinueButtonUI();
+      }
+    }
+
+    async function continueMatchmakerKuBatch(btnEl) {
+      if (isKuBatchRunning) return;
+      const st = await loadMmKuBatchState();
+      if (!st) {
+        refreshMmKuContinueButtonUI();
+        return;
+      }
+      const doneSet = new Set([...(st.borrowedAsins || []), ...(st.skippedAsins || [])]);
+      const remCandidates = (st.candidates || []).filter((c) => c && c.asin && !doneSet.has(String(c.asin).toUpperCase()));
+      const remTarget = Math.max(0, (st.totalGoal || 19) - (st.borrowedAsins || []).length);
+      if (remTarget <= 0 || !remCandidates.length) {
+        await saveMmKuBatchState(null);
+        return;
+      }
+      const doReturnFirst = !Boolean(st.returnsDone) && (st.borrowedAsins || []).length === 0;
+      isKuBatchRunning = true;
+      if (btnEl) btnEl.disabled = true;
+      try {
+        setMmKuStatusLine(
+          `▶ Continuing batch (${(st.borrowedAsins || []).length}/${st.totalGoal || 19} already borrowed — checking out remaining <strong>${remTarget}</strong> without returning your new borrows)...`,
+          'rgba(52,211,153,0.65)'
+        );
+        const extResp = await new Promise((resolve) => {
+          safeSendMessage({
+            type: 'RETURN_AND_CHECKOUT_KU_AUDIO',
+            returnFirst: doReturnFirst,
+            targetCount: remTarget,
+            items: remCandidates
+          }, resolve);
+        });
+        const latest = (await loadMmKuBatchState()) || st;
+        if (extResp) {
+          if (doReturnFirst || extResp.returnedCount > 0) latest.returnsDone = true;
+          if (Array.isArray(extResp.borrowedItems)) {
+            extResp.borrowedItems.forEach((b) => {
+              const a = String((b && b.asin) || '').toUpperCase();
+              if (a && !latest.borrowedAsins.includes(a)) latest.borrowedAsins.push(a);
+            });
+          }
+          if (Array.isArray(extResp.skippedItems)) {
+            extResp.skippedItems.forEach((s) => {
+              const a = String((s && s.asin) || '').toUpperCase();
+              if (a && !latest.skippedAsins.includes(a)) latest.skippedAsins.push(a);
+            });
+          }
+        }
+        const totalDoneNow = (latest.borrowedAsins || []).length;
+        const stillLeft = Math.max(0, (latest.totalGoal || 19) - totalDoneNow);
+        if (!extResp || !extResp.ok || (stillLeft > 0 && extResp.stoppedReason && !extResp.hitBorrowLimit)) {
+          await saveMmKuBatchState(latest);
+          setMmKuStatusLine(
+            `⏸ Paused at <strong>${totalDoneNow}/${latest.totalGoal || 19}</strong> borrowed (${escapeHtml((extResp && (extResp.stoppedReason || extResp.error)) || 'Stopped')}). Click <strong>▶ Continue In-Progress</strong> anytime to finish!`,
+            'rgba(251,191,36,0.65)'
+          );
+          return;
+        }
+        await saveMmKuBatchState(null);
+        setMmKuStatusLine(
+          `✅ Batch complete! Total borrowed in this batch: <strong>${totalDoneNow}</strong>. Use the <strong>📋 Just Borrowed List</strong> below to Copy &amp; select them in Epubor Audible!`,
+          'rgba(74,222,128,0.65)'
+        );
+        await loadAndRenderMmJustBorrowedPanel(true);
+        refreshMatchmakerAllCardsCheck();
+      } finally {
+        isKuBatchRunning = false;
+        if (btnEl) btnEl.disabled = false;
+        refreshMmKuContinueButtonUI();
+      }
+    }
+
+    async function loadAndRenderMmJustBorrowedPanel(autoOpen = false) {
+      return new Promise((resolve) => {
+        safeSendMessage({ type: 'FETCH_CURRENT_KU_BORROWED' }, (resp) => {
+          const items = (resp && Array.isArray(resp.current_items)) ? resp.current_items : [];
+          const cntEls = [
+            document.getElementById('mm-cnt-just-borrowed-top'),
+            document.getElementById('mm-cnt-just-borrowed-drawer')
+          ];
+          cntEls.forEach((el) => {
+            if (el) el.textContent = String(items.length);
+          });
+          const panel = document.getElementById('mylib-mm-just-borrowed-panel');
+          const listWrap = document.getElementById('mylib-mm-just-borrowed-rows');
+          if (!panel || !listWrap) {
+            resolve(items);
+            return;
+          }
+          if (autoOpen) {
+            panel.style.display = 'block';
+          }
+          if (!items.length) {
+            listWrap.innerHTML = `<div style="color:#94a3b8; font-size:11.5px;">No active Kindle+ borrows recorded right now. Click <strong>🎧 Return All &amp; Get Next 19</strong> (or <strong>↻ Sync KU Updates</strong>) to populate this list.</div>`;
+            resolve(items);
+            return;
+          }
+          chrome.storage.local.get({ mylibrary_epubor_checked_asins: {} }, (stRes) => {
+            const chkMap = (stRes && stRes.mylibrary_epubor_checked_asins) || {};
+            listWrap.innerHTML = items.map((it, idx) => {
+              const asin = String(it.asin || '').trim().toUpperCase();
+              const fullTitle = String(it.title || asin);
+              const shortCopy = fullTitle.split(':')[0].split('(')[0].trim() || fullTitle;
+              const isOnNas = Boolean(it.in_mylibrary_audiobook);
+              const isChecked = Boolean(chkMap[asin]);
+              return (
+                `<div style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 8px; border-radius:7px; background:rgba(15,23,42,0.88); border:1px solid ${isOnNas ? 'rgba(34,197,94,0.5)' : 'rgba(148,163,184,0.28)'};">` +
+                  `<label style="display:flex; align-items:center; gap:6px; min-width:0; flex:1; cursor:pointer;">` +
+                    `<input type="checkbox" class="mylib-mm-epubor-chk" data-asin="${escapeHtml(asin)}" ${isChecked ? 'checked' : ''} style="accent-color:#34d399; cursor:pointer;">` +
+                    `<span style="color:#94a3b8; font-weight:700; font-size:11px; flex-shrink:0;">#${idx + 1}</span>` +
+                    `<span style="font-weight:700; font-size:11.8px; color:${isOnNas ? '#86efac' : '#f8fafc'}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(fullTitle + (it.author ? ' — ' + it.author : '') + ' (' + asin + ')')}">${escapeHtml(fullTitle)}</span>` +
+                  `</label>` +
+                  `<div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">` +
+                    (isOnNas ? `<span style="font-size:10.5px; font-weight:700; color:#4ade80; padding:1px 6px; border-radius:999px; background:rgba(22,163,74,0.22); border:1px solid rgba(74,222,128,0.45);">✓ On NAS</span>` : '') +
+                    `<button type="button" class="mylib-mm-epubor-copy-btn" data-copy="${escapeHtml(shortCopy)}" title="Copy '${escapeHtml(shortCopy)}' to paste into Epubor Audible's Search book box" style="padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700; cursor:pointer; background:rgba(56,189,248,0.2); border:1px solid rgba(56,189,248,0.55); color:#bae6fd;">Copy</button>` +
+                  `</div>` +
+                `</div>`
+              );
+            }).join('');
+
+            listWrap.querySelectorAll('.mylib-mm-epubor-chk').forEach((cb) => {
+              cb.addEventListener('change', () => {
+                const a = cb.getAttribute('data-asin') || '';
+                chrome.storage.local.get({ mylibrary_epubor_checked_asins: {} }, (cur) => {
+                  const nextMap = Object.assign({}, (cur && cur.mylibrary_epubor_checked_asins) || {});
+                  if (cb.checked) nextMap[a] = true;
+                  else delete nextMap[a];
+                  chrome.storage.local.set({ mylibrary_epubor_checked_asins: nextMap });
+                });
+              });
+            });
+            listWrap.querySelectorAll('.mylib-mm-epubor-copy-btn').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                const txt = btn.getAttribute('data-copy') || '';
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  navigator.clipboard.writeText(txt);
+                }
+                const prev = btn.textContent;
+                btn.textContent = '✓ Copied';
+                setTimeout(() => { btn.textContent = prev; }, 1200);
+              });
+            });
+            resolve(items);
+          });
+        });
+      });
+    }
+
+    function ensureMatchmakerToolbar() {
+      if (document.getElementById('mylib-matchmaker-toolbar')) return;
+      injectMatchmakerStyles();
+      const anchor =
+        document.querySelector('.mm-gallary-main') ||
+        document.querySelector('.adbl-mm-gallery-core') ||
+        document.getElementById('a-page');
+      if (!anchor || !anchor.parentElement) return;
+
+      const bar = document.createElement('div');
+      bar.id = 'mylib-matchmaker-toolbar';
+      bar.innerHTML = `
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:9px;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span style="font-size:14px; font-weight:800; color:#38bdf8;">🎧 MyLibrary Audible Matchmaker Assistant</span>
+            <span id="mylib-mm-probe-status" style="font-size:11.5px; color:#94a3b8;">Scanning Matchmaker offers...</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+            <button type="button" id="mylib-mm-btn-just-borrowed-top" class="mylib-mm-action-btn" style="border-color:rgba(52,211,153,0.68); background:rgba(16,185,129,0.22); color:#a7f3d0;" title="Show/hide the numbered checklist of titles currently borrowed on Kindle+ with 1-click Copy buttons for finding them in Epubor Audible">
+              📋 Just Borrowed List (<span id="mm-cnt-just-borrowed-top">0</span>)
+            </button>
+            <button type="button" id="mylib-mm-btn-load-all" class="mylib-mm-action-btn" title="Automatically click 'Load More...' until all of your Matchmaker offers are loaded and checked against MyLibrary">
+              ⏬ Load All Offers
+            </button>
+            <button type="button" id="mylib-mm-btn-probe-ku" class="mylib-mm-action-btn" style="border-color:rgba(251,146,60,0.6); background:rgba(234,88,12,0.22); color:#fed7aa;" title="Check paired Amazon Kindle pages for unchecked offers to detect free Kindle+ &amp; Kindle+ w/ Audio">
+              ⚡ Verify Live Kindle+ Status
+            </button>
+            <button type="button" id="mylib-mm-btn-export-csv" class="mylib-mm-action-btn" style="border-color:rgba(148,163,184,0.45); background:rgba(51,65,85,0.55); color:#e2e8f0;" title="Export scanned Matchmaker offers &amp; MyLibrary status to CSV">
+              📄 Export CSV
+            </button>
+          </div>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:7px;">
+          <button type="button" class="mylib-mm-pill active" data-mm-filter="all" title="Show all Matchmaker offers (respecting the MyLibrary Filter on the right)">
+            All (<span id="mm-cnt-all">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="candidates" style="border-color:rgba(56,189,248,0.55); color:#bae6fd;" title="Offers you do NOT already own on NAS/Audible and that are NOT free in Kindle+ w/ Audio">
+            🛒 Worth Considering (<span id="mm-cnt-candidates">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="human_voice" style="border-color:rgba(52,211,153,0.5); color:#a7f3d0;" title="Worth Considering offers narrated by a human narrator (excludes Virtual Voice)">
+            🎙️ Human Narrator (<span id="mm-cnt-human">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="ku_audio" style="border-color:rgba(249,115,22,0.65); color:#fdba74;" title="Available FREE ($0.00) with Kindle+ Read &amp; Listen — click to filter &amp; open the Get Next 19 / KU Audio batch checkout tools!">
+            ⚡🎧 Free in Kindle+ Audio (<span id="mm-cnt-ku-audio">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="ku_any" style="border-color:rgba(45,212,191,0.55); color:#5eead4;" title="In Kindle+ (ebook free; click to filter &amp; open Kindle+ batch tools)">
+            ⚡ In Kindle+ (<span id="mm-cnt-ku-any">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="on_mylib_need_audio" style="border-color:rgba(56,189,248,0.55); color:#7dd3fc;" title="Books whose EPUB/PDF ebook is ALREADY on MyLibrary NAS, and you still need the Audiobook">
+            📖 On MyLibrary · Need Audio (<span id="mm-cnt-mylib-need-audio">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="on_mylib_any" style="border-color:rgba(167,139,250,0.55); color:#ddd6fe;" title="Offers already on MyLibrary NAS (either Ebook or Audiobook)">
+            📚 Already on MyLibrary (<span id="mm-cnt-on-mylib">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="not_on_mylib" style="border-color:rgba(148,163,184,0.45); color:#cbd5e1;" title="Cloud-only Kindle books NOT yet saved on your MyLibrary NAS (neither Ebook nor Audiobook)">
+            ☁️ Not on MyLibrary (<span id="mm-cnt-not-mylib">0</span>)
+          </button>
+          <button type="button" class="mylib-mm-pill" data-mm-filter="have_audio" style="border-color:rgba(34,197,94,0.55); color:#86efac;" title="Books where you ALREADY have the Audiobook on your NAS or Purchased on Audible — skip buying!">
+            ✅ Already Have Audiobook (<span id="mm-cnt-have-audio">0</span>)
+          </button>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; padding-top:8px; border-top:1px solid rgba(148,163,184,0.18);">
+          <span style="font-size:11.5px; font-weight:700; color:#94a3b8; margin-right:2px;">MyLibrary Filter:</span>
+          <button type="button" class="mylib-mm-scope-pill" data-mm-scope="all" title="Show all items in the selected category above">
+            Show All
+          </button>
+          <button type="button" class="mylib-mm-scope-pill" data-mm-scope="hide_have_audio" title="Hide books where you ALREADY have the Audiobook in MyLibrary NAS or Purchased on Audible">
+            🚫 Hide Already Have Audio (<span id="mm-scope-cnt-hide-audio">0</span> hidden)
+          </button>
+          <button type="button" class="mylib-mm-scope-pill" data-mm-scope="hide_on_mylib" title="Hide ALL books already on MyLibrary NAS (whether Ebook or Audiobook)">
+            🚫 Hide Already on MyLibrary (<span id="mm-scope-cnt-hide-mylib">0</span> hidden)
+          </button>
+          <button type="button" class="mylib-mm-scope-pill" data-mm-scope="only_on_mylib" title="Show ONLY books that are already on your MyLibrary NAS">
+            📚 Only Already on MyLibrary (<span id="mm-scope-cnt-only-mylib">0</span>)
+          </button>
+        </div>
+
+        <div id="mylib-mm-ku-tools-drawer">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span style="font-size:12.5px; font-weight:800; color:#fb923c;">⚡🎧 Kindle+ Audio Batch Tools</span>
+              <span id="mylib-mm-ku-eligible-pill" style="font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px; background:rgba(15,23,42,0.8); border:1px solid rgba(251,146,60,0.55); color:#fdba74;">
+                0 eligible on Matchmaker
+              </span>
+              <button type="button" id="mylib-mm-ku-guide-btn" style="padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; cursor:pointer; background:rgba(56,189,248,0.16); border:1px solid rgba(56,189,248,0.48); color:#7dd3fc;" title="Show or hide quick cheat-sheet explaining each Kindle+ button">
+                ? Button Guide
+              </button>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+              <span id="mylib-mm-ku-in-progress-wrap" style="display:none; align-items:center; gap:4px;">
+                <button type="button" id="mylib-mm-btn-ku-continue" class="mylib-mm-ku-btn" style="background:linear-gradient(135deg, rgba(16,185,129,0.42), rgba(5,150,105,0.36)); border:1px solid rgba(52,211,153,0.92); color:#ecfdf5;" title="Continue your interrupted 19-book Kindle+ checkout right where it stopped (keeps already-borrowed books and checks out only the remaining slots)">
+                  <span id="mylib-mm-ku-continue-lbl">▶ Continue In-Progress</span>
+                </button>
+                <button type="button" id="mylib-mm-btn-ku-clear-prog" class="mylib-mm-ku-btn" style="padding:6px 8px; background:rgba(148,163,184,0.18); border:1px solid rgba(148,163,184,0.45); color:#cbd5e1;" title="Discard saved partial-batch progress without returning or borrowing anything">
+                  &times;
+                </button>
+              </span>
+              <button type="button" id="mylib-mm-btn-ku-next-19" class="mylib-mm-ku-btn" style="background:linear-gradient(135deg, rgba(234,88,12,0.42), rgba(168,85,247,0.36)); border:1px solid rgba(251,146,60,0.88); color:#fff7ed;" title="1) Syncs U:\\Media\\Audiobooks, 2) returns ALL active Kindle+ borrows &amp; Audible+ loans, and 3) checks out the next 19 free $0.00 Kindle+ Audio books (starting with eligible Free in Kindle+ Audio titles on this Matchmaker page, then filling from MyLibrary's Kindle+ Audio Available shelf)">
+                🎧 Return All &amp; Get Next 19
+              </button>
+              <button type="button" id="mylib-mm-btn-ku-page-only" class="mylib-mm-ku-btn" style="background:rgba(249,115,22,0.24); border:1px solid rgba(251,146,60,0.68); color:#fed7aa;" title="Borrow ONLY the eligible $0.00 Free in Kindle+ Audio titles shown on this Matchmaker page (keeps your existing KU borrows)">
+                ⚡ Borrow Matchmaker Free Only (<span id="mm-cnt-ku-borrow-page">0</span>)
+              </button>
+              <button type="button" id="mylib-mm-btn-ku-topup-19" class="mylib-mm-ku-btn" style="background:rgba(16,185,129,0.22); border:1px solid rgba(52,211,153,0.68); color:#a7f3d0;" title="Keep your currently borrowed Kindle+ books (no returns) and borrow additional free $0.00 KU Audio books up to Amazon's 20-book limit">
+                ➕ Top Up Next 19 (Keep Current)
+              </button>
+              <button type="button" id="mylib-mm-btn-just-borrowed-drawer" class="mylib-mm-ku-btn" style="background:rgba(16,185,129,0.24); border:1px solid rgba(52,211,153,0.72); color:#a7f3d0;" title="Show/hide the numbered checklist of titles currently borrowed on Kindle+ with 1-click Copy buttons for finding &amp; selecting them in Epubor Audible">
+                📋 Just Borrowed (<span id="mm-cnt-just-borrowed-drawer">0</span>)
+              </button>
+              <button type="button" id="mylib-mm-btn-ku-clear-dl" class="mylib-mm-ku-btn" style="background:rgba(74,222,128,0.18); border:1px solid rgba(74,222,128,0.58); color:#86efac;" title="Scan U:\\Media\\Audiobooks on NAS for newly converted audiobooks, auto-fix -Author folder names &amp; .asin markers, and refresh all Matchmaker card badges">
+                🧹 Clear Off Downloaded / Re-Match
+              </button>
+              <button type="button" id="mylib-mm-btn-ku-return-all" class="mylib-mm-ku-btn" style="background:rgba(244,63,94,0.18); border:1px solid rgba(244,63,94,0.58); color:#fda4af;" title="Return ALL currently active Kindle+ borrows on Amazon KU Central and remove active Audible+ loans without borrowing anything new">
+                ↩ Return All Active KU
+              </button>
+              <button type="button" id="mylib-mm-btn-ku-sync" class="mylib-mm-ku-btn" style="background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.55); color:#bae6fd;" title="Sync newly borrowed/returned Kindle+ titles from Amazon KU Central into MyLibrary">
+                ↻ Sync KU Updates
+              </button>
+            </div>
+          </div>
+          <div id="mylib-mm-ku-quick-guide" style="display:none; font-size:11.5px; line-height:1.45; padding:8px 10px; border-radius:8px; background:rgba(2,6,23,0.85); border:1px solid rgba(56,189,248,0.38); color:#cbd5e1;">
+            <div><strong style="color:#fed7aa;">🎧 Return All &amp; Get Next 19:</strong> Syncs <code>U:\Media\Audiobooks</code>, returns finished KU &amp; Audible+ loans, and borrows 19 free <code>$0.00</code> KU audiobooks (starting with Matchmaker's free KU Audio offers, then filling from MyLibrary's <em>Kindle+ Audio Available</em> shelf).</div>
+            <div><strong style="color:#fed7aa;">⚡ Borrow Matchmaker Free Only:</strong> Borrows just the free <code>$0.00</code> KU Audio books on this Matchmaker page without returning your current KU books.</div>
+            <div><strong style="color:#a7f3d0;">➕ Top Up Next 19 (Keep Current):</strong> Fills remaining open KU slots up to Amazon's 20-book limit without returning current borrows.</div>
+            <div><strong style="color:#6ee7b7;">▶ Continue In-Progress:</strong> Appears automatically if a batch paused mid-run — finishes remaining slots without returning new borrows.</div>
+            <div><strong style="color:#86efac;">🧹 Clear Off Downloaded / Re-Match:</strong> Click right after copying converted audiobooks into <code>U:\Media\Audiobooks</code> to mark them owned here and in MyLibrary.</div>
+          </div>
+          <div id="mylib-mm-ku-status-line" style="display:none; font-size:12px; padding:6px 10px; border-radius:8px; background:rgba(2,6,23,0.78); border:1px solid rgba(251,146,60,0.5); color:#f1f5f9;"></div>
+        </div>
+
+        <div id="mylib-mm-just-borrowed-panel" style="display:none; margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(2,6,23,0.92); border:1px solid rgba(52,211,153,0.55); color:#f1f5f9;">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <strong style="font-size:12.5px; color:#6ee7b7;">📋 Just Borrowed / Active KU Loans for Epubor Audible</strong>
+              <span style="font-size:11.3px; color:#94a3b8;">Click <strong>Copy</strong> on each row &amp; paste (<code>Ctrl+V</code>) into Epubor Audible's <em>Search book</em> box — tick the checkbox as you queue them!</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <button type="button" id="mylib-mm-just-borrowed-refresh" style="padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700; cursor:pointer; background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.5); color:#bae6fd;">↻ Refresh List</button>
+              <button type="button" id="mylib-mm-just-borrowed-close" style="background:none; border:none; color:#94a3b8; cursor:pointer; font-size:16px; line-height:1;" title="Close list">&times;</button>
+            </div>
+          </div>
+          <div id="mylib-mm-just-borrowed-rows" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(330px, 1fr)); gap:5px; max-height:260px; overflow-y:auto; padding-right:4px;"></div>
+        </div>
+      `;
+      anchor.parentElement.insertBefore(bar, anchor);
+
+      const syncDrawerVisibility = () => {
+        const drawer = document.getElementById('mylib-mm-ku-tools-drawer');
+        if (drawer) {
+          drawer.style.display = (activeFilter === 'ku_audio' || activeFilter === 'ku_any') ? 'flex' : 'none';
+        }
+        refreshMmKuContinueButtonUI();
+      };
+
+      const syncScopeButtonsUI = () => {
+        bar.querySelectorAll('.mylib-mm-scope-pill').forEach((sp) => {
+          sp.classList.toggle('active', sp.getAttribute('data-mm-scope') === mylibScopeFilter);
+        });
+      };
+      syncScopeButtonsUI();
+
+      bar.querySelectorAll('.mylib-mm-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeFilter = btn.getAttribute('data-mm-filter') || 'all';
+          bar.querySelectorAll('.mylib-mm-pill').forEach((p) => p.classList.toggle('active', p === btn));
+          syncDrawerVisibility();
+          applyMatchmakerFilter();
+        });
+      });
+
+      bar.querySelectorAll('.mylib-mm-scope-pill').forEach((sp) => {
+        sp.addEventListener('click', () => {
+          mylibScopeFilter = sp.getAttribute('data-mm-scope') || 'all';
+          try { sessionStorage.setItem(mmScopeStorageKey, mylibScopeFilter); } catch (_) {}
+          syncScopeButtonsUI();
+          applyMatchmakerFilter();
+        });
+      });
+
+      const guideBtn = document.getElementById('mylib-mm-ku-guide-btn');
+      if (guideBtn) {
+        guideBtn.addEventListener('click', () => {
+          const g = document.getElementById('mylib-mm-ku-quick-guide');
+          if (g) g.style.display = (g.style.display === 'none' ? 'block' : 'none');
+        });
+      }
+      const next19Btn = document.getElementById('mylib-mm-btn-ku-next-19');
+      if (next19Btn) {
+        next19Btn.addEventListener('click', () => runMatchmakerKuBatchCheckout({ returnFirst: true, matchmakerOnly: false }, next19Btn));
+      }
+      const pageOnlyBtn = document.getElementById('mylib-mm-btn-ku-page-only');
+      if (pageOnlyBtn) {
+        pageOnlyBtn.addEventListener('click', () => runMatchmakerKuBatchCheckout({ returnFirst: false, matchmakerOnly: true }, pageOnlyBtn));
+      }
+      const topupBtn = document.getElementById('mylib-mm-btn-ku-topup-19');
+      if (topupBtn) {
+        topupBtn.addEventListener('click', () => runMatchmakerKuBatchCheckout({ returnFirst: false, matchmakerOnly: false }, topupBtn));
+      }
+      const contBtn = document.getElementById('mylib-mm-btn-ku-continue');
+      if (contBtn) {
+        contBtn.addEventListener('click', () => continueMatchmakerKuBatch(contBtn));
+      }
+      const clrProgBtn = document.getElementById('mylib-mm-btn-ku-clear-prog');
+      if (clrProgBtn) {
+        clrProgBtn.addEventListener('click', () => saveMmKuBatchState(null));
+      }
+      const toggleJustBorrowedPanel = () => {
+        const p = document.getElementById('mylib-mm-just-borrowed-panel');
+        if (!p) return;
+        const willShow = (p.style.display === 'none' || !p.style.display);
+        p.style.display = willShow ? 'block' : 'none';
+        if (willShow) loadAndRenderMmJustBorrowedPanel(false);
+      };
+      const jbTopBtn = document.getElementById('mylib-mm-btn-just-borrowed-top');
+      if (jbTopBtn) jbTopBtn.addEventListener('click', toggleJustBorrowedPanel);
+      const jbDrwBtn = document.getElementById('mylib-mm-btn-just-borrowed-drawer');
+      if (jbDrwBtn) jbDrwBtn.addEventListener('click', toggleJustBorrowedPanel);
+      const jbRefBtn = document.getElementById('mylib-mm-just-borrowed-refresh');
+      if (jbRefBtn) jbRefBtn.addEventListener('click', () => loadAndRenderMmJustBorrowedPanel(true));
+      const jbClsBtn = document.getElementById('mylib-mm-just-borrowed-close');
+      if (jbClsBtn) {
+        jbClsBtn.addEventListener('click', () => {
+          const p = document.getElementById('mylib-mm-just-borrowed-panel');
+          if (p) p.style.display = 'none';
+        });
+      }
+      loadAndRenderMmJustBorrowedPanel(false);
+
+      const clrDlBtn = document.getElementById('mylib-mm-btn-ku-clear-dl');
+      if (clrDlBtn) {
+        clrDlBtn.addEventListener('click', () => {
+          clrDlBtn.disabled = true;
+          setMmKuStatusLine('🧹 Scanning <code>U:\\Media\\Audiobooks</code> on NAS, auto-fixing folder names &amp; <code>.asin</code> markers, and refreshing Matchmaker cards...', 'rgba(74,222,128,0.55)');
+          safeSendMessage({ type: 'RECONCILE_KU_AND_NAS_AUDIO' }, (resp) => {
+            clrDlBtn.disabled = false;
+            if (resp && resp.ok) {
+              setMmKuStatusLine('✅ NAS Audiobooks synced &amp; re-linked! Updating Matchmaker badges &amp; Just Borrowed list...', 'rgba(74,222,128,0.65)');
+              loadAndRenderMmJustBorrowedPanel(false);
+              refreshMatchmakerAllCardsCheck();
+            } else {
+              setMmKuStatusLine(`⚠️ Could not reconcile NAS Audiobooks: ${escapeHtml((resp && resp.error) || 'Error')}`, 'rgba(251,191,36,0.65)');
+            }
+          });
+        });
+      }
+      const retAllBtn = document.getElementById('mylib-mm-btn-ku-return-all');
+      if (retAllBtn) {
+        retAllBtn.addEventListener('click', () => {
+          if (!window.confirm('Return ALL currently active Kindle+ borrows on Amazon KU Central and remove active Audible+ loans?')) return;
+          retAllBtn.disabled = true;
+          setMmKuStatusLine('↩ Opening Amazon Kindle+ Central &amp; returning all active borrows...', 'rgba(244,63,94,0.55)');
+          safeSendMessage({ type: 'RETURN_ALL_KU' }, (resp) => {
+            retAllBtn.disabled = false;
+            if (resp && resp.ok) {
+              setMmKuStatusLine(`✅ Returned <strong>${resp.returnedCount || 0}</strong> active Kindle+ / Audible+ loan(s).${resp.stoppedReason ? ' ' + escapeHtml(resp.stoppedReason) : ''}`, 'rgba(74,222,128,0.65)');
+            } else {
+              setMmKuStatusLine(`⚠️ Return failed: ${escapeHtml((resp && resp.error) || 'Error')}`, 'rgba(251,191,36,0.65)');
+            }
+          });
+        });
+      }
+      const syncKuBtn = document.getElementById('mylib-mm-btn-ku-sync');
+      if (syncKuBtn) {
+        syncKuBtn.addEventListener('click', () => {
+          syncKuBtn.disabled = true;
+          setMmKuStatusLine('↻ Sweeping latest Kindle+ Central borrows into MyLibrary...', 'rgba(56,189,248,0.55)');
+          safeSendMessage({ type: 'SYNC_KU_HISTORY', incremental: true }, (resp) => {
+            syncKuBtn.disabled = false;
+            if (resp && resp.ok) {
+              setMmKuStatusLine(`✅ Synced <strong>${resp.fetchedCount || 0}</strong> recent Kindle+ item(s) into MyLibrary! Refreshing badges...`, 'rgba(74,222,128,0.65)');
+              refreshMatchmakerAllCardsCheck();
+            } else {
+              setMmKuStatusLine(`⚠️ KU Sync failed: ${escapeHtml((resp && resp.error) || 'Error')}`, 'rgba(251,191,36,0.65)');
+            }
+          });
+        });
+      }
+
+      window.addEventListener('message', async (ev) => {
+        if (!ev || !ev.data || ev.data.source !== 'MYLIBRARY_EXTENSION_PROGRESS') return;
+        const txt = String(ev.data.text || '');
+        const isWarn = ev.data.level === 'warn';
+        setMmKuStatusLine(`${isWarn ? '⏸ ' : '⏳ '}${escapeHtml(txt)}`, isWarn ? 'rgba(251,191,36,0.7)' : 'rgba(56,189,248,0.55)');
+
+        const st = await loadMmKuBatchState();
+        if (st) {
+          let changed = false;
+          if (/^Returned\s+\d+\s+active Kindle\+/i.test(txt)) {
+            st.returnsDone = true;
+            changed = true;
+          }
+          const mChk = txt.match(/^Checking out\s+\d+\/\d+:\s*(.+?)\.\.\.$/i);
+          if (mChk) {
+            const snippet = mChk[1].trim().toLowerCase();
+            const hit = (st.candidates || []).find((c) => c && c.title && c.title.toLowerCase().startsWith(snippet.slice(0, 18)));
+            if (hit && hit.asin) activeCheckingOutAsin = String(hit.asin).toUpperCase();
+          }
+          const mBor = txt.match(/^Borrowed\s+\d+\/\d+(?:\s+\[([A-Z0-9]{10})\])?:/i);
+          if (mBor) {
+            st.returnsDone = true;
+            const aCode = (mBor[1] || activeCheckingOutAsin || '').toUpperCase();
+            if (aCode && !st.borrowedAsins.includes(aCode)) {
+              st.borrowedAsins.push(aCode);
+              changed = true;
+            }
+            activeCheckingOutAsin = '';
+          }
+          const mSkip = txt.match(/^Skipped\s+\[([A-Z0-9]{10})\]:/i);
+          if (mSkip) {
+            const sCode = mSkip[1].toUpperCase();
+            if (sCode && !st.skippedAsins.includes(sCode)) {
+              st.skippedAsins.push(sCode);
+              changed = true;
+            }
+          }
+          if (changed) await saveMmKuBatchState(st);
+        }
+      });
+
+      const loadAllBtn = document.getElementById('mylib-mm-btn-load-all');
+      if (loadAllBtn) {
+        loadAllBtn.addEventListener('click', () => autoLoadAllMatchmakerOffers(loadAllBtn));
+      }
+      const probeBtn = document.getElementById('mylib-mm-btn-probe-ku');
+      if (probeBtn) {
+        probeBtn.addEventListener('click', () => runLiveKindlePlusProbePass(true));
+      }
+      const csvBtn = document.getElementById('mylib-mm-btn-export-csv');
+      if (csvBtn) {
+        csvBtn.addEventListener('click', exportMatchmakerCsv);
+      }
+    }
+
+    function updateMatchmakerToolbarCounts() {
+      let total = 0;
+      let candidates = 0;
+      let human = 0;
+      let haveAudio = 0;
+      let kuAudio = 0;
+      let kuAudioEligible = 0;
+      let kuAny = 0;
+      let kuAnyEligible = 0;
+      let onMylibAny = 0;
+      let onMylibNeedAudio = 0;
+      let notOnMylib = 0;
+      let checkedCnt = 0;
+
+      mmItemsByKey.forEach((entry) => {
+        total += 1;
+        if (entry.libResult) checkedCnt += 1;
+        const c = classifyEntry(entry);
+        if (c.alreadyHaveAudio) haveAudio += 1;
+        if (c.inMyLibraryAny) onMylibAny += 1;
+        if (c.onMyLibraryNeedAudio) onMylibNeedAudio += 1;
+        if (c.notOnMyLibrary) notOnMylib += 1;
+        if (c.isKuAudio) {
+          kuAudio += 1;
+          if (!c.alreadyHaveAudio) kuAudioEligible += 1;
+        }
+        if (c.isKuAny) {
+          kuAny += 1;
+          if (!c.alreadyHaveAudio) kuAnyEligible += 1;
+        }
+        if (c.isBuyCandidate) {
+          candidates += 1;
+          if (!c.isVirtualVoice) human += 1;
+        }
+      });
+
+      const setTxt = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(val);
+      };
+      setTxt('mm-cnt-all', total);
+      setTxt('mm-cnt-candidates', candidates);
+      setTxt('mm-cnt-human', human);
+      setTxt('mm-cnt-have-audio', haveAudio);
+      setTxt('mm-cnt-ku-audio', kuAudio);
+      setTxt('mm-cnt-ku-any', kuAny);
+      setTxt('mm-cnt-mylib-need-audio', onMylibNeedAudio);
+      setTxt('mm-cnt-on-mylib', onMylibAny);
+      setTxt('mm-cnt-not-mylib', notOnMylib);
+      setTxt('mm-scope-cnt-hide-audio', haveAudio);
+      setTxt('mm-scope-cnt-hide-mylib', onMylibAny);
+      setTxt('mm-scope-cnt-only-mylib', onMylibAny);
+
+      const isAnyKuTab = (activeFilter === 'ku_any');
+      const eligCnt = isAnyKuTab ? kuAnyEligible : kuAudioEligible;
+      setTxt('mm-cnt-ku-borrow-page', eligCnt);
+      const eligPill = document.getElementById('mylib-mm-ku-eligible-pill');
+      if (eligPill) {
+        eligPill.textContent = isAnyKuTab
+          ? `${kuAny} in Kindle+ on Matchmaker (${kuAnyEligible} missing audiobook)`
+          : `${kuAudio} Free KU Audio on Matchmaker (${kuAudioEligible} missing audiobook)`;
+      }
+
+      const stEl = document.getElementById('mylib-mm-probe-status');
+      if (stEl && !isDeepProbing && !isLoadingAllMore) {
+        stEl.textContent = `Checked ${checkedCnt}/${total} offers · ${onMylibAny} on MyLibrary (${haveAudio} w/ audio) · ${kuAudio} free in KU Audio`;
+      }
+    }
+
+    function applyMatchmakerFilter() {
+      mmItemsByKey.forEach((entry) => {
+        if (!entry.cardEl) return;
+        const c = classifyEntry(entry);
+        let show = true;
+        if (activeFilter === 'candidates') show = c.isBuyCandidate;
+        else if (activeFilter === 'human_voice') show = c.isBuyCandidate && !c.isVirtualVoice;
+        else if (activeFilter === 'have_audio') show = c.alreadyHaveAudio;
+        else if (activeFilter === 'ku_audio') show = c.isKuAudio;
+        else if (activeFilter === 'ku_any') show = c.isKuAny;
+        else if (activeFilter === 'on_mylib_need_audio') show = c.onMyLibraryNeedAudio;
+        else if (activeFilter === 'on_mylib_any') show = c.inMyLibraryAny;
+        else if (activeFilter === 'not_on_mylib') show = c.notOnMyLibrary;
+
+        // Apply composable MyLibrary scope filter (unless the active category pill explicitly targets that exact subset)
+        if (show && mylibScopeFilter !== 'all') {
+          if (mylibScopeFilter === 'hide_have_audio' && activeFilter !== 'have_audio') {
+            if (c.alreadyHaveAudio) show = false;
+          } else if (mylibScopeFilter === 'hide_on_mylib' && activeFilter !== 'on_mylib_any' && activeFilter !== 'on_mylib_need_audio' && activeFilter !== 'have_audio') {
+            if (c.inMyLibraryAny) show = false;
+          } else if (mylibScopeFilter === 'only_on_mylib' && activeFilter !== 'not_on_mylib') {
+            if (!c.inMyLibraryAny) show = false;
+          }
+        }
+        entry.cardEl.style.display = show ? '' : 'none';
+      });
+      updateMatchmakerToolbarCounts();
+    }
+
+    function renderMatchmakerCard(entry) {
+      if (!entry || !entry.upgradeBox) return;
+      let panel = entry.upgradeBox.querySelector('.mylib-mm-card-panel');
+      if (!panel) {
+        panel = document.createElement('div');
+        panel.className = 'mylib-mm-card-panel';
+        const priceAnchor =
+          entry.upgradeBox.querySelector('.adbl-upgrade-price') ||
+          entry.upgradeBox.querySelector('.mm-upgrade-row');
+        if (priceAnchor && priceAnchor.parentElement) {
+          priceAnchor.parentElement.insertBefore(panel, priceAnchor);
+        } else {
+          entry.upgradeBox.appendChild(panel);
+        }
+      }
+
+      panel.classList.remove('state-have-audio', 'state-ku-audio', 'state-candidate');
+      entry.upgradeBox.classList.remove('mylib-mm-dimmed-buy');
+
+      if (!entry.libResult) {
+        panel.innerHTML = `<span style="color:#94a3b8;">⏳ Checking MyLibrary &amp; Kindle+ status...</span>`;
+        return;
+      }
+
+      const baseUrl = (currentSettings.mylibraryBaseUrl || 'http://192.168.1.43:8080/mylibrary').replace(/\/+$/, '');
+      const c = classifyEntry(entry);
+      const aud = c.aud;
+      const probe = c.probe;
+      const tags = [];
+      const notes = [];
+
+      // 1. Primary Audiobook Ownership / Kindle+ Audio Status
+      if (c.hasNasAudio) {
+        panel.classList.add('state-have-audio');
+        entry.upgradeBox.classList.add('mylib-mm-dimmed-buy');
+        const nasQ = encodeURIComponent((aud.nas_audiobook && aud.nas_audiobook.title) || entry.title || entry.asin);
+        const nasUrl = `${baseUrl}/?shelf=audiobooks&q=${nasQ}`;
+        tags.push(
+          `<a href="${escapeHtml(nasUrl)}" target="_blank" rel="noopener" class="mylib-mm-tag" style="background:#16a34a; color:#fff;" title="Already downloaded &amp; indexed in U:\\Media\\Audiobooks — click to open in MyLibrary">` +
+          `✅🎧 Have NAS Audiobook ↗</a>`
+        );
+        notes.push(`<div style="color:#86efac; font-weight:700; margin-top:4px;">⚠ Skip upgrade — already in your NAS Audiobooks!</div>`);
+      } else if (c.purchasedAudible) {
+        panel.classList.add('state-have-audio');
+        entry.upgradeBox.classList.add('mylib-mm-dimmed-buy');
+        const audUrl = `${baseUrl}/?shelf=audible&q=${encodeURIComponent(entry.title || entry.asin)}`;
+        tags.push(
+          `<a href="${escapeHtml(audUrl)}" target="_blank" rel="noopener" class="mylib-mm-tag" style="background:#7e22ce; color:#f3e8ff;" title="Already purchased in your Audible account">` +
+          `✅🎧 Purchased on Audible ↗</a>`
+        );
+      } else if (c.inAudiblePlus) {
+        tags.push(
+          `<span class="mylib-mm-tag" style="background:rgba(168,85,247,0.28); border:1px solid #c084fc; color:#e9d5ff;">` +
+          `🎧 In Audible+ Loan</span>`
+        );
+      }
+
+      if (c.isKuAudio) {
+        if (!c.alreadyHaveAudio) {
+          panel.classList.add('state-ku-audio');
+          entry.upgradeBox.classList.add('mylib-mm-dimmed-buy');
+        }
+        const kuHref = c.kindleAsin ? `https://www.amazon.com/dp/${encodeURIComponent(c.kindleAsin)}` : `https://www.amazon.com/dp/${encodeURIComponent(entry.asin)}`;
+        tags.push(
+          `<a href="${escapeHtml(kuHref)}" target="_blank" rel="noopener" class="mylib-mm-tag" style="background:#ea580c; color:#fff;" title="Included FREE ($0.00) with Kindle+ Read &amp; Listen! Click to open the Kindle+ page.">` +
+          `⚡🎧 FREE in Kindle+ w/ Audio ↗</a>`
+        );
+        if (!c.alreadyHaveAudio) {
+          notes.push(`<div style="color:#fdba74; font-weight:700; margin-top:4px;">💡 Free via Kindle+ Read &amp; Listen — no need to buy ${escapeHtml(entry.upgradePrice || 'upgrade')}!</div>`);
+        }
+      } else if (c.isKuAny) {
+        const kuHref = c.kindleAsin ? `https://www.amazon.com/dp/${encodeURIComponent(c.kindleAsin)}` : '';
+        const stateBit = aud.ku_loan_state ? ` · ${aud.ku_loan_state}` : '';
+        const tagInner = `⚡ Kindle+ Ebook${escapeHtml(stateBit)}`;
+        tags.push(
+          kuHref
+            ? `<a href="${escapeHtml(kuHref)}" target="_blank" rel="noopener" class="mylib-mm-tag" style="background:rgba(20,184,166,0.25); border:1px solid #2dd4bf; color:#99f6e4;" title="Ebook is in Kindle+; Audible narration is a separate add-on">${tagInner} ↗</a>`
+            : `<span class="mylib-mm-tag" style="background:rgba(20,184,166,0.25); border:1px solid #2dd4bf; color:#99f6e4;">${tagInner}</span>`
+        );
+      } else if (probe.checked) {
+        tags.push(
+          `<span class="mylib-mm-tag" style="background:rgba(51,65,85,0.7); color:#cbd5e1;" title="Verified on live Amazon Kindle product page: not in Kindle Unlimited">` +
+          `Not in Kindle+</span>`
+        );
+      }
+
+      if (!c.alreadyHaveAudio && !c.isKuAudio) {
+        panel.classList.add('state-candidate');
+        tags.unshift(
+          `<span class="mylib-mm-tag" style="background:#0284c7; color:#fff;">` +
+          `🛒 Missing Audiobook${entry.upgradePrice ? ' · ' + escapeHtml(entry.upgradePrice) : ''}</span>`
+        );
+      }
+
+      // 2. NAS Ebook status
+      const searchHref = `${baseUrl}/?q=${encodeURIComponent(entry.title || entry.asin)}`;
+      if (c.hasNasEbook) {
+        const eFmts = ((entry.libResult && entry.libResult.formats) || []).filter((f) => !['M4B', 'MP3', 'M4A'].includes(f)).join('/') || 'Ebook';
+        tags.push(
+          `<a href="${escapeHtml(searchHref)}" target="_blank" rel="noopener" class="mylib-mm-tag" style="background:rgba(56,189,248,0.2); border:1px solid rgba(56,189,248,0.5); color:#bae6fd;" title="You have the ebook on your NAS — click to view in MyLibrary">` +
+          `📖 NAS ${escapeHtml(eFmts)} ↗</a>`
+        );
+      } else {
+        tags.push(
+          `<a href="${escapeHtml(searchHref)}" target="_blank" rel="noopener" class="mylib-mm-tag" style="background:rgba(71,85,105,0.45); color:#94a3b8;" title="No local ebook matched on NAS — click to search MyLibrary">` +
+          `☁️ No NAS Ebook ↗</a>`
+        );
+      }
+
+      // 3. Narrator & Series badges
+      if (c.isVirtualVoice) {
+        tags.push(
+          `<span class="mylib-mm-tag" style="background:rgba(148,163,184,0.2); border:1px solid rgba(148,163,184,0.4); color:#cbd5e1;" title="AI-synthesized Virtual Voice narration">` +
+          `🤖 Virtual Voice</span>`
+        );
+      }
+      if (aud.price_dropped && aud.prev_matchmaker_price) {
+        tags.push(
+          `<span class="mylib-mm-tag" style="background:rgba(16,185,129,0.28); border:1px solid #34d399; color:#a7f3d0;" title="Matchmaker upgrade price dropped from ${escapeHtml(aud.prev_matchmaker_price)}">` +
+          `↓ Was ${escapeHtml(aud.prev_matchmaker_price)}</span>`
+        );
+      }
+      if (aud.series_title) {
+        const posStr = aud.series_position ? ` #${aud.series_position}` : '';
+        tags.push(
+          `<span class="mylib-mm-tag" style="background:rgba(139,92,246,0.22); border:1px solid rgba(167,139,250,0.48); color:#ddd6fe;">` +
+          `📚 ${escapeHtml(aud.series_title + posStr)}</span>`
+        );
+      }
+
+      panel.innerHTML = `<div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center;">${tags.join('')}</div>${notes.join('')}`;
+    }
+
+    function extractMatchmakerEntriesFromDom() {
+      const upgradeRows = Array.from(document.querySelectorAll('.mm-upgrade-row[data-asin]'));
+      const newOnes = [];
+
+      upgradeRows.forEach((upgRow) => {
+        const asin = (upgRow.getAttribute('data-asin') || '').trim().toUpperCase();
+        if (!asin || mmItemsByKey.has(asin)) return;
+
+        const upgradeBox = upgRow.closest('.adbl-mm-upgrade') || upgRow.parentElement;
+        const cardEl = upgRow.closest('.a-column.a-span5') || upgRow.closest('.l-mm-upgrade') || upgradeBox;
+
+        const titleEl = (cardEl && cardEl.querySelector(`[id="mm-title-${asin}"], [id^="mm-title-"], h4`)) || null;
+        const title = (
+          (titleEl && titleEl.textContent) ||
+          upgRow.getAttribute('data-title') ||
+          ''
+        ).replace(/\s+/g, ' ').trim();
+        if (!title) return;
+
+        let author = '';
+        let narrator = '';
+        const bylineEl = upgradeBox ? upgradeBox.querySelector('span.a-color-secondary') : null;
+        if (bylineEl) {
+          const lines = (bylineEl.innerText || bylineEl.textContent || '')
+            .split(/\r?\n/)
+            .map((s) => s.replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
+          for (const ln of lines) {
+            if (/^by\s+/i.test(ln) && !author) {
+              author = ln.replace(/^by\s+/i, '').trim();
+            } else if (/^narrated\s+by\s+/i.test(ln) && !narrator) {
+              narrator = ln.replace(/^narrated\s+by\s+/i, '').trim();
+            }
+          }
+        }
+
+        const upgPriceEl = cardEl ? cardEl.querySelector(`[id="mm-upgrade-price-${asin}"], [id^="mm-upgrade-price-"]`) : null;
+        const listPriceEl = cardEl ? cardEl.querySelector(`[id="mm-list-price-${asin}"], [id^="mm-list-price-"]`) : null;
+        const upgradePrice = upgPriceEl ? upgPriceEl.textContent.replace(/\s+/g, ' ').trim() : '';
+        const listPrice = listPriceEl ? listPriceEl.textContent.replace(/\s+/g, ' ').trim() : '';
+
+        // Also extract any paired ASIN inside data-play-audiosample-cloud-player JSON (`cloudPlayerUrl?asin=...&amazonAsin=...`)
+        const altAsins = new Set();
+        if (cardEl) {
+          const sampleSpan = cardEl.querySelector('[data-play-audiosample-cloud-player]');
+          if (sampleSpan) {
+            const rawJson = sampleSpan.getAttribute('data-play-audiosample-cloud-player') || '';
+            const matches = rawJson.match(/\b(B[0-9A-Z]{9})\b/gi) || [];
+            matches.forEach((m) => {
+              const up = m.toUpperCase();
+              if (up !== asin) altAsins.add(up);
+            });
+          }
+        }
+
+        const cachedProbe = mmDpCache[asin] || null;
+        if (cachedProbe && cachedProbe.kindle_asin) {
+          altAsins.add(cachedProbe.kindle_asin);
+        }
+
+        const entry = {
+          key: asin,
+          asin,
+          altAsins: Array.from(altAsins),
+          isbn: (cachedProbe && cachedProbe.isbn) || '',
+          title,
+          author,
+          narrator,
+          upgradePrice,
+          listPrice,
+          upgRow,
+          upgradeBox,
+          cardEl,
+          libResult: null,
+          dpProbe: cachedProbe
+        };
+
+        mmItemsByKey.set(asin, entry);
+        renderMatchmakerCard(entry);
+        newOnes.push(entry);
+      });
+
+      return newOnes;
+    }
+
+    function queueEntriesForMyLibraryCheck(entries) {
+      if (!entries || !entries.length) return;
+      entries.forEach((e) => {
+        if (!pendingCheckQueue.includes(e)) pendingCheckQueue.push(e);
+      });
+      pumpMyLibraryCheckQueue();
+    }
+
+    function pumpMyLibraryCheckQueue() {
+      if (checkBatchInFlight || pendingCheckQueue.length === 0) return;
+      checkBatchInFlight = true;
+      const batch = pendingCheckQueue.splice(0, 25);
+
+      const payload = batch.map((e) => ({
+        key: e.key,
+        asin: e.asin,
+        alt_asins: e.altAsins,
+        isbn: e.isbn || '',
+        title: e.title,
+        author: e.author,
+        is_audible_query: true,
+        wishlist_name: 'Audible Matchmaker'
+      }));
+
+      safeSendMessage({ type: 'CHECK_MYLIBRARY_BATCH', books: payload }, (resp) => {
+        checkBatchInFlight = false;
+        const batchFailed = !resp || resp.ok === false || !resp.data || resp.data.ok === false;
+        if (batchFailed) {
+          const retryable = batch.filter((e) => (e._checkRetryCount || 0) < 2);
+          if (retryable.length > 0) {
+            retryable.forEach((e) => { e._checkRetryCount = (e._checkRetryCount || 0) + 1; });
+            pendingCheckQueue.unshift(...retryable);
+            setTimeout(pumpMyLibraryCheckQueue, 2200);
+            return;
+          }
+        }
+        const results = (resp && resp.data && Array.isArray(resp.data.results)) ? resp.data.results : [];
+        const byKey = new Map(results.map((r) => [String(r.key), r]));
+
+        batch.forEach((e) => {
+          e.libResult = byKey.get(e.key) || { in_library: false, audio_status: {} };
+          renderMatchmakerCard(e);
+        });
+        updateMatchmakerToolbarCounts();
+        applyMatchmakerFilter();
+
+        if (pendingCheckQueue.length > 0) {
+          pumpMyLibraryCheckQueue();
+        } else {
+          // Automatically kick off a gentle live Kindle+ probe for any visible items not yet checked in DB
+          runLiveKindlePlusProbePass(false);
+        }
+      });
+    }
+
+    function parseKindlePlusSignalsFromDoc(doc) {
+      const bodyTxt = (doc.body ? (doc.body.innerText || doc.body.textContent || '') : '').replace(/\s+/g, ' ');
+      const buyboxEl = doc.getElementById('buybox') || doc.getElementById('rightCol') || doc.getElementById('centerCol') || doc.body;
+      const buyboxTxt = (buyboxEl ? (buyboxEl.innerText || buyboxEl.textContent || '') : '').replace(/\s+/g, ' ');
+
+      const hasKuLogo = Boolean(
+        doc.querySelector('#ku-logo, .ku-logo, .a-icon-kindle-unlimited, img[alt*="Kindle Unlimited" i], img[alt*="Kindle+" i], img[src*="21I32Rj92SL"], img[src*="11zl3rerDjL"]')
+      );
+      const hasReadFreeBtn = /\b(Read for Free|Borrow for Free|Included with your Kindle Unlimited|Kindle Unlimited\s*\$0\.00)\b/i.test(buyboxTxt);
+      const hasReadListenFree = /\b(Read and Listen for Free|Read & Listen for Free|with Audible Narration for \$0\.00|Audible Narration Included)\b/i.test(buyboxTxt) ||
+        Boolean(doc.querySelector('img[src*="21I32Rj92SL"]'));
+
+      return {
+        is_kindle_plus: Boolean(hasKuLogo || hasReadFreeBtn || hasReadListenFree),
+        is_kindle_plus_audio: Boolean(hasReadListenFree)
+      };
+    }
+
+    async function probeSingleMatchmakerOfferOnAmazon(entry) {
+      if (!entry || !entry.asin || deepProbeAborted) return null;
+      if (mmDpCache[entry.asin] && mmDpCache[entry.asin].checked) {
+        entry.dpProbe = mmDpCache[entry.asin];
+        return entry.dpProbe;
+      }
+
+      try {
+        const r1 = await fetch(`/dp/${encodeURIComponent(entry.asin)}`, {
+          method: 'GET',
+          credentials: 'same-origin'
+        });
+        if (!r1.ok || /\/ap\/signin|\/checkpoint\/|validatecaptcha/i.test(r1.url || '')) {
+          deepProbeAborted = true;
+          return null;
+        }
+        const html1 = await r1.text();
+        if (/enter the characters you see below|api-services-support@amazon\.com/i.test(html1)) {
+          deepProbeAborted = true;
+          return null;
+        }
+        const doc1 = new DOMParser().parseFromString(html1, 'text/html');
+
+        let kindleAsin = '';
+        let printIsbn = '';
+        let swatchSaysKu = false;
+
+        const swatchLinks = Array.from(doc1.querySelectorAll('#tmmSwatches a[href*="/dp/"], #formats a[href*="/dp/"], .swatchElement a[href*="/dp/"]'));
+        for (const a of swatchLinks) {
+          const href = a.getAttribute('href') || '';
+          const m = href.match(/\/dp\/([A-Z0-9]{10})(?:[/?&#]|$)/i);
+          if (!m) continue;
+          const code = m[1].toUpperCase();
+          const boxTxt = ((a.closest('li, .swatchElement') || a).innerText || a.textContent || '').replace(/\s+/g, ' ');
+          if (/tmm_kin_swatch|kindle/i.test(href + ' ' + boxTxt) && /^B[0-9A-Z]{9}$/.test(code) && code !== entry.asin) {
+            if (!kindleAsin) kindleAsin = code;
+            if (/kindle\s*unlimited|\$0\.00/i.test(boxTxt) || (a.closest('li, .swatchElement') || a).querySelector('.a-icon-kindle-unlimited')) {
+              swatchSaysKu = true;
+            }
+          } else if (/^[0-9]{9}[0-9X]$/.test(code) && !printIsbn) {
+            printIsbn = code;
+          }
+        }
+
+        let isKu = swatchSaysKu;
+        let isKuAudio = false;
+
+        // Fetch the paired Kindle Edition product page to check "Read and Listen for Free" (Kindle+ w/ Audio)
+        if (kindleAsin && !deepProbeAborted) {
+          await new Promise((res) => setTimeout(res, 550));
+          const r2 = await fetch(`/dp/${encodeURIComponent(kindleAsin)}`, {
+            method: 'GET',
+            credentials: 'same-origin'
+          });
+          if (r2.ok && !/\/ap\/signin|\/checkpoint\/|validatecaptcha/i.test(r2.url || '')) {
+            const html2 = await r2.text();
+            if (!/enter the characters you see below/i.test(html2)) {
+              const doc2 = new DOMParser().parseFromString(html2, 'text/html');
+              const sig = parseKindlePlusSignalsFromDoc(doc2);
+              isKu = Boolean(isKu || sig.is_kindle_plus);
+              isKuAudio = Boolean(sig.is_kindle_plus_audio);
+            } else {
+              deepProbeAborted = true;
+            }
+          }
+        }
+
+        const probeRes = {
+          checked: true,
+          kindle_asin: kindleAsin,
+          isbn: printIsbn,
+          is_kindle_plus: isKu,
+          is_kindle_plus_audio: isKuAudio,
+          ts: Date.now()
+        };
+        mmDpCache[entry.asin] = probeRes;
+        saveMmDpCache();
+        entry.dpProbe = probeRes;
+
+        let needRecheck = false;
+        if (kindleAsin && !entry.altAsins.includes(kindleAsin)) {
+          entry.altAsins.push(kindleAsin);
+          needRecheck = true;
+        }
+        if (printIsbn && !entry.isbn) {
+          entry.isbn = printIsbn;
+          needRecheck = true;
+        }
+        if (needRecheck && !(entry.libResult && entry.libResult.audio_status && entry.libResult.audio_status.has_nas_audiobook)) {
+          queueEntriesForMyLibraryCheck([entry]);
+        }
+        return probeRes;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function runLiveKindlePlusProbePass(forceAllUnchecked) {
+      if (isDeepProbing || deepProbeAborted) return;
+      const targets = Array.from(mmItemsByKey.values()).filter((e) => {
+        if (!e.libResult) return false;
+        const aud = e.libResult.audio_status || {};
+        if (aud.has_nas_audiobook || aud.purchased_on_audible || aud.is_kindle_plus_audio) return false;
+        if (aud.availability_checked && !forceAllUnchecked) return false;
+        if (e.dpProbe && e.dpProbe.checked) return false;
+        return true;
+      });
+      if (!targets.length) return;
+
+      isDeepProbing = true;
+      const btn = document.getElementById('mylib-mm-btn-probe-ku');
+      const stEl = document.getElementById('mylib-mm-probe-status');
+      if (btn) btn.disabled = true;
+
+      for (let i = 0; i < targets.length; i++) {
+        if (deepProbeAborted) break;
+        const ent = targets[i];
+        if (stEl) {
+          stEl.textContent = `⚡ Checking live Kindle+ Audio (${i + 1}/${targets.length}): ${ent.title.slice(0, 36)}...`;
+        }
+        await probeSingleMatchmakerOfferOnAmazon(ent);
+        renderMatchmakerCard(ent);
+        updateMatchmakerToolbarCounts();
+        applyMatchmakerFilter();
+        await new Promise((res) => setTimeout(res, 650));
+      }
+
+      isDeepProbing = false;
+      if (btn) btn.disabled = false;
+      updateMatchmakerToolbarCounts();
+    }
+
+    async function autoLoadAllMatchmakerOffers(btnEl) {
+      if (isLoadingAllMore) {
+        isLoadingAllMore = false;
+        if (btnEl) btnEl.textContent = '⏬ Load All Offers';
+        return;
+      }
+      isLoadingAllMore = true;
+      if (btnEl) btnEl.textContent = '⏹ Stop Loading';
+      const stEl = document.getElementById('mylib-mm-probe-status');
+
+      for (let step = 0; step < 60 && isLoadingAllMore; step++) {
+        const loadWrap = document.getElementById('adbl-mm-load-more');
+        const cs = loadWrap ? window.getComputedStyle(loadWrap) : null;
+        if (
+          !loadWrap ||
+          loadWrap.offsetParent === null ||
+          !cs ||
+          cs.display === 'none' ||
+          cs.visibility === 'hidden' ||
+          loadWrap.classList.contains('aok-hidden') ||
+          loadWrap.classList.contains('a-hidden')
+        ) {
+          break;
+        }
+        const prevCnt = mmItemsByKey.size;
+        const clickable = loadWrap.querySelector('input, button, a, .a-button-inner') || loadWrap;
+        if (stEl) stEl.textContent = `⏬ Loading more Matchmaker offers (${prevCnt} loaded so far)...`;
+        clickable.click();
+
+        let grew = false;
+        for (let w = 0; w < 16; w++) {
+          await new Promise((res) => setTimeout(res, 350));
+          const added = extractMatchmakerEntriesFromDom();
+          if (added.length > 0) {
+            queueEntriesForMyLibraryCheck(added);
+            grew = true;
+            break;
+          }
+        }
+        if (!grew) break;
+        await new Promise((res) => setTimeout(res, 450));
+      }
+
+      isLoadingAllMore = false;
+      if (btnEl) btnEl.textContent = '✅ All Offers Loaded';
+      updateMatchmakerToolbarCounts();
+    }
+
+    function exportMatchmakerCsv() {
+      const cols = [
+        'Title', 'Author', 'Narrator', 'Audible ASIN', 'Kindle ASIN', 'ISBN',
+        'Upgrade Price', 'List Price', 'Have NAS Audiobook', 'Purchased on Audible',
+        'Free in Kindle+ Audio', 'In Kindle+', 'Have NAS Ebook', 'Series'
+      ];
+      const rows = [cols];
+      mmItemsByKey.forEach((e) => {
+        const c = classifyEntry(e);
+        const ser = c.aud.series_title ? `${c.aud.series_title}${c.aud.series_position ? ' #' + c.aud.series_position : ''}` : '';
+        rows.push([
+          e.title,
+          e.author,
+          e.narrator,
+          e.asin,
+          c.kindleAsin,
+          e.isbn || ((e.libResult && e.libResult.primary_isbn) || ''),
+          e.upgradePrice,
+          e.listPrice,
+          c.hasNasAudio ? 'YES' : 'NO',
+          c.purchasedAudible ? 'YES' : 'NO',
+          c.isKuAudio ? 'YES' : 'NO',
+          c.isKuAny ? 'YES' : 'NO',
+          c.hasNasEbook ? 'YES' : 'NO',
+          ser
+        ]);
+      });
+      const csv = rows
+        .map((r) => r.map((v) => `"${String(v || '').replace(/"/g, '""')}"`).join(','))
+        .join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'mylibrary_audible_matchmaker.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    ensureMatchmakerToolbar();
+    const initial = extractMatchmakerEntriesFromDom();
+    if (initial.length > 0) {
+      queueEntriesForMyLibraryCheck(initial);
+    }
+    updateMatchmakerToolbarCounts();
+
+    let mmMutTimer = null;
+    const mmObserver = new MutationObserver(() => {
+      if (!isExtensionContextValid()) {
+        mmObserver.disconnect();
+        return;
+      }
+      if (mmMutTimer) clearTimeout(mmMutTimer);
+      mmMutTimer = setTimeout(() => {
+        ensureMatchmakerToolbar();
+        const added = extractMatchmakerEntriesFromDom();
+        if (added.length > 0) {
+          queueEntriesForMyLibraryCheck(added);
+        }
+      }, 350);
+    });
+    if (document.body) {
+      mmObserver.observe(document.body, { childList: true, subtree: true });
     }
   }
 
@@ -2127,6 +3767,72 @@
         return true;
       }
 
+      if (msg.type === 'EXEC_REMOVE_AUDIBLE_PLUS_LOANS_ON_PAGE') {
+        (async () => {
+          try {
+            const sendProg = (text, level = 'info') => {
+              showKuOverlayBanner(text, level === 'warn' ? 'rgba(180,83,9,0.96)' : 'rgba(15,23,42,0.95)');
+              try {
+                chrome.runtime.sendMessage({ type: 'KU_FORWARD_PROGRESS', originTabId: msg.originTabId, text, level });
+              } catch (_) {}
+            };
+
+            const hrefLow = (location.href || '').toLowerCase();
+            if (isAmazonCheckpointOrSignIn() || hrefLow.includes('/sign-in') || hrefLow.includes('/signin')) {
+              sendResponse({ ok: true, skippedSignIn: true, removedAsins: [] });
+              return;
+            }
+
+            const removedAsins = [];
+            for (let pass = 0; pass < 35; pass++) {
+              const rows = Array.from(document.querySelectorAll('div[id^="adbl-library-content-row-"], .adbl-library-content-row'));
+              let targetBtn = null;
+              let targetAsin = '';
+              let targetTitle = '';
+              for (const row of rows) {
+                if (!row || row.offsetParent === null) continue;
+                // Never touch purchased audiobooks that have a direct Download link
+                if (row.querySelector('a[href*="/download" i], a[href*="cds.audible" i]')) continue;
+                const btn = row.querySelector('button[data-testid="library-remove-book-button"], .return-book-button button');
+                if (!btn || btn.offsetParent === null) continue;
+                const btnTxt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!/^Remove$/i.test(btnTxt)) continue;
+                const asinEl = row.querySelector('[data-asin]');
+                targetAsin = (
+                  row.getAttribute('data-asin') ||
+                  (asinEl ? asinEl.getAttribute('data-asin') : '') ||
+                  (row.id || '').replace(/^adbl-library-content-row-/i, '') ||
+                  ''
+                ).trim().toUpperCase();
+                if (targetAsin && removedAsins.includes(targetAsin)) continue;
+                const titleEl = Array.from(row.querySelectorAll('.bc-size-headline3, .bc-list-item a[href*="/pd/"], a[href*="/pd/"]'))
+                  .find((a) => ((a.innerText || '').trim().length > 0));
+                targetTitle = titleEl ? titleEl.innerText.replace(/\s+/g, ' ').trim().slice(0, 42) : (targetAsin || 'Audible+ Loan');
+                targetBtn = btn;
+                break;
+              }
+              if (!targetBtn) break;
+              sendProg(`↩ Removing Audible+ loan #${removedAsins.length + 1}: ${targetTitle}${targetAsin ? ' (' + targetAsin + ')' : ''}...`);
+              targetBtn.click();
+              for (let w = 0; w < 18; w++) {
+                await new Promise((r) => setTimeout(r, 250));
+                if (!targetBtn.isConnected || targetBtn.offsetParent === null) break;
+              }
+              if (targetAsin) removedAsins.push(targetAsin);
+              await new Promise((r) => setTimeout(r, 450));
+            }
+
+            if (removedAsins.length > 0) {
+              showKuOverlayBanner(`✅ Removed ${removedAsins.length} active Audible+ loan(s).`, 'rgba(21,128,61,0.95)');
+            }
+            sendResponse({ ok: true, removedAsins, removedCount: removedAsins.length });
+          } catch (err) {
+            sendResponse({ ok: false, error: err ? err.message : 'Audible+ remove failed', removedAsins: [] });
+          }
+        })();
+        return true;
+      }
+
       if (msg.type === 'EXEC_SYNC_AUDIBLE_ON_PAGE') {
         (async () => {
           try {
@@ -2295,6 +4001,22 @@
               return;
             }
 
+            const hasAmazonOopsModal = (txt) => {
+              const oopsRe = /oops!\s*something went wrong|something went wrong\.\s*please return to the page and try again|we'?re sorry.*something went wrong/i;
+              const modalOopsRe = /oops!\s*something went wrong|something went wrong|please return to the page and try again|unable to process your request/i;
+              const modals = document.querySelectorAll('.a-popover-modal, .a-modal-scroller, [role="dialog"], .a-alert-error');
+              for (const m of modals) {
+                if (m.closest('.aok-hidden, [aria-hidden="true"]')) continue;
+                const st = window.getComputedStyle(m);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
+                const rect = m.getBoundingClientRect();
+                if (!(rect.width > 10 && rect.height > 10 && rect.bottom > 0 && rect.right > 0)) continue;
+                const mTxt = (m.innerText || '').trim();
+                if (mTxt && modalOopsRe.test(mTxt)) return true;
+              }
+              return oopsRe.test(txt || '');
+            };
+
             // Strictly find ONLY a free $0.00 Kindle Unlimited / Kindle+ borrow button (NEVER any Buy/paid button!)
             const forbiddenRe = /\b(buy|purchase|1-click|order|cart|credit|pay|subscribe|trial|join)\b|\$[1-9]\d*/i;
             const allowedLabelRe = /^(add to library|read and listen for free|read for free|borrow for free)(\s*\(\$0\.00\))?$/i;
@@ -2349,48 +4071,87 @@
               return false;
             };
 
-            let targetBtn = null;
-            let targetLabel = '';
-
-            // 1. Check explicit Amazon borrow button IDs/names first
-            const prioritySelectors = [
-              '#borrow-button',
-              '#borrow-button input[type="submit"]',
-              'input[name="submit.borrow"]',
-              '#ku-borrow-button',
-              '#kindle-unlimited-borrow-button'
-            ];
-            for (const sel of prioritySelectors) {
-              const cand = document.querySelector(sel);
-              if (!cand || !isVisible(cand)) continue;
-              const lbl = getBtnLabel(cand);
-              if (forbiddenRe.test(lbl)) continue;
-              if (allowedLabelRe.test(lbl) || hasKuContext(cand)) {
-                targetBtn = cand;
-                targetLabel = lbl || 'Add to library';
-                break;
+            const findVisibleBorrowButton = () => {
+              // 1. Check explicit Amazon borrow submit inputs first, then outer button wrappers
+              const prioritySelectors = [
+                '#borrow-button input[type="submit"]',
+                'input[name="submit.borrow"]',
+                '#borrow-button',
+                '#ku-borrow-button',
+                '#kindle-unlimited-borrow-button'
+              ];
+              for (const sel of prioritySelectors) {
+                const cand = document.querySelector(sel);
+                if (!cand || !isVisible(cand)) continue;
+                const lbl = getBtnLabel(cand);
+                if (forbiddenRe.test(lbl)) continue;
+                if (allowedLabelRe.test(lbl) || hasKuContext(cand)) {
+                  return { btn: cand, label: lbl || 'Add to library' };
+                }
               }
-            }
 
-            // 2. Fallback scan of visible buttons matching exact free KU borrow text + KU container context
-            if (!targetBtn) {
+              // 2. Fallback scan of visible buttons matching exact free KU borrow text + KU container context
               const allCands = Array.from(document.querySelectorAll('input[type="submit"], button, a.a-button-text, span.a-button-inner input'));
               for (const cand of allCands) {
                 if (!isVisible(cand)) continue;
                 const lbl = getBtnLabel(cand);
                 if (!lbl || forbiddenRe.test(lbl)) continue;
                 if (allowedLabelRe.test(lbl) && hasKuContext(cand)) {
-                  targetBtn = cand;
-                  targetLabel = lbl;
-                  break;
+                  return { btn: cand, label: lbl };
                 }
               }
+              return null;
+            };
+
+            const isPurchasedOwned = /you purchased this item on|order details|already purchased/i.test(bodyTxt);
+
+            if (msg.verifyOnly === true) {
+              if (hasAmazonOopsModal(bodyTxt)) {
+                showKuOverlayBanner(`⚠️ ${labelPrefix}Amazon error ("Oops! Something went wrong") — borrow did NOT succeed.`, 'rgba(180,83,9,0.96)');
+                sendResponse({ ok: true, status: 'oops_error', error: 'Amazon "Oops! Something went wrong" modal' });
+                return;
+              }
+              const stillHasBtn = findVisibleBorrowButton();
+              if (!stillHasBtn && !isPurchasedOwned && /added to your library|you borrowed this|you have borrowed this title|borrowed through kindle unlimited|successfully borrowed|return (?:this )?title|\bread now\b|\blisten now\b/i.test(bodyTxt)) {
+                showKuOverlayBanner(`✅ ${labelPrefix}Confirmed borrowed via Kindle+!`, 'rgba(21,128,61,0.95)');
+                sendResponse({ ok: true, status: 'confirmed' });
+                return;
+              }
+              sendResponse({ ok: true, status: 'not_confirmed' });
+              return;
             }
 
+            if (hasAmazonOopsModal(bodyTxt)) {
+              showKuOverlayBanner(`⚠️ ${labelPrefix}Amazon error ("Oops! Something went wrong") — borrow did NOT succeed.`, 'rgba(180,83,9,0.96)');
+              sendResponse({ ok: true, status: 'oops_error', error: 'Amazon "Oops! Something went wrong" modal' });
+              return;
+            }
+
+            const foundBtn = findVisibleBorrowButton();
+            const targetBtn = foundBtn ? foundBtn.btn : null;
+            const targetLabel = foundBtn ? foundBtn.label : '';
+
             if (!targetBtn) {
-              if (/read now|already in your kindle library|you have borrowed this title/i.test(bodyTxt)) {
-                showKuOverlayBanner(`ℹ️ ${labelPrefix}Already in your Kindle library — skipping.`, 'rgba(30,64,175,0.95)');
-                sendResponse({ ok: true, status: 'already_borrowed' });
+              // Check if an Audible format tab loaded and #tmmSwatches has a paired Kindle Edition link
+              const kinSwatch = document.querySelector('#tmmSwatches a[href*="tmm_kin_swatch"][href*="/dp/"], #formats a[href*="tmm_kin_swatch"][href*="/dp/"]');
+              if (kinSwatch) {
+                const mKin = (kinSwatch.getAttribute('href') || '').match(/\/dp\/(B[0-9A-Z]{9})(?:[/?&#]|$)/i);
+                const kAsin = mKin ? mKin[1].toUpperCase() : '';
+                if (kAsin && kAsin !== String(msg.asin || '').toUpperCase()) {
+                  sendResponse({ ok: true, status: 'switch_to_kindle_asin', kindleAsin: kAsin });
+                  return;
+                }
+              }
+
+              const isExplicitKuLoan = !isPurchasedOwned && /you borrowed this (?:book|title|item)|you have borrowed this title|borrowed through kindle unlimited/i.test(bodyTxt);
+              if (isExplicitKuLoan) {
+                showKuOverlayBanner(`ℹ️ ${labelPrefix}Active Kindle+ loan already in your library.`, 'rgba(30,64,175,0.95)');
+                sendResponse({ ok: true, status: 'already_borrowed', isActiveKuBorrow: true });
+                return;
+              }
+              if (isPurchasedOwned || /\bread now\b|already in your kindle library/i.test(bodyTxt)) {
+                showKuOverlayBanner(`⏭ ${labelPrefix}Already own Kindle ebook (Amazon hides free KU borrow) — skipping to next.`, 'rgba(71,85,105,0.95)');
+                sendResponse({ ok: true, status: 'already_owned_ebook' });
                 return;
               }
               showKuOverlayBanner(`⏭ ${labelPrefix}Not available for free Kindle+ borrow — skipping safely.`, 'rgba(71,85,105,0.95)');
@@ -2401,12 +4162,17 @@
             showKuOverlayBanner(`📥 ${labelPrefix}Borrowing for free (${targetLabel})...`, 'rgba(15,23,42,0.95)');
             targetBtn.click();
 
-            // Briefly check if an inline borrow-limit modal pops up without page navigation
-            await new Promise((r) => setTimeout(r, 1400));
+            // Briefly check if an inline borrow-limit or Amazon error modal pops up without page navigation
+            await new Promise((r) => setTimeout(r, 1600));
             const afterTxt = document.body ? (document.body.innerText || '') : '';
             if (/return title to continue|maximum number of titles you can borrow/i.test(afterTxt)) {
               showKuOverlayBanner(`⚠️ ${labelPrefix}Kindle+ 20-title borrow limit reached! Stopped safely.`, 'rgba(180,83,9,0.96)');
               sendResponse({ ok: true, status: 'limit_reached' });
+              return;
+            }
+            if (hasAmazonOopsModal(afterTxt)) {
+              showKuOverlayBanner(`⚠️ ${labelPrefix}Amazon error ("Oops! Something went wrong") — borrow did NOT succeed.`, 'rgba(180,83,9,0.96)');
+              sendResponse({ ok: true, status: 'oops_error', error: 'Amazon "Oops! Something went wrong" modal' });
               return;
             }
             sendResponse({ ok: true, status: 'clicked', buttonText: targetLabel });
