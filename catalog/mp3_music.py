@@ -583,17 +583,17 @@ def _build_music_index_sync() -> Dict[str, Any]:
                         if not aud_infos:
                             continue
                         has_cover_img = any(os.path.splitext(i.filename)[1].lower() in COVER_IMAGE_EXTENSIONS for i in infos)
+                        fb_artist, fb_album, fb_year = parse_album_container_name(name)
                         first_id3 = {}
-                        if aud_infos[0].filename.lower().endswith('.mp3'):
+                        # Only decompress inner MP3 header if container name lacked an explicit artist
+                        if fb_artist == 'Various Artists' and aud_infos[0].filename.lower().endswith('.mp3'):
                             try:
                                 with zf.open(aud_infos[0], 'r') as zfp:
-                                    first_id3 = parse_id3v2_metadata(zfp.read(8192), extract_apic=False)
+                                    first_id3 = parse_id3v2_metadata(zfp.read(4096), extract_apic=False)
                             except Exception:
                                 first_id3 = {}
                 except Exception:
                     continue
-
-                fb_artist, fb_album, fb_year = parse_album_container_name(name)
                 alb_artist = first_id3.get('artist') or fb_artist
                 alb_title = first_id3.get('album') or fb_album
                 alb_genre = first_id3.get('genre') or ''
@@ -773,7 +773,7 @@ def _hydrate_mem_from_disk_payload(disk_payload: Dict[str, Any], sig: Tuple[Any,
     return mem_data
 
 
-def get_music_catalog_index(force_refresh: bool = False) -> Dict[str, Any]:
+def get_music_catalog_index(force_refresh: bool = False, allow_blocking: bool = False) -> Dict[str, Any]:
     """Return the in-memory or disk-cached MP3/Music index with stale-while-revalidate."""
     now_m = time.monotonic()
     roots = get_mp3_roots()
@@ -804,7 +804,7 @@ def get_music_catalog_index(force_refresh: bool = False) -> Dict[str, Any]:
             except Exception:
                 pass
 
-    if not force_refresh and _MUSIC_INDEX_CACHE['data'] is not None:
+    if not force_refresh and (_MUSIC_INDEX_CACHE['data'] is not None or not allow_blocking):
         if not _MUSIC_INDEX_CACHE.get('_refreshing'):
             _MUSIC_INDEX_CACHE['_refreshing'] = True
 
@@ -816,7 +816,17 @@ def get_music_catalog_index(force_refresh: bool = False) -> Dict[str, Any]:
                     _MUSIC_INDEX_CACHE['_refreshing'] = False
 
             threading.Thread(target=_bg, daemon=True).start()
-        return _MUSIC_INDEX_CACHE['data']
+        if _MUSIC_INDEX_CACHE['data'] is not None:
+            return _MUSIC_INDEX_CACHE['data']
+        return {
+            'building': True,
+            'summary': {'total_tracks': 0, 'total_albums': 0, 'total_artists': 0, 'genres': []},
+            'albums': [],
+            'tracks': [],
+            'artists': [],
+            'album_by_id': {},
+            'track_by_id': {},
+        }
 
     with _INDEX_BUILD_LOCK:
         if not force_refresh and _MUSIC_INDEX_CACHE['data'] is not None and _MUSIC_INDEX_CACHE['sig'] == cur_sig:

@@ -13150,7 +13150,9 @@ class MusicPlayerAPIView(APIView):
 
         force_ref = request.GET.get('refresh') in ('1', 'true', 'yes')
         idx = get_music_catalog_index(force_refresh=force_ref)
-        summary = idx.get('summary') or {}
+        summary = dict(idx.get('summary') or {})
+        if idx.get('building'):
+            summary['building'] = True
 
         if request.GET.get('summary') in ('1', 'true', 'yes'):
             return Response({'ok': True, 'summary': summary})

@@ -552,6 +552,7 @@
                 return;
             }
             if (d.summary) {
+                state.building = Boolean(d.summary.building);
                 const st = document.getElementById('sum-tracks');
                 const sa = document.getElementById('sum-albums');
                 const sr = document.getElementById('sum-artists');
@@ -618,8 +619,12 @@
         }
 
         if (!state.items.length) {
-            box.innerHTML = `<div style="padding:2.5rem; text-align:center; color:#94a3b8; background:rgba(15,23,42,0.55); border-radius:12px;">No matching music found.</div>`;
+            const isBld = Boolean(state.building);
+            box.innerHTML = `<div style="padding:2.5rem; text-align:center; color:#94a3b8; background:rgba(15,23,42,0.55); border-radius:12px;">${isBld ? '<i class="fa-solid fa-spinner fa-spin" style="color:#f472b6;"></i> Indexing NAS MP3s &amp; <code>.zip</code> albums in background — refreshing automatically…' : 'No matching music found.'}</div>`;
             if (pager) pager.innerHTML = '';
+            if (isBld) {
+                setTimeout(() => window.mjLoadPage(state.page), 4000);
+            }
             return;
         }
 
