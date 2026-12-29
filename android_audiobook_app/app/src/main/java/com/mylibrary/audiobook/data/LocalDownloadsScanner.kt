@@ -50,11 +50,44 @@ class LocalDownloadsScanner(
                 }
             }
 
-            found.sortedWith(
-                compareByDescending<Audiobook> { it.bookmarkState?.updatedEpoch ?: 0.0 }
-                    .thenBy { it.title.lowercase() }
-            )
+            found
+                .filterNot { settingsStore.current.isBookHidden(it) }
+                .sortedWith(
+                    compareByDescending<Audiobook> { it.bookmarkState?.updatedEpoch ?: 0.0 }
+                        .thenBy { it.title.lowercase() }
+                )
         }
+
+    /**
+     * Best-effort deletion of local phone audio files (`file://` or SAF `content://`) for a `LOCAL_DOWNLOADS` book.
+     */
+    suspend fun deleteLocalPhoneBookFiles(book: Audiobook): Boolean = withContext(Dispatchers.IO) {
+        var deletedAny = false
+        if (book.dirPath.startsWith("/")) {
+            runCatching {
+                val target = File(book.dirPath)
+                if (target.exists() && target.deleteRecursively()) {
+                    deletedAny = true
+                }
+            }
+        }
+        book.chapters.map { it.uri }.distinct().forEach { uriStr ->
+            runCatching {
+                val u = Uri.parse(uriStr)
+                when (u.scheme?.lowercase()) {
+                    "file" -> {
+                        val f = File(u.path ?: return@runCatching)
+                        if (f.exists() && f.delete()) deletedAny = true
+                    }
+                    "content" -> {
+                        val df = DocumentFile.fromSingleUri(context, u)
+                        if (df != null && df.exists() && df.delete()) deletedAny = true
+                    }
+                }
+            }
+        }
+        deletedAny
+    }
 
     private fun scanDocumentFolder(
         root: DocumentFile,

@@ -58,6 +58,8 @@ Write-Host "Using ANDROID_HOME=$sdkDir" -ForegroundColor DarkGray
 
 Push-Location $PSScriptRoot
 try {
+    $dexArc = Join-Path $PSScriptRoot "app\build\intermediates\project_dex_archive"
+    if (Test-Path $dexArc) { Remove-Item -Recurse -Force $dexArc }
     & $gradleCmd assembleDebug --no-daemon
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $apk = Join-Path $PSScriptRoot "app\build\outputs\apk\debug\app-debug.apk"

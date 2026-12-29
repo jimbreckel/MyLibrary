@@ -4,7 +4,7 @@ services:
   web:
     build: .
     container_name: mylibrary-web
-    command: gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 6 --timeout 180 --max-requests 10000 --max-requests-jitter 1000 core.wsgi:application
+    command: gunicorn --config /app/gunicorn.conf.py core.wsgi:application
     volumes:
       - .:/app
       - /volume1/common/Media/Books:/books
@@ -16,6 +16,8 @@ services:
       - /volume1/jims_documents/Media/xtoAdult:/xtoAdult
       - /volume1/common/Media/Audiobooks:/audiobooks
       - /volume1/common/Media/Videos:/videos:ro
+      - "/volume1/common/Media/MP3 Files (.mp3):/mp3s"
+      - /volume1/common/Media/Music:/music
       - /volume1/common/webdav:/webdav
       - /volume1/syspool_backup/MyLibrary:/backups:ro
     ports:
@@ -24,6 +26,7 @@ services:
       - .env
     environment:
       - DEBUG=False
+      - PYTHONDONTWRITEBYTECODE=0
       - TZ=America/New_York
       - TIME_ZONE=America/New_York
     mem_limit: 6144m

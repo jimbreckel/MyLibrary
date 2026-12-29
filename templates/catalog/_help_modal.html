@@ -19,7 +19,11 @@
                     Single-source PostgreSQL (<code>BookDB</code>) catalog &amp; enrichment pipeline • Press <kbd style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); border-radius:4px; padding:0.05rem 0.35rem; font-size:0.72rem;">Esc</kbd> to close
                 </div>
             </div>
-            <button type="button" id="app-help-modal-close-btn" onclick="window.closeAppHelpModal();"
+                    <button type="button" onclick="window.closeAppHelpModal(); if(window.openInstallAppsModal) window.openInstallAppsModal();"
+                        style="background:rgba(16,185,129,0.18); color:#6ee7b7; border:1px solid rgba(52,211,153,0.48); border-radius:8px; padding:0.4rem 0.8rem; cursor:pointer; font-weight:700; margin-right:0.4rem;">
+                        <i class="fa-brands fa-android"></i> Install Mobile Apps Guide
+                    </button>
+                    <button type="button" id="app-help-modal-close-btn" onclick="window.closeAppHelpModal();"
                 aria-label="Close help modal"
                 style="background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.35); border-radius:8px; padding:0.4rem 0.8rem; cursor:pointer; font-weight:600;">
                 <i class="fa-solid fa-xmark"></i> Close
@@ -39,7 +43,9 @@
                 <a href="{% url 'catalog:unenriched_status' %}" style="color:#7dd3fc;">Unenriched Waterfall &amp; ETA</a> (<code>/mylibrary/unenrichedstatus/</code>) •
                 <a href="{% url 'catalog:status_dashboard' %}" style="color:#7dd3fc;">Pipeline Status</a> (<code>/mylibrary/status/</code>) •
                 <a href="{% url 'catalog:ai_usage_dashboard' %}" style="color:#7dd3fc;">Gemini AI Usage &amp; Cap</a> (<code>/mylibrary/ai-usage/</code>) •
-                <a href="{% url 'catalog:backup_activity_dashboard' %}" style="color:#7dd3fc;">NAS Backup Activity</a> (<code>/mylibrary/backups/</code>).<br>
+                <a href="{% url 'catalog:backup_activity_dashboard' %}" style="color:#7dd3fc;">NAS Backup Activity</a> (<code>/mylibrary/backups/</code>) •
+                <a href="{% url 'catalog:music_jukebox' %}" style="color:#f472b6;">Music / MP3 Jukebox</a> (<code>/mylibrary/music/</code>).<br>
+                • <strong>3 Standalone Android Companion Apps (tap 📱 Install Apps):</strong> <strong>MyLibrary Audio</strong> (<code>com.mylibrary.audiobook</code> — M4B/MP3 audiobooks, TTC audio courses &amp; Read-to-Me TTS with synced bookmarks), <strong>MyLibrary Video</strong> (<code>com.mylibrary.video</code> — Packt &amp; TTC video courses with synced bookmarks/notes), and <strong>MyLibrary Music</strong> (<code>com.mylibrary.music</code> — bookmark-free on-demand MP3 &amp; <code>.zip</code> album jukebox with offline caching).<br>
                 • <strong>Virtual Bookshelves:</strong> Browse <em>Interesting Books</em>, <em>Bad Metadata</em>, <em>Bookmarked &amp; Reading</em> (<code>100% Read</code>, <code>Unread &lt;100%</code>, <code>Reading 1–99%</code>), <em>Highlights &amp; Notes (.an)</em>, <em>Enriched Books</em>, <em>Missing / Text Cover</em>, <em>Needs Enriching</em>, <em>In Review</em> &amp; <em>No Match</em> (with <strong>⇄ Check &amp; Fix Switched</strong> and <strong>✨ Batch AI Expand &amp; Synopsis</strong>), <em>Quarantined</em>, <em>Audiobooks</em>, <em>Removed Protection (nodrm)</em>, <em>Packt Books</em>, <em>Moved to toMags</em>, <em>Recently Published (1 Yr)</em>, and <em>Amazon / Kindle+ / Audible</em> shelves.<br>
                 • <strong>Table of Contents Extraction (<code>catalog_periodical_toc</code>):</strong> Trigger via <strong>📑 TOC</strong> on cards, <strong>Extract Table of Contents</strong> in <strong>View Details</strong> (all item types), <strong>AI Extract TOC</strong> before enriching, or bulk <strong>📑 Batch AI Extract TOCs</strong> (+ <strong>∞ Auto-Loop</strong>).<br>
                 • <strong>OPDS 1.2 &amp; Calibre Server (<code>/mylibrary/opds/?v=2</code>):</strong> Point <strong>Moon+ Reader</strong> at <code>http://192.168.1.43:8080/mylibrary/opds/?v=2</code> (or <code>/opds/packt/</code>). Unenriched downloads auto-enrich on the fly and migrate Moon+ WebDAV <code>.po</code> / <code>.an</code> bookmarks.
@@ -138,6 +144,8 @@ python calibre_moon_sync.py moon-only --apply                         # Also pas
                 GET|POST /mylibrary/api/book-preview/ (Peek &amp; AI Vision)<br>
                 GET|POST /mylibrary/api/duplicates/ (Duplicates API)<br>
                 GET|POST /mylibrary/api/ai-usage/ (Quota &amp; Model Config)<br>
+                GET|POST /mylibrary/api/audiobook/ &amp; /api/video/<br>
+                GET|POST /mylibrary/api/music/ (On-Demand MP3 Jukebox)<br>
                 GET  /mylibrary/api/unenriched-status/ (Waterfall &amp; ETA)<br>
                 GET  /mylibrary/api/status/ &amp; /mylibrary/opds/?v=2
             </div>

@@ -41,9 +41,11 @@ class AudiobookWidgetProvider : AppWidgetProvider() {
                     val pending = goAsync()
                     CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                         try {
+                            val curSettings = app.settingsStore.current
                             val localBms = app.bookmarkRepository.loadAllLocal()
-                            val candidates = app.downloader.listDownloadedBooks(localBms) +
-                                app.localScanner.scanLocalDownloads(localBms)
+                            val candidates = (app.downloader.listDownloadedBooks(localBms) +
+                                app.localScanner.scanLocalDownloads(localBms))
+                                .filterNot { curSettings.isBookHidden(it) }
                             val recent = candidates.maxByOrNull { it.bookmarkState?.updatedEpoch ?: 0.0 }
                             if (recent != null && recent.chapters.isNotEmpty()) {
                                 ctrl.openAudiobook(recent, autoPlay = true)

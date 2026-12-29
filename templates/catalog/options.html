@@ -297,6 +297,11 @@
                 <i class="fa-solid fa-rotate-left"></i>
                 <span>Reset All Defaults</span>
             </button>
+            <button type="button" class="opts-btn" onclick="if(window.openInstallAppsModal) window.openInstallAppsModal();"
+                style="border-color: rgba(74, 222, 128, 0.5); color: #86efac;">
+                <i class="fa-brands fa-android"></i>
+                <span>Install Mobile Apps</span>
+            </button>
             <a href="{% url 'catalog:status_dashboard' %}" class="opts-btn">
                 <i class="fa-solid fa-chart-line"></i>
                 <span>Status Dashboard</span>

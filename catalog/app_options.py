@@ -129,6 +129,26 @@ APP_OPTION_DEFS: List[Dict[str, Any]] = [
         'description': 'Enable the card multi-select toggle button and floating action bar (Interesting, Add Tag, Queue Read-to-Me).',
         'icon': 'fa-square-check',
     },
+    {
+        'key': 'open_access_catalog_enabled',
+        'default': True,
+        'group': 'organization',
+        'group_title': 'Series & Catalog Organization',
+        'group_icon': 'fa-layer-group',
+        'label': 'Open-Access & Public-Domain Book Discovery',
+        'description': 'Search and 1-click import DRM-free EPUB/PDF books from Standard Ebooks, Project Gutenberg, Open Library / Internet Archive, and DOAB / OpenAlex directly to your NAS.',
+        'icon': 'fa-globe',
+    },
+    {
+        'key': 'video_courses_enabled',
+        'default': True,
+        'group': 'organization',
+        'group_title': 'Series & Catalog Organization',
+        'group_icon': 'fa-layer-group',
+        'label': 'Video Courses Shelf, Web Video Player & Android Sync',
+        'description': 'Show the Video Courses shelf, auto-parse Packt Video .zip archives into streamable lessons, and sync resume bookmarks & notes with the MyLibrary Video Android app.',
+        'icon': 'fa-film',
+    },
     # ── Moon+ Sync & Gemini AI Tools ──
     {
         'key': 'moon_sync_enabled',

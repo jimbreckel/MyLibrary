@@ -295,7 +295,7 @@ class AudiobookPlayerController(
                     )
                     openAudiobook(
                         offlineCopy.copy(bookmarkState = savedBm),
-                        autoPlay = true,
+                        autoPlay = curSt.isPlaying,
                         preferBookBookmarkState = true,
                     )
                     return
@@ -334,7 +334,7 @@ class AudiobookPlayerController(
         }
     }
 
-    fun openAudiobook(book: Audiobook, autoPlay: Boolean = true, preferBookBookmarkState: Boolean = false) {
+    fun openAudiobook(book: Audiobook, autoPlay: Boolean = false, preferBookBookmarkState: Boolean = false) {
         if (book.chapters.isEmpty()) return
         val preserveFeedback = if (_state.value.currentBook?.id == book.id) _state.value.bookmarkSyncFeedback else null
         val preserveFeedbackErr = if (_state.value.currentBook?.id == book.id) _state.value.bookmarkSyncFeedbackIsError else false
@@ -430,6 +430,7 @@ class AudiobookPlayerController(
             }
 
             mc.playbackParameters = PlaybackParameters(rate)
+            mc.playWhenReady = shouldPlay
             mc.prepare()
             if (shouldPlay) {
                 mc.play()
@@ -461,7 +462,9 @@ class AudiobookPlayerController(
                 bookmarkSyncFeedback = preserveFeedback,
                 bookmarkSyncFeedbackIsError = preserveFeedbackErr,
                 saveStatusText = when {
-                    alreadyAtEnd -> "✓ At End of Book — Tap Restart or Play to listen from Ch. 1"
+                    alreadyAtEnd -> "✓ At End of Book — Tap Play to listen from Ch. 1"
+                    !shouldPlay && mergedBm != null -> "Paused at Ch.${resumeChapter + 1} @ ${formatHms(displayPosSec)} — tap Play"
+                    !shouldPlay -> "Ready at Ch.${resumeChapter + 1} — tap Play"
                     mergedBm != null -> "Resumed Ch.${resumeChapter + 1} @ ${formatHms(displayPosSec)}"
                     else -> "Auto-saving position"
                 },
@@ -473,13 +476,74 @@ class AudiobookPlayerController(
         }
     }
 
-    fun updateCurrentBookSceneIllustrations(bookId: String, scenes: List<SceneIllustration>) {
-        if (scenes.isEmpty()) return
+    fun updateCurrentBookSceneIllustrations(
+        bookId: String,
+        scenes: List<SceneIllustration>,
+        allowEmpty: Boolean = false,
+    ) {
+        if (scenes.isEmpty() && !allowEmpty) return
         _state.update { st ->
             val cur = st.currentBook ?: return@update st
             if (cur.id != bookId) st else st.copy(currentBook = cur.copy(sceneIllustrations = scenes))
         }
     }
+
+    private suspend fun resolveServerAudiobookId(book: Audiobook): String? {
+        val client = apiClient ?: return null
+        if (book.source != AudiobookSource.LOCAL_DOWNLOADS) return book.id
+        val q = book.title.trim()
+        if (q.isBlank()) return null
+        val candidates = client.fetchAudiobookList(query = q, perPage = 10).getOrNull()?.first.orEmpty()
+        val matched = candidates.firstOrNull {
+            (book.webdavKey.isNotBlank() && it.webdavKey == book.webdavKey) ||
+                it.title.equals(q, ignoreCase = true)
+        } ?: candidates.firstOrNull()
+        return matched?.id
+    }
+
+    suspend fun redoSceneIllustration(sceneId: String, customPrompt: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val client = apiClient ?: return@withContext Result.failure(IllegalStateException("API client unavailable"))
+            val book = _state.value.currentBook ?: return@withContext Result.failure(IllegalStateException("No active book"))
+            val targetId = resolveServerAudiobookId(book)
+                ?: return@withContext Result.failure(IllegalStateException("Could not match book on server"))
+
+            client.regenerateSceneOnServer(targetId, sceneId, customPrompt).getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+            val freshScenes = client.fetchAudiobookDetail(targetId).getOrNull()?.sceneIllustrations.orEmpty()
+            val finalScenes = if (book.source != AudiobookSource.LOCAL_DOWNLOADS && downloader?.isDownloaded(book.id) == true) {
+                downloader.syncSceneIllustrationsForDownload(book.id, freshScenes)
+            } else {
+                freshScenes
+            }
+            withContext(Dispatchers.Main.immediate) {
+                updateCurrentBookSceneIllustrations(book.id, finalScenes, allowEmpty = true)
+            }
+            Result.success("✓ Scene updated & [Illustrated].epub rebuilt")
+        }
+
+    suspend fun removeSceneIllustration(sceneId: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val client = apiClient ?: return@withContext Result.failure(IllegalStateException("API client unavailable"))
+            val book = _state.value.currentBook ?: return@withContext Result.failure(IllegalStateException("No active book"))
+            val targetId = resolveServerAudiobookId(book)
+                ?: return@withContext Result.failure(IllegalStateException("Could not match book on server"))
+
+            client.deleteSceneOnServer(targetId, sceneId).getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+            val freshScenes = client.fetchAudiobookDetail(targetId).getOrNull()?.sceneIllustrations.orEmpty()
+            val finalScenes = if (book.source != AudiobookSource.LOCAL_DOWNLOADS && downloader?.isDownloaded(book.id) == true) {
+                downloader.syncSceneIllustrationsForDownload(book.id, freshScenes, allowEmptyClear = true)
+            } else {
+                freshScenes
+            }
+            withContext(Dispatchers.Main.immediate) {
+                updateCurrentBookSceneIllustrations(book.id, finalScenes, allowEmpty = true)
+            }
+            Result.success("✓ Removed scene (${finalScenes.size} remaining)")
+        }
 
     private fun autoPullSceneIllustrationsForBook(book: Audiobook) {
         sceneSyncJob?.cancel()
@@ -541,15 +605,15 @@ class AudiobookPlayerController(
         }
     }
 
-    fun restartBook(autoPlay: Boolean = true) {
+    fun restartBook(autoPlay: Boolean = false) {
         jumpToChapter(0, startSec = 0.0, autoPlay = autoPlay, recordUndo = true)
-        _state.update { it.copy(saveStatusText = "Restarted from Ch. 1 @ 0:00") }
+        _state.update { it.copy(saveStatusText = "Reset to Ch. 1 @ 0:00" + if (autoPlay) "" else " — tap Play") }
     }
 
-    fun replayCurrentChapter(autoPlay: Boolean = true) {
+    fun replayCurrentChapter(autoPlay: Boolean = false) {
         val chIdx = _state.value.chapterIndex
         jumpToChapter(chIdx, startSec = 0.0, autoPlay = autoPlay, recordUndo = true)
-        _state.update { it.copy(saveStatusText = "Replaying Ch. ${chIdx + 1} @ 0:00") }
+        _state.update { it.copy(saveStatusText = "Reset Ch. ${chIdx + 1} @ 0:00" + if (autoPlay) "" else " — tap Play") }
     }
 
     fun togglePlayPause() {
@@ -645,7 +709,8 @@ class AudiobookPlayerController(
         val snap = _state.value.undoJump ?: return
         undoClearJob?.cancel()
         _state.update { it.copy(undoJump = null) }
-        jumpToChapter(snap.chapterIndex, snap.positionSec, autoPlay = true, recordUndo = false)
+        val keepPlaying = controller?.isPlaying == true
+        jumpToChapter(snap.chapterIndex, snap.positionSec, autoPlay = keepPlaying, recordUndo = false)
         _state.update {
             it.copy(saveStatusText = "Restored Ch.${snap.chapterIndex + 1} @ ${formatHms(snap.positionSec)}")
         }
@@ -779,21 +844,22 @@ class AudiobookPlayerController(
             return
         }
         val prevIdx = (idx - 1).coerceAtLeast(0)
-        jumpToChapter(prevIdx, startSec = 0.0, autoPlay = prevIdx != idx || mc.isPlaying, recordUndo = prevIdx != idx)
+        jumpToChapter(prevIdx, startSec = 0.0, autoPlay = mc.isPlaying, recordUndo = prevIdx != idx)
     }
 
     fun nextChapter() {
         val book = _state.value.currentBook ?: return
         val nextIdx = _state.value.chapterIndex + 1
         if (nextIdx < book.chapters.size) {
-            jumpToChapter(nextIdx, startSec = 0.0, autoPlay = true, recordUndo = true)
+            val keepPlaying = controller?.isPlaying == true
+            jumpToChapter(nextIdx, startSec = 0.0, autoPlay = keepPlaying, recordUndo = true)
         }
     }
 
     fun jumpToChapter(
         chapterIndex: Int,
         startSec: Double = 0.0,
-        autoPlay: Boolean = true,
+        autoPlay: Boolean = false,
         recordUndo: Boolean = true,
     ) {
         val mc = controller ?: return
@@ -814,10 +880,15 @@ class AudiobookPlayerController(
         } else {
             mc.seekTo(clamped, offsetMs)
         }
+        mc.playWhenReady = autoPlay
         if (mc.playbackState == Player.STATE_IDLE || mc.playbackState == Player.STATE_ENDED) {
             mc.prepare()
         }
-        if (autoPlay) mc.play()
+        if (autoPlay) {
+            mc.play()
+        } else {
+            mc.pause()
+        }
         applyOptimisticPosition(
             book = book,
             chapterIdx = clamped,
@@ -826,9 +897,7 @@ class AudiobookPlayerController(
             atEndOfBook = false,
             holdMs = if (autoPlay) 2000L else 8000L,
         )
-        if (autoPlay) {
-            _state.update { it.copy(isPlaying = true) }
-        }
+        _state.update { it.copy(isPlaying = autoPlay) }
         persistPosition()
         pushWidgetUpdate(force = true)
     }
@@ -855,7 +924,8 @@ class AudiobookPlayerController(
     }
 
     fun jumpToBookmark(pin: BookmarkPin) {
-        jumpToChapter(pin.chapterIndex, pin.positionSec, autoPlay = true)
+        val keepPlaying = controller?.isPlaying == true
+        jumpToChapter(pin.chapterIndex, pin.positionSec, autoPlay = keepPlaying)
         _state.update {
             it.copy(
                 saveStatusText = "Jumped to Ch.${pin.chapterIndex + 1} @ ${formatHms(pin.positionSec)}",
@@ -950,7 +1020,6 @@ class AudiobookPlayerController(
         }
         refreshShakeListenerState()
         persistPosition("🕒 Sleep Timer Started (${mins}m)")
-        controller?.let { if (!it.isPlaying) it.play() }
 
         sleepTimerJob = scope.launch {
             while (isActive) {
@@ -1263,6 +1332,26 @@ class AudiobookPlayerController(
                 bookmarkSyncFeedbackIsError = false,
             )
         }
+    }
+
+    fun closeBookIfMatching(bookId: String, webdavKey: String = "") {
+        val cur = _state.value.currentBook ?: return
+        val matches = (bookId.isNotBlank() && cur.id == bookId) ||
+            (webdavKey.isNotBlank() && cur.webdavKey == webdavKey)
+        if (!matches) return
+        openBookJob?.cancel()
+        sceneSyncJob?.cancel()
+        cancelSleepTimer()
+        controller?.let { mc ->
+            mc.playWhenReady = false
+            mc.pause()
+            mc.stop()
+            mc.clearMediaItems()
+        }
+        _state.value = PlayerUiState(
+            volumeBoostDb = settingsStore.current.volumeBoostDb,
+            skipSilence = settingsStore.current.skipSilence,
+        )
     }
 
     fun release() {

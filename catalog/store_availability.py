@@ -353,6 +353,11 @@ def get_read_catalog_item_ids_set(force_refresh: bool = False, allow_blocking: b
                 _rebuild_read_catalog_item_ids_sync()
             finally:
                 _READ_ITEMS_CACHE['refreshing'] = False
+                try:
+                    from .pg_scanner_db import close_thread_scanner_db
+                    close_thread_scanner_db()
+                except Exception:
+                    pass
         threading.Thread(target=_bg, name='store-avail-read-set', daemon=True).start()
     return _READ_ITEMS_CACHE['read_ids']
 
@@ -648,6 +653,11 @@ def get_already_ku_or_audio_exclusion_sets(
                 _rebuild_exclusion_sets_sync()
             finally:
                 _EXCL_REFRESHING = False
+                try:
+                    from .pg_scanner_db import close_thread_scanner_db
+                    close_thread_scanner_db()
+                except Exception:
+                    pass
         threading.Thread(target=_bg, name='store-avail-excl-set', daemon=True).start()
     return _EXCLUSION_CACHE
 
@@ -1702,6 +1712,17 @@ def get_store_availability_counts(force_refresh: bool = False) -> Dict[str, int]
     if not force_refresh and now_m < exp_at:
         return _AVAIL_COUNTS_CACHE['data']
 
+    if not force_refresh and exp_at == 0.0:
+        disk = _load_fast_sets_disk_cache()
+        disk_cnts = disk.get('avail_counts')
+        if isinstance(disk_cnts, dict) and 'ku_any_count' in disk_cnts:
+            age = max(0.0, time.time() - float(disk.get('avail_counts_saved_at') or disk.get('saved_at') or 0.0))
+            _AVAIL_COUNTS_CACHE['data'] = dict(disk_cnts)
+            if age < 180.0:
+                _AVAIL_COUNTS_CACHE['expires_at'] = now_m + (180.0 - age)
+                return _AVAIL_COUNTS_CACHE['data']
+            exp_at = 1.0  # Trigger async stale-while-revalidate below
+
     if not force_refresh and exp_at > 0.0 and _AVAIL_COUNTS_CACHE.get('data'):
         if not _AVAIL_COUNTS_CACHE.get('_refreshing'):
             _AVAIL_COUNTS_CACHE['_refreshing'] = True
@@ -1713,6 +1734,11 @@ def get_store_availability_counts(force_refresh: bool = False) -> Dict[str, int]
                     pass
                 finally:
                     _AVAIL_COUNTS_CACHE['_refreshing'] = False
+                    try:
+                        from .pg_scanner_db import close_thread_scanner_db
+                        close_thread_scanner_db()
+                    except Exception:
+                        pass
 
             threading.Thread(target=_bg_refresh_avail_counts, daemon=True).start()
         return _AVAIL_COUNTS_CACHE['data']
@@ -1804,8 +1830,12 @@ def get_store_availability_counts(force_refresh: bool = False) -> Dict[str, int]
         'series_count': series_cnt,
         'next_in_series_count': next_in_series_cnt,
     }
-    _AVAIL_COUNTS_CACHE['expires_at'] = now_m + 120.0
+    _AVAIL_COUNTS_CACHE['expires_at'] = now_m + 180.0
     _AVAIL_COUNTS_CACHE['data'] = data
+    _save_fast_sets_disk_cache({
+        'avail_counts': data,
+        'avail_counts_saved_at': time.time(),
+    })
     return data
 
 

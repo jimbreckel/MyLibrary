@@ -306,6 +306,8 @@ def compute_top_folder_from_path(file_path: str) -> str:
         return 'Archive-X'
     if fp.startswith('/audiobooks/') or fp.startswith('/volume1/common/Media/Audiobooks/'):
         return 'Audiobooks'
+    if fp.startswith('/videos/') or fp.startswith('/volume1/common/Media/Videos/'):
+        return 'Videos'
     return ''
 
 
@@ -430,6 +432,7 @@ class CatalogItem(models.Model):
         ('KINDLE', 'Kindle Title'),
         ('AUDIBLE', 'Audible Title'),
         ('AUDIOBOOK', 'Audiobook'),
+        ('VIDEO', 'Video'),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -507,23 +510,35 @@ class CatalogItem(models.Model):
                 get_file_tags,
                 is_file_enriched,
             )
+            cache_warm = len(_ENRICHED_PATHS_CACHE.get('paths_set') or ()) >= 100
             excl_set = _ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids_set')
-            item_in_processed = (not isinstance(excl_set, set)) or (not excl_set) or (self.id in excl_set)
+            item_in_processed = (
+                ((not isinstance(excl_set, set)) or (not excl_set) or (self.id in excl_set))
+                if cache_warm
+                else False
+            )
         except Exception:
             is_file_enriched = lambda p: False
             get_file_tags = lambda p: []
             get_file_enrich_diagnostic = lambda p: None
+            cache_warm = False
             item_in_processed = False
         out = []
         pre_diag = getattr(self, 'enrich_diag', '_unset')
         for f in list(self.files.all())[:25]:
-            enr = bool(is_file_enriched(f.file_path)) if item_in_processed else False
-            if enr or not item_in_processed:
+            pre_enr = getattr(f, '_precomputed_is_enriched', None)
+            if pre_enr is not None:
+                enr = bool(pre_enr)
+            elif cache_warm and item_in_processed:
+                enr = bool(is_file_enriched(f.file_path))
+            else:
+                enr = False
+            if enr or (not item_in_processed and pre_diag == '_unset'):
                 diag = None
             elif pre_diag != '_unset':
                 diag = pre_diag
             else:
-                diag = get_file_enrich_diagnostic(f.file_path)
+                diag = get_file_enrich_diagnostic(f.file_path) if cache_warm else None
             out.append({
                 'id': str(f.id),
                 'file_name': f.file_name,
@@ -541,7 +556,7 @@ class CatalogItem(models.Model):
                 'is_enriched': enr,
                 'enrich_status': (diag or {}).get('status', ''),
                 'enrich_error': (diag or {}).get('error', ''),
-                'tags': get_file_tags(f.file_path) if item_in_processed else [],
+                'tags': get_file_tags(f.file_path) if enr else [],
                 'top_folder': compute_top_folder_from_path(f.file_path),
                 'periodical_series': compute_periodical_series_from_path(f.file_path),
             })
@@ -718,7 +733,7 @@ class FileLocation(models.Model):
     )
     
     file_path = models.TextField()  # Paths can be very long (especially on networks)
-    file_name = models.CharField(max_length=512)
+    file_name = models.CharField(max_length=512, db_index=True)
     file_size = models.BigIntegerField()  # Bytes
     file_format = models.CharField(max_length=16, db_index=True) # EPUB, PDF, MOBI, etc.
     

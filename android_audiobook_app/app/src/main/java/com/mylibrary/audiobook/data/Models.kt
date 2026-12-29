@@ -474,6 +474,13 @@ data class Audiobook(
     val sceneIllustrations: List<SceneIllustration> = emptyList(),
 )
 
+data class HiddenPhoneBook(
+    val id: String,
+    val webdavKey: String,
+    val title: String,
+    val authors: String = "",
+)
+
 enum class SleepTimerMode {
     OFF,
     MINUTES,

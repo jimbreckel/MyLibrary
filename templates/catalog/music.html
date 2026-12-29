@@ -1,0 +1,1006 @@
+{% extends 'catalog/base.html' %}
+{% load static humanize %}
+
+{% block title %}MyLibrary Music — On-Demand MP3 Jukebox{% endblock %}
+
+{% block extra_css %}
+<style>
+    .music-shell {
+        max-width: 1520px;
+        margin: 0 auto;
+        padding-bottom: 112px;
+    }
+    .music-topbar {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.85rem;
+        padding: 1rem 1.2rem;
+        background: rgba(15, 23, 42, 0.78);
+        border: 1px solid rgba(244, 114, 182, 0.35);
+        border-radius: 16px;
+        backdrop-filter: blur(12px);
+        margin-bottom: 0.9rem;
+    }
+    .music-brand {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+    }
+    .music-brand-icon {
+        width: 44px;
+        height: 44px;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #db2777, #9333ea);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #fff;
+        font-size: 1.25rem;
+        box-shadow: 0 8px 22px rgba(219, 39, 119, 0.35);
+    }
+    .music-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        padding: 0.42rem 0.8rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        background: rgba(30, 41, 59, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        color: #e2e8f0;
+        text-decoration: none;
+        cursor: pointer;
+        transition: all 0.16s ease;
+    }
+    .music-pill:hover {
+        border-color: rgba(244, 114, 182, 0.65);
+        transform: translateY(-1px);
+    }
+    .music-pill.primary {
+        background: linear-gradient(135deg, #db2777, #7c3aed);
+        border-color: rgba(249, 168, 212, 0.75);
+        color: #fff;
+    }
+    .music-controls-card {
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        border-radius: 14px;
+        padding: 0.85rem 1rem;
+        margin-bottom: 0.9rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.7rem;
+    }
+    .music-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+    }
+    .music-tab-btn {
+        padding: 0.48rem 0.95rem;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        background: rgba(30, 41, 59, 0.65);
+        color: #cbd5e1;
+        font-size: 0.82rem;
+        font-weight: 700;
+        cursor: pointer;
+    }
+    .music-tab-btn.active {
+        background: rgba(219, 39, 119, 0.26);
+        border-color: rgba(244, 114, 182, 0.8);
+        color: #fce7f3;
+    }
+    .genre-strip {
+        display: flex;
+        gap: 0.38rem;
+        overflow-x: auto;
+        padding-bottom: 0.2rem;
+    }
+    .genre-chip {
+        white-space: nowrap;
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 0.22rem 0.62rem;
+        border-radius: 999px;
+        background: rgba(30, 41, 59, 0.7);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        color: #cbd5e1;
+        cursor: pointer;
+    }
+    .genre-chip.active {
+        background: rgba(236, 72, 153, 0.28);
+        border-color: #f472b6;
+        color: #fff;
+    }
+    .track-list {
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
+    }
+    .track-row {
+        display: grid;
+        grid-template-columns: 42px minmax(180px, 2fr) minmax(130px, 1.3fr) minmax(130px, 1.3fr) 76px 96px;
+        align-items: center;
+        gap: 0.7rem;
+        padding: 0.5rem 0.75rem;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .track-row:hover {
+        background: rgba(30, 41, 59, 0.88);
+        border-color: rgba(244, 114, 182, 0.42);
+    }
+    .track-row.playing {
+        background: rgba(219, 39, 119, 0.2);
+        border-color: rgba(244, 114, 182, 0.82);
+    }
+    @media (max-width: 860px) {
+        .track-row {
+            grid-template-columns: 38px minmax(0, 1fr) 62px 74px;
+        }
+        .track-col-album, .track-col-artist-sep {
+            display: none;
+        }
+    }
+    .album-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+        gap: 0.9rem;
+    }
+    .album-card {
+        background: rgba(15, 23, 42, 0.78);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 13px;
+        padding: 0.75rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.55rem;
+        transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .album-card:hover {
+        transform: translateY(-2px);
+        border-color: rgba(244, 114, 182, 0.55);
+    }
+    .album-art-box {
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        border-radius: 10px;
+        overflow: hidden;
+        background: linear-gradient(135deg, #1e1b4b 0%, #500724 100%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        position: relative;
+        cursor: pointer;
+    }
+    .album-art-box img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+    }
+    .artist-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+        gap: 0.7rem;
+    }
+    .artist-card {
+        background: rgba(15, 23, 42, 0.76);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 11px;
+        padding: 0.75rem 0.9rem;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.6rem;
+    }
+    .artist-card:hover {
+        border-color: rgba(244, 114, 182, 0.6);
+        background: rgba(30, 41, 59, 0.85);
+    }
+    .player-dock {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 9990;
+        background: rgba(2, 6, 23, 0.94);
+        border-top: 1px solid rgba(244, 114, 182, 0.42);
+        backdrop-filter: blur(16px);
+        padding: 0.65rem 1.2rem;
+        box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.7);
+    }
+    .player-dock-inner {
+        max-width: 1520px;
+        margin: 0 auto;
+        display: grid;
+        grid-template-columns: minmax(180px, 1.2fr) minmax(260px, 2fr) minmax(150px, 1fr);
+        align-items: center;
+        gap: 1rem;
+    }
+    @media (max-width: 860px) {
+        .player-dock-inner {
+            grid-template-columns: 1fr;
+            gap: 0.45rem;
+        }
+    }
+    .dock-btn {
+        background: rgba(30, 41, 59, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        color: #f8fafc;
+        width: 36px;
+        height: 36px;
+        border-radius: 999px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+    }
+    .dock-btn.play-main {
+        width: 44px;
+        height: 44px;
+        background: linear-gradient(135deg, #db2777, #9333ea);
+        border-color: rgba(249, 168, 212, 0.8);
+        font-size: 1rem;
+    }
+    .dock-btn.active-toggle {
+        background: rgba(236, 72, 153, 0.3);
+        border-color: #f472b6;
+        color: #fbcfe8;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="music-shell">
+    <!-- Top Header -->
+    <div class="music-topbar">
+        <div class="music-brand">
+            <div class="music-brand-icon"><i class="fa-solid fa-music"></i></div>
+            <div>
+                <h1 style="margin:0; font-size:1.25rem; color:#f8fafc;">MyLibrary Music Jukebox</h1>
+                <div style="font-size:0.78rem; color:#94a3b8;">
+                    On-demand bookmark-free MP3 &amp; <code>.zip</code> album player &bull;
+                    <strong id="sum-tracks" style="color:#fbcfe8;">{{ music_summary.total_tracks|default:0|intcomma }}</strong> songs &bull;
+                    <strong id="sum-albums" style="color:#e9d5ff;">{{ music_summary.total_albums|default:0|intcomma }}</strong> albums &bull;
+                    <strong id="sum-artists" style="color:#bae6fd;">{{ music_summary.total_artists|default:0|intcomma }}</strong> artists
+                </div>
+            </div>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:0.45rem; align-items:center;">
+            <button type="button" class="music-pill primary" onclick="window.mjShuffleAll();">
+                <i class="fa-solid fa-shuffle"></i> Shuffle All
+            </button>
+            <button type="button" class="music-pill" onclick="window.mjRescanLibrary(this);" title="Rescan U:\Media\MP3 Files (.mp3)">
+                <i class="fa-solid fa-arrows-rotate" style="color:#4ade80;"></i> <span>Rescan MP3s</span>
+            </button>
+            <a href="/mylibrary/api/music/?app_apk=1" class="music-pill" style="border-color:rgba(74,222,128,0.5);" title="Download standalone MyLibrary Music Android APK">
+                <i class="fa-brands fa-android" style="color:#4ade80;"></i> Get Android APK
+            </a>
+            <button type="button" class="music-pill" onclick="if(window.openInstallAppsModal) window.openInstallAppsModal();">
+                <i class="fa-solid fa-mobile-screen-button" style="color:#38bdf8;"></i> Install Guide
+            </button>
+            <a href="{% url 'catalog:dashboard' %}" class="music-pill">
+                <i class="fa-solid fa-arrow-left"></i> Back to Books
+            </a>
+        </div>
+    </div>
+
+    <!-- Tabs, Search, Sort & Genre Filter Strip -->
+    <div class="music-controls-card">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.65rem;">
+            <div class="music-tabs">
+                <button type="button" class="music-tab-btn active" id="tab-tracks" onclick="window.mjSwitchMode('tracks');">
+                    <i class="fa-solid fa-music"></i> All Songs
+                </button>
+                <button type="button" class="music-tab-btn" id="tab-albums" onclick="window.mjSwitchMode('albums');">
+                    <i class="fa-solid fa-compact-disc"></i> Albums &amp; .zips
+                </button>
+                <button type="button" class="music-tab-btn" id="tab-artists" onclick="window.mjSwitchMode('artists');">
+                    <i class="fa-solid fa-microphone"></i> Artists
+                </button>
+                <button type="button" class="music-tab-btn" id="tab-queue" onclick="window.mjSwitchMode('queue');">
+                    <i class="fa-solid fa-list-ol"></i> Up Next (<span id="queue-count-badge">0</span>)
+                </button>
+            </div>
+
+            <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; flex:1; justify-content:flex-end; min-width:260px;">
+                <div style="position:relative; flex:1; max-width:420px; min-width:200px;">
+                    <i class="fa-solid fa-magnifying-glass" style="position:absolute; left:0.75rem; top:50%; transform:translateY(-50%); color:#94a3b8; font-size:0.82rem;"></i>
+                    <input type="text" id="search-input" placeholder="Search songs, artists, albums, year…"
+                        oninput="window.mjScheduleSearch();"
+                        style="width:100%; background:#020617; border:1px solid rgba(148,163,184,0.34); color:#f8fafc; border-radius:10px; padding:0.46rem 2rem 0.46rem 2.15rem; font-size:0.84rem;">
+                    <button type="button" onclick="window.mjClearFilters();" title="Clear search &amp; filters"
+                        style="position:absolute; right:0.45rem; top:50%; transform:translateY(-50%); background:none; border:none; color:#94a3b8; cursor:pointer;">
+                        <i class="fa-solid fa-xmark"></i>
+                    </button>
+                </div>
+                <select id="mj-sort-select" onchange="window.mjLoadPage(1);"
+                    style="background:#020617; border:1px solid rgba(148,163,184,0.34); color:#e2e8f0; border-radius:10px; padding:0.46rem 0.65rem; font-size:0.8rem; font-weight:600;">
+                    <option value="">Sort: Artist / Album</option>
+                    <option value="title">Sort: Title (A–Z)</option>
+                    <option value="recent">Sort: Recently Added</option>
+                    <option value="year">Sort: Year (Newest)</option>
+                    <option value="random">Sort: Random Mix</option>
+                </select>
+            </div>
+        </div>
+
+        <!-- Active Filter Banner -->
+        <div id="mj-active-filter-bar" style="display:none; align-items:center; gap:0.5rem; flex-wrap:wrap; font-size:0.78rem; color:#fbcfe8;"></div>
+
+        <!-- Genre Quick-Filter Chips -->
+        <div id="mj-genre-strip" class="genre-strip"></div>
+    </div>
+
+    <!-- Album Detail Drawer (when clicking into an album) -->
+    <div id="mj-album-drawer" style="display:none; background:rgba(15,23,42,0.86); border:1px solid rgba(244,114,182,0.45); border-radius:14px; padding:1rem; margin-bottom:0.9rem;"></div>
+
+    <!-- Results Region -->
+    <div id="mj-results-info" style="font-size:0.78rem; color:#94a3b8; margin-bottom:0.55rem; display:flex; justify-content:space-between; align-items:center;"></div>
+    <div id="mj-results-box"></div>
+
+    <!-- Pagination -->
+    <div id="mj-pager" style="display:flex; justify-content:center; align-items:center; gap:0.6rem; margin-top:1rem;"></div>
+</div>
+
+<!-- Sticky Bottom Audio Transport Dock -->
+<div class="player-dock">
+    <audio id="mj-audio" preload="auto"></audio>
+    <div class="player-dock-inner">
+        <!-- Now Playing Info -->
+        <div style="display:flex; align-items:center; gap:0.7rem; min-width:0;">
+            <div id="dock-art" style="width:48px; height:48px; border-radius:9px; background:linear-gradient(135deg,#311042,#831843); display:flex; align-items:center; justify-content:center; overflow:hidden; flex-shrink:0; border:1px solid rgba(244,114,182,0.4);">
+                <i class="fa-solid fa-music" style="color:#f472b6;"></i>
+            </div>
+            <div style="min-width:0;">
+                <div id="dock-title" style="font-size:0.88rem; font-weight:800; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Tap any song or Shuffle All to play</div>
+                <div id="dock-sub" style="font-size:0.75rem; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">On-demand playback &bull; No bookmarks saved</div>
+            </div>
+        </div>
+
+        <!-- Transport & Scrub Bar -->
+        <div style="display:flex; flex-direction:column; gap:0.3rem;">
+            <div style="display:flex; align-items:center; justify-content:center; gap:0.55rem;">
+                <button type="button" id="btn-dock-shuffle" class="dock-btn" onclick="window.mjToggleShuffle();" title="Toggle Shuffle">
+                    <i class="fa-solid fa-shuffle"></i>
+                </button>
+                <button type="button" class="dock-btn" onclick="window.mjPrev();" title="Previous Track">
+                    <i class="fa-solid fa-backward-step"></i>
+                </button>
+                <button type="button" id="btn-dock-play" class="dock-btn play-main" onclick="window.mjTogglePlay();" title="Play / Pause">
+                    <i class="fa-solid fa-play"></i>
+                </button>
+                <button type="button" class="dock-btn" onclick="window.mjNext();" title="Next Track">
+                    <i class="fa-solid fa-forward-step"></i>
+                </button>
+                <button type="button" id="btn-dock-repeat" class="dock-btn" onclick="window.mjCycleRepeat();" title="Repeat: Off">
+                    <i class="fa-solid fa-repeat"></i>
+                </button>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.5rem; font-size:0.72rem; color:#94a3b8; font-variant-numeric:tabular-nums;">
+                <span id="dock-cur-time" style="min-width:36px; text-align:right;">0:00</span>
+                <input type="range" id="dock-seek" min="0" max="1000" value="0"
+                    oninput="window.mjScrubInput(this.value);"
+                    onchange="window.mjScrubCommit(this.value);"
+                    style="flex:1; accent-color:#ec4899; cursor:pointer; height:5px;">
+                <span id="dock-dur-time" style="min-width:36px;">0:00</span>
+            </div>
+        </div>
+
+        <!-- Volume & Queue Shortcut -->
+        <div style="display:flex; align-items:center; justify-content:flex-end; gap:0.55rem;">
+            <i class="fa-solid fa-volume-high" style="color:#94a3b8; font-size:0.82rem;"></i>
+            <input type="range" id="dock-vol" min="0" max="1" step="0.02" value="1"
+                oninput="window.mjSetVolume(this.value);"
+                style="width:90px; accent-color:#ec4899; cursor:pointer;">
+            <button type="button" class="music-pill" style="padding:0.3rem 0.6rem; font-size:0.73rem;" onclick="window.mjSwitchMode('queue');">
+                <i class="fa-solid fa-list-ol"></i> <span id="dock-queue-cnt">0</span>
+            </button>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    const API_URL = '/mylibrary/api/music/';
+    const audio = document.getElementById('mj-audio');
+    const state = {
+        mode: 'tracks',
+        page: 1,
+        perPage: 80,
+        total: 0,
+        hasMore: false,
+        q: '',
+        artist: '',
+        genre: '',
+        items: [],
+        genres: [],
+        queue: [],
+        queueIndex: -1,
+        shuffle: false,
+        repeatMode: 'off', // 'off' | 'all' | 'one'
+        isScrubbing: false,
+        searchTimer: null,
+    };
+
+    function esc(s) {
+        return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function fmtSec(sec) {
+        const s = Math.max(0, Math.floor(Number(sec || 0)));
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return `${m}:${String(r).padStart(2, '0')}`;
+    }
+
+    function updateQueueBadges() {
+        const c1 = document.getElementById('queue-count-badge');
+        const c2 = document.getElementById('dock-queue-cnt');
+        if (c1) c1.textContent = String(state.queue.length);
+        if (c2) c2.textContent = String(state.queue.length);
+    }
+
+    function renderGenres(genres) {
+        if (!Array.isArray(genres) || !genres.length) return;
+        state.genres = genres;
+        const strip = document.getElementById('mj-genre-strip');
+        if (!strip) return;
+        const chips = [`<button type="button" class="genre-chip ${!state.genre ? 'active' : ''}" onclick="window.mjFilterGenre('');">All Genres</button>`];
+        genres.slice(0, 28).forEach(g => {
+            const act = state.genre.toLowerCase() === String(g.name || '').toLowerCase();
+            chips.push(`<button type="button" class="genre-chip ${act ? 'active' : ''}" onclick="window.mjFilterGenre('${esc(g.name).replace(/'/g, "\\'")}');">${esc(g.name)} (${g.count})</button>`);
+        });
+        strip.innerHTML = chips.join('');
+    }
+
+    function renderActiveFilterBar() {
+        const bar = document.getElementById('mj-active-filter-bar');
+        if (!bar) return;
+        const pills = [];
+        if (state.artist) {
+            pills.push(`<span class="music-pill" style="padding:0.2rem 0.6rem; font-size:0.74rem; border-color:#f472b6;">Artist: <strong>${esc(state.artist)}</strong> <button type="button" onclick="window.mjFilterArtist('');" style="background:none;border:none;color:#fbcfe8;cursor:pointer;">✕</button></span>`);
+        }
+        if (state.genre) {
+            pills.push(`<span class="music-pill" style="padding:0.2rem 0.6rem; font-size:0.74rem; border-color:#f472b6;">Genre: <strong>${esc(state.genre)}</strong> <button type="button" onclick="window.mjFilterGenre('');" style="background:none;border:none;color:#fbcfe8;cursor:pointer;">✕</button></span>`);
+        }
+        bar.style.display = pills.length ? 'flex' : 'none';
+        bar.innerHTML = pills.join('');
+    }
+
+    window.mjSwitchMode = function (mode) {
+        state.mode = mode;
+        ['tracks', 'albums', 'artists', 'queue'].forEach(m => {
+            const btn = document.getElementById('tab-' + m);
+            if (btn) btn.classList.toggle('active', m === mode);
+        });
+        if (mode === 'queue') {
+            renderQueueView();
+            return;
+        }
+        window.mjLoadPage(1);
+    };
+
+    window.mjScheduleSearch = function () {
+        clearTimeout(state.searchTimer);
+        state.searchTimer = setTimeout(() => {
+            const inp = document.getElementById('search-input');
+            state.q = (inp && inp.value.trim()) || '';
+            if (state.mode === 'queue') state.mode = 'tracks';
+            window.mjSwitchMode(state.mode);
+        }, 220);
+    };
+
+    window.mjClearFilters = function () {
+        const inp = document.getElementById('search-input');
+        if (inp) inp.value = '';
+        state.q = '';
+        state.artist = '';
+        state.genre = '';
+        document.getElementById('mj-album-drawer').style.display = 'none';
+        renderActiveFilterBar();
+        renderGenres(state.genres);
+        window.mjLoadPage(1);
+    };
+
+    window.mjFilterGenre = function (g) {
+        state.genre = g;
+        renderActiveFilterBar();
+        renderGenres(state.genres);
+        if (state.mode === 'artists' || state.mode === 'queue') state.mode = 'tracks';
+        window.mjSwitchMode(state.mode);
+    };
+
+    window.mjFilterArtist = function (a) {
+        state.artist = a;
+        renderActiveFilterBar();
+        window.mjSwitchMode('tracks');
+    };
+
+    window.mjLoadPage = async function (page) {
+        state.page = Math.max(1, page || 1);
+        const box = document.getElementById('mj-results-box');
+        const sortVal = (document.getElementById('mj-sort-select') || {}).value || '';
+        const params = new URLSearchParams({
+            mode: state.mode,
+            page: String(state.page),
+            per_page: String(state.perPage),
+        });
+        if (state.q) params.set('q', state.q);
+        if (state.artist) params.set('artist', state.artist);
+        if (state.genre) params.set('genre', state.genre);
+        if (sortVal) params.set('sort', sortVal);
+
+        if (box) box.innerHTML = `<div style="padding:2rem; text-align:center; color:#94a3b8;"><i class="fa-solid fa-spinner fa-spin"></i> Loading ${esc(state.mode)}…</div>`;
+
+        try {
+            const r = await fetch(`${API_URL}?${params.toString()}`);
+            const d = await r.json();
+            if (!d || !d.ok) {
+                if (box) box.innerHTML = `<div style="padding:1.5rem; color:#fca5a5;">Failed to load music catalog.</div>`;
+                return;
+            }
+            if (d.summary) {
+                const st = document.getElementById('sum-tracks');
+                const sa = document.getElementById('sum-albums');
+                const sr = document.getElementById('sum-artists');
+                if (st) st.textContent = Number(d.summary.total_tracks || 0).toLocaleString();
+                if (sa) sa.textContent = Number(d.summary.total_albums || 0).toLocaleString();
+                if (sr) sr.textContent = Number(d.summary.total_artists || 0).toLocaleString();
+                if (d.summary.genres) renderGenres(d.summary.genres);
+            }
+            state.items = d.items || [];
+            state.total = Number(d.total || 0);
+            state.hasMore = Boolean(d.has_more);
+            renderResults();
+        } catch (err) {
+            if (box) box.innerHTML = `<div style="padding:1.5rem; color:#fca5a5;">Error: ${esc(err)}</div>`;
+        }
+    };
+
+    function renderTrackRows(list, sourceTag) {
+        const curTrack = state.queue[state.queueIndex];
+        return `<div class="track-list">` + list.map((tr, idx) => {
+            const isCur = curTrack && curTrack.id === tr.id;
+            const badge = tr.container_kind === 'zip' ? 'ZIP' : tr.format || 'MP3';
+            return `
+                <div class="track-row ${isCur ? 'playing' : ''}" data-track-id="${esc(tr.id)}" onclick="window.mjPlayFromList('${sourceTag}', ${idx});">
+                    <div style="width:34px; height:34px; border-radius:7px; background:rgba(236,72,153,0.18); display:flex; align-items:center; justify-content:center; color:${isCur ? '#f472b6' : '#cbd5e1'}; font-size:0.8rem; font-weight:800;">
+                        ${isCur ? '<i class="fa-solid fa-volume-high"></i>' : (tr.track_num || '♪')}
+                    </div>
+                    <div style="min-width:0;">
+                        <div style="font-size:0.85rem; font-weight:700; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(tr.title)}</div>
+                        <div style="font-size:0.73rem; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(tr.artist)}${tr.year ? ' • ' + esc(tr.year) : ''}</div>
+                    </div>
+                    <div class="track-col-artist-sep" style="font-size:0.78rem; color:#cbd5e1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+                        <span onclick="event.stopPropagation(); window.mjFilterArtist('${esc(tr.artist).replace(/'/g, "\\'")}');" style="cursor:pointer; text-decoration:underline dotted rgba(148,163,184,0.45);">${esc(tr.artist)}</span>
+                    </div>
+                    <div class="track-col-album" style="font-size:0.76rem; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+                        ${esc(tr.album)}
+                    </div>
+                    <div style="font-size:0.75rem; color:#94a3b8; text-align:right; font-variant-numeric:tabular-nums;">
+                        ${esc(tr.duration_label || '')}
+                    </div>
+                    <div style="display:flex; justify-content:flex-end; align-items:center; gap:0.35rem;" onclick="event.stopPropagation();">
+                        <span style="font-size:0.65rem; font-weight:800; padding:0.12rem 0.38rem; border-radius:5px; background:rgba(30,41,59,0.9); color:#94a3b8;">${esc(badge)}</span>
+                        <button type="button" title="Add to Up Next Queue" onclick="window.mjEnqueueTrack('${sourceTag}', ${idx});"
+                            style="background:rgba(30,41,59,0.85); border:1px solid rgba(148,163,184,0.3); color:#e2e8f0; border-radius:6px; padding:0.22rem 0.42rem; cursor:pointer; font-size:0.72rem;">
+                            <i class="fa-solid fa-plus"></i>
+                        </button>
+                    </div>
+                </div>
+            `;
+        }).join('') + `</div>`;
+    }
+
+    function renderResults() {
+        const box = document.getElementById('mj-results-box');
+        const info = document.getElementById('mj-results-info');
+        const pager = document.getElementById('mj-pager');
+        if (!box) return;
+
+        const startN = state.total === 0 ? 0 : ((state.page - 1) * state.perPage + 1);
+        const endN = Math.min(state.total, state.page * state.perPage);
+        if (info) {
+            info.innerHTML = `<span>Showing <strong>${startN.toLocaleString()}–${endN.toLocaleString()}</strong> of <strong>${state.total.toLocaleString()}</strong> ${esc(state.mode)}</span>
+                ${state.mode === 'tracks' && state.items.length ? `<button type="button" class="music-pill" style="padding:0.24rem 0.65rem; font-size:0.74rem;" onclick="window.mjPlayFromList('page', 0);"><i class="fa-solid fa-play"></i> Play Listed (${state.items.length})</button>` : ''}`;
+        }
+
+        if (!state.items.length) {
+            box.innerHTML = `<div style="padding:2.5rem; text-align:center; color:#94a3b8; background:rgba(15,23,42,0.55); border-radius:12px;">No matching music found.</div>`;
+            if (pager) pager.innerHTML = '';
+            return;
+        }
+
+        if (state.mode === 'tracks') {
+            box.innerHTML = renderTrackRows(state.items, 'page');
+        } else if (state.mode === 'albums') {
+            box.innerHTML = `<div class="album-grid">` + state.items.map(alb => {
+                const artHtml = alb.cover_url
+                    ? `<img src="${esc(alb.cover_url)}" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"><div style="display:none; align-items:center; justify-content:center; width:100%; height:100%; font-size:2.3rem; color:#f472b6;"><i class="fa-solid fa-compact-disc"></i></div>`
+                    : `<div style="display:flex; align-items:center; justify-content:center; width:100%; height:100%; font-size:2.3rem; color:#f472b6;"><i class="fa-solid fa-music"></i></div>`;
+                const canPromote = alb.container_kind === 'zip' || alb.container_kind === 'folder';
+                return `
+                    <div class="album-card">
+                        <div class="album-art-box" onclick="window.mjOpenAlbum('${esc(alb.id)}');">
+                            ${artHtml}
+                            <span style="position:absolute; top:8px; right:8px; background:rgba(2,6,23,0.78); color:#fbcfe8; font-size:0.66rem; font-weight:800; padding:0.15rem 0.45rem; border-radius:6px; border:1px solid rgba(244,114,182,0.35);">
+                                ${alb.tracks_count} tracks ${alb.container_kind === 'zip' ? '• ZIP' : ''}
+                            </span>
+                        </div>
+                        <div style="min-width:0; flex:1;">
+                            <div onclick="window.mjOpenAlbum('${esc(alb.id)}');" style="cursor:pointer; font-size:0.86rem; font-weight:800; color:#f8fafc; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${esc(alb.title)}</div>
+                            <div style="font-size:0.75rem; color:#94a3b8; margin-top:0.15rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(alb.artist)}${alb.year ? ' • ' + esc(alb.year) : ''}</div>
+                        </div>
+                        <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+                            <button type="button" class="music-pill primary" style="flex:1; justify-content:center; padding:0.32rem 0.5rem; font-size:0.74rem;" onclick="window.mjPlayAlbum('${esc(alb.id)}', false);">
+                                <i class="fa-solid fa-play"></i> Play
+                            </button>
+                            <button type="button" class="music-pill" style="padding:0.32rem 0.55rem; font-size:0.74rem;" title="Shuffle Album" onclick="window.mjPlayAlbum('${esc(alb.id)}', true);">
+                                <i class="fa-solid fa-shuffle"></i>
+                            </button>
+                            ${canPromote ? `<button type="button" class="music-pill" style="padding:0.32rem 0.5rem; font-size:0.72rem;" title="Is this actually an Audiobook? Move/unpack straight to U:\\Media\\Audiobooks" onclick="window.mjPromoteToAudiobook('${esc(alb.id)}', '${esc(alb.title).replace(/'/g, "\\'")}', this);"><i class="fa-solid fa-book-open" style="color:#c084fc;"></i></button>` : ''}
+                        </div>
+                    </div>
+                `;
+            }).join('') + `</div>`;
+        } else if (state.mode === 'artists') {
+            box.innerHTML = `<div class="artist-grid">` + state.items.map(ar => `
+                <div class="artist-card" onclick="window.mjFilterArtist('${esc(ar.name).replace(/'/g, "\\'")}');">
+                    <div style="min-width:0;">
+                        <div style="font-size:0.86rem; font-weight:800; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(ar.name)}</div>
+                        <div style="font-size:0.73rem; color:#94a3b8;">${ar.tracks_count} songs &bull; ${ar.albums_count} album(s)</div>
+                    </div>
+                    <i class="fa-solid fa-chevron-right" style="color:#f472b6; font-size:0.8rem;"></i>
+                </div>
+            `).join('') + `</div>`;
+        }
+
+        if (pager) {
+            const totalPages = Math.max(1, Math.ceil(state.total / state.perPage));
+            if (totalPages <= 1) {
+                pager.innerHTML = '';
+            } else {
+                pager.innerHTML = `
+                    <button type="button" class="music-pill" ${state.page <= 1 ? 'disabled style="opacity:0.4;"' : ''} onclick="window.mjLoadPage(${state.page - 1});">&larr; Prev</button>
+                    <span style="font-size:0.8rem; color:#cbd5e1;">Page <strong>${state.page}</strong> of <strong>${totalPages}</strong></span>
+                    <button type="button" class="music-pill" ${!state.hasMore ? 'disabled style="opacity:0.4;"' : ''} onclick="window.mjLoadPage(${state.page + 1});">Next &rarr;</button>
+                `;
+            }
+        }
+    }
+
+    function renderQueueView() {
+        const box = document.getElementById('mj-results-box');
+        const info = document.getElementById('mj-results-info');
+        const pager = document.getElementById('mj-pager');
+        if (pager) pager.innerHTML = '';
+        if (info) {
+            info.innerHTML = `<span>Up Next Queue: <strong>${state.queue.length}</strong> song(s)</span>
+                ${state.queue.length ? `<button type="button" class="music-pill" style="padding:0.22rem 0.65rem; font-size:0.73rem;" onclick="window.mjClearQueue();"><i class="fa-solid fa-trash-can"></i> Clear Queue</button>` : ''}`;
+        }
+        if (!box) return;
+        if (!state.queue.length) {
+            box.innerHTML = `<div style="padding:2.5rem; text-align:center; color:#94a3b8; background:rgba(15,23,42,0.55); border-radius:12px;">Queue is empty — tap any song, album, or <strong>Shuffle All</strong> to start listening.</div>`;
+            return;
+        }
+        box.innerHTML = renderTrackRows(state.queue, 'queue');
+    }
+
+    window.mjClearQueue = function () {
+        state.queue = [];
+        state.queueIndex = -1;
+        updateQueueBadges();
+        renderQueueView();
+    };
+
+    window.mjOpenAlbum = async function (albumId) {
+        const drawer = document.getElementById('mj-album-drawer');
+        if (!drawer) return;
+        drawer.style.display = 'block';
+        drawer.innerHTML = `<div style="color:#94a3b8;"><i class="fa-solid fa-spinner fa-spin"></i> Loading album tracks…</div>`;
+        try {
+            const r = await fetch(`${API_URL}?album_id=${encodeURIComponent(albumId)}&album_detail=1`);
+            const d = await r.json();
+            if (!d || !d.ok) {
+                drawer.innerHTML = `<div style="color:#fca5a5;">Could not load album.</div>`;
+                return;
+            }
+            state.drawerAlbumTracks = d.tracks || [];
+            const alb = d.album;
+            drawer.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+                    <div style="display:flex; gap:0.85rem; align-items:center;">
+                        ${alb.cover_url ? `<img src="${esc(alb.cover_url)}" onerror="this.style.display='none'" style="width:74px; height:74px; border-radius:10px; object-fit:cover;">` : ''}
+                        <div>
+                            <div style="font-size:1.05rem; font-weight:800; color:#f8fafc;">${esc(alb.title)}</div>
+                            <div style="font-size:0.8rem; color:#fbcfe8;">${esc(alb.artist)} ${alb.year ? '• ' + esc(alb.year) : ''} &bull; ${alb.tracks_count} tracks (${esc(alb.duration_label)})</div>
+                        </div>
+                    </div>
+                    <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+                        <button type="button" class="music-pill primary" onclick="window.mjPlayFromList('drawer', 0);"><i class="fa-solid fa-play"></i> Play Album</button>
+                        <button type="button" class="music-pill" onclick="window.mjPlayAlbum('${esc(alb.id)}', true);"><i class="fa-solid fa-shuffle"></i> Shuffle</button>
+                        <button type="button" class="music-pill" onclick="document.getElementById('mj-album-drawer').style.display='none';"><i class="fa-solid fa-xmark"></i> Close</button>
+                    </div>
+                </div>
+                <div style="max-height:360px; overflow-y:auto;">
+                    ${renderTrackRows(state.drawerAlbumTracks, 'drawer')}
+                </div>
+            `;
+            drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch (err) {
+            drawer.innerHTML = `<div style="color:#fca5a5;">Error: ${esc(err)}</div>`;
+        }
+    };
+
+    window.mjPlayAlbum = async function (albumId, shuffleIt) {
+        try {
+            const r = await fetch(`${API_URL}?album_id=${encodeURIComponent(albumId)}&album_detail=1`);
+            const d = await r.json();
+            if (!d || !d.ok || !Array.isArray(d.tracks) || !d.tracks.length) return;
+            const list = d.tracks.slice();
+            if (shuffleIt) {
+                for (let i = list.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    [list[i], list[j]] = [list[j], list[i]];
+                }
+            }
+            state.queue = list;
+            updateQueueBadges();
+            playQueueIndex(0);
+        } catch (_) {}
+    };
+
+    window.mjShuffleAll = async function () {
+        const params = new URLSearchParams({ mode: 'tracks', sort: 'random', per_page: '250', page: '1' });
+        if (state.q) params.set('q', state.q);
+        if (state.artist) params.set('artist', state.artist);
+        if (state.genre) params.set('genre', state.genre);
+        try {
+            const r = await fetch(`${API_URL}?${params.toString()}`);
+            const d = await r.json();
+            if (d && d.ok && Array.isArray(d.items) && d.items.length) {
+                state.queue = d.items;
+                state.shuffle = true;
+                syncTransportButtons();
+                updateQueueBadges();
+                playQueueIndex(0);
+                if (window.showToast) window.showToast(`Shuffling ${d.items.length} songs!`, 'success', 2200);
+            }
+        } catch (_) {}
+    };
+
+    window.mjPlayFromList = function (sourceTag, idx) {
+        let src = state.items;
+        if (sourceTag === 'drawer') src = state.drawerAlbumTracks || [];
+        else if (sourceTag === 'queue') {
+            playQueueIndex(idx);
+            return;
+        }
+        if (!Array.isArray(src) || !src[idx]) return;
+        state.queue = src.slice();
+        updateQueueBadges();
+        playQueueIndex(idx);
+    };
+
+    window.mjEnqueueTrack = function (sourceTag, idx) {
+        const src = sourceTag === 'drawer' ? (state.drawerAlbumTracks || []) : state.items;
+        const tr = src[idx];
+        if (!tr) return;
+        state.queue.push(tr);
+        updateQueueBadges();
+        if (window.showToast) window.showToast(`Added "${tr.title}" to queue`, 'info', 1800);
+        if (state.queue.length === 1 && audio.paused) {
+            playQueueIndex(0);
+        }
+    };
+
+    function playQueueIndex(idx) {
+        if (!state.queue.length) return;
+        const safeIdx = Math.max(0, Math.min(idx, state.queue.length - 1));
+        state.queueIndex = safeIdx;
+        const tr = state.queue[safeIdx];
+        audio.src = tr.stream_url;
+        audio.play().catch(() => {});
+
+        const tEl = document.getElementById('dock-title');
+        const sEl = document.getElementById('dock-sub');
+        const aEl = document.getElementById('dock-art');
+        if (tEl) tEl.textContent = tr.title || 'Unknown Title';
+        if (sEl) sEl.textContent = `${tr.artist || 'Unknown Artist'} • ${tr.album || 'Single'}`;
+        if (aEl) {
+            if (tr.cover_url) {
+                aEl.innerHTML = `<img src="${esc(tr.cover_url)}" onerror="this.parentElement.innerHTML='<i class=\\'fa-solid fa-music\\' style=\\'color:#f472b6;\\'></i>'" style="width:100%; height:100%; object-fit:cover;">`;
+            } else {
+                aEl.innerHTML = `<i class="fa-solid fa-music" style="color:#f472b6;"></i>`;
+            }
+        }
+
+        document.querySelectorAll('.track-row').forEach(row => {
+            row.classList.toggle('playing', row.getAttribute('data-track-id') === tr.id);
+        });
+
+        if ('mediaSession' in navigator) {
+            try {
+                navigator.mediaSession.metadata = new MediaMetadata({
+                    title: tr.title || '',
+                    artist: tr.artist || '',
+                    album: tr.album || '',
+                    artwork: tr.cover_url ? [{ src: tr.cover_url, sizes: '512x512', type: 'image/jpeg' }] : [],
+                });
+                navigator.mediaSession.setActionHandler('previoustrack', () => window.mjPrev());
+                navigator.mediaSession.setActionHandler('nexttrack', () => window.mjNext());
+            } catch (_) {}
+        }
+    }
+
+    window.mjTogglePlay = function () {
+        if (!audio.src) {
+            if (state.queue.length) playQueueIndex(0);
+            else if (state.items.length && state.mode === 'tracks') window.mjPlayFromList('page', 0);
+            else window.mjShuffleAll();
+            return;
+        }
+        if (audio.paused) audio.play().catch(() => {});
+        else audio.pause();
+    };
+
+    window.mjPrev = function () {
+        if (audio.currentTime > 4) {
+            audio.currentTime = 0;
+            return;
+        }
+        if (state.queueIndex > 0) playQueueIndex(state.queueIndex - 1);
+        else if (state.repeatMode === 'all' && state.queue.length) playQueueIndex(state.queue.length - 1);
+    };
+
+    window.mjNext = function () {
+        if (!state.queue.length) return;
+        if (state.shuffle && state.queue.length > 1) {
+            let nextIdx = state.queueIndex;
+            while (nextIdx === state.queueIndex) {
+                nextIdx = Math.floor(Math.random() * state.queue.length);
+            }
+            playQueueIndex(nextIdx);
+            return;
+        }
+        if (state.queueIndex + 1 < state.queue.length) {
+            playQueueIndex(state.queueIndex + 1);
+        } else if (state.repeatMode === 'all') {
+            playQueueIndex(0);
+        }
+    };
+
+    window.mjToggleShuffle = function () {
+        state.shuffle = !state.shuffle;
+        syncTransportButtons();
+    };
+
+    window.mjCycleRepeat = function () {
+        state.repeatMode = state.repeatMode === 'off' ? 'all' : (state.repeatMode === 'all' ? 'one' : 'off');
+        syncTransportButtons();
+    };
+
+    function syncTransportButtons() {
+        const sb = document.getElementById('btn-dock-shuffle');
+        const rb = document.getElementById('btn-dock-repeat');
+        if (sb) sb.classList.toggle('active-toggle', state.shuffle);
+        if (rb) {
+            rb.classList.toggle('active-toggle', state.repeatMode !== 'off');
+            rb.title = 'Repeat: ' + state.repeatMode.toUpperCase();
+            rb.innerHTML = state.repeatMode === 'one'
+                ? '<span style="font-size:0.72rem; font-weight:900;">1</span>'
+                : '<i class="fa-solid fa-repeat"></i>';
+        }
+    }
+
+    window.mjScrubInput = function (val) {
+        state.isScrubbing = true;
+        const dur = Number(audio.duration || 0);
+        if (dur > 0) {
+            document.getElementById('dock-cur-time').textContent = fmtSec((Number(val) / 1000) * dur);
+        }
+    };
+
+    window.mjScrubCommit = function (val) {
+        const dur = Number(audio.duration || 0);
+        if (dur > 0) {
+            audio.currentTime = (Number(val) / 1000) * dur;
+        }
+        state.isScrubbing = false;
+    };
+
+    window.mjSetVolume = function (val) {
+        audio.volume = Math.max(0, Math.min(1, Number(val)));
+    };
+
+    window.mjRescanLibrary = async function (btn) {
+        const orig = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Scanning…';
+        }
+        try {
+            const r = await fetch(API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'refresh' }),
+            });
+            const d = await r.json();
+            if (d && d.ok) {
+                if (window.showToast) window.showToast('Rescanned MP3 catalog!', 'success', 2500);
+                window.mjLoadPage(1);
+            }
+        } catch (_) {}
+        finally {
+            if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+        }
+    };
+
+    window.mjPromoteToAudiobook = async function (albumId, title, btn) {
+        if (!confirm(`Move "${title}" out of Music/MP3s and unpack into U:\\Media\\Audiobooks?`)) return;
+        if (btn) btn.disabled = true;
+        try {
+            const r = await fetch(API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'move_to_audiobooks', album_id: albumId }),
+            });
+            const d = await r.json();
+            if (d && d.ok) {
+                if (window.showToast) window.showToast(d.message || 'Moved to Audiobooks!', 'success', 3500);
+                window.mjLoadPage(state.page);
+            } else {
+                alert((d && d.error) || 'Move failed.');
+                if (btn) btn.disabled = false;
+            }
+        } catch (err) {
+            alert('Error: ' + err);
+            if (btn) btn.disabled = false;
+        }
+    };
+
+    audio.addEventListener('play', () => {
+        const pb = document.getElementById('btn-dock-play');
+        if (pb) pb.innerHTML = '<i class="fa-solid fa-pause"></i>';
+    });
+    audio.addEventListener('pause', () => {
+        const pb = document.getElementById('btn-dock-play');
+        if (pb) pb.innerHTML = '<i class="fa-solid fa-play"></i>';
+    });
+    audio.addEventListener('timeupdate', () => {
+        if (state.isScrubbing) return;
+        const cur = Number(audio.currentTime || 0);
+        const dur = Number(audio.duration || 0);
+        document.getElementById('dock-cur-time').textContent = fmtSec(cur);
+        if (dur > 0 && isFinite(dur)) {
+            document.getElementById('dock-dur-time').textContent = fmtSec(dur);
+            document.getElementById('dock-seek').value = String(Math.round((cur / dur) * 1000));
+        }
+    });
+    audio.addEventListener('ended', () => {
+        if (state.repeatMode === 'one') {
+            audio.currentTime = 0;
+            audio.play().catch(() => {});
+            return;
+        }
+        window.mjNext();
+    });
+
+    document.addEventListener('DOMContentLoaded', () => {
+        window.mjLoadPage(1);
+    });
+})();
+</script>
+{% endblock %}

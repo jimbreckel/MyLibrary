@@ -584,10 +584,30 @@ def is_postgres_scanner_enabled() -> bool:
         return False
 
     try:
-        raw_conn = drv.connect(dsn, connect_timeout=3)
+        raw_conn = drv.connect(dsn, connect_timeout=3, autocommit=True) if _ == "v3" else drv.connect(dsn, connect_timeout=3)
+        if _ != "v3":
+            raw_conn.autocommit = True
         wrapper = PgConnectionWrapper(raw_conn)
-        wrapper.executescript(SCHEMA_SQL)
-        wrapper.commit()
+        need_schema = True
+        try:
+            chk_row = wrapper.execute(
+                """
+                SELECT COUNT(*)
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_name IN (
+                      'file_states', 'processed_files', 'metadata_cache',
+                      'ai_usage_daily', 'gemini_batch_jobs', 'gemini_batch_items'
+                  )
+                """
+            ).fetchone()
+            if chk_row and int(chk_row[0] or 0) >= 6:
+                need_schema = False
+        except Exception:
+            need_schema = True
+        if need_schema:
+            wrapper.executescript(SCHEMA_SQL)
+            wrapper.commit()
         wrapper.close()
         _PG_AVAILABILITY_CACHE["checked"] = True
         _PG_AVAILABILITY_CACHE["available"] = True
@@ -636,6 +656,22 @@ def connect_scanner_db(db_path: str | Path | None = None, timeout: float = 30.0)
     conn = sqlite3.connect(target, timeout=timeout)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def close_thread_scanner_db() -> None:
+    """Close any thread-local PostgreSQL scanner connection and Django DB connections on background thread exit."""
+    existing_conn = getattr(_THREAD_LOCAL, "pg_conn", None)
+    if existing_conn is not None:
+        _THREAD_LOCAL.pg_conn = None
+        try:
+            existing_conn.close()
+        except Exception:
+            pass
+    try:
+        from django.db import connections
+        connections.close_all()
+    except Exception:
+        pass
 
 
 def migrate_sqlite_scanner_db_to_postgres(sqlite_path: str | Path) -> dict[str, Any]:

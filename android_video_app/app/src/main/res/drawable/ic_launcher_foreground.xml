@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Cinema Video Frame -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M24,30h60c3.31,0 6,2.69 6,6v36c0,3.31 -2.69,6 -6,6H24c-3.31,0 -6,-2.69 -6,-6V36C18,32.69 20.69,30 24,30zM25,37v34h58V37H25z" />
+    <!-- Top Film Sprockets / Clapper Accent -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M28,24h10v4H28zM44,24h10v4H44zM60,24h10v4H60zM76,24h6v4h-6z" />
+    <!-- Center Play Triangle -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M46,43l22,11l-22,11z" />
+</vector>

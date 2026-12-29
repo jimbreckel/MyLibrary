@@ -252,12 +252,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playReadToMeAudiobook(audiobookId: String, onOpened: () -> Unit = {}) {
+    fun playReadToMeAudiobook(audiobookId: String, autoPlay: Boolean = true, onOpened: () -> Unit = {}) {
         if (audiobookId.isBlank()) return
         val existing = _libraryBooks.value.firstOrNull { it.id == audiobookId }
             ?: _downloadedBooks.value.firstOrNull { it.id == audiobookId }
         if (existing != null) {
-            playBook(existing, onOpened = onOpened)
+            playBook(existing, autoPlay = autoPlay, onOpened = onOpened)
             return
         }
         val stub = Audiobook(
@@ -265,7 +265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             webdavKey = computeWebDavBookKey(itemId = audiobookId),
             title = "Audiobook",
         )
-        playBook(stub, onOpened = onOpened)
+        playBook(stub, autoPlay = autoPlay, onOpened = onOpened)
     }
 
     fun downloadReadToMeAudiobook(job: ReadToMeJob) {
@@ -445,13 +445,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 includeShelves = true,
             )
             res.onSuccess { pageRes ->
-                val mapped = pageRes.items.map { book ->
-                    val mergedBm = com.mylibrary.audiobook.data.mergeBookmarkStates(localBms[book.webdavKey], book.bookmarkState)
-                    book.copy(
-                        isDownloaded = book.id in downloadedIds,
-                        bookmarkState = mergedBm,
-                    )
-                }
+                val curSettings = settingsStore.current
+                val mapped = pageRes.items
+                    .filterNot { curSettings.isBookHidden(it) }
+                    .map { book ->
+                        val mergedBm = com.mylibrary.audiobook.data.mergeBookmarkStates(localBms[book.webdavKey], book.bookmarkState)
+                        book.copy(
+                            isDownloaded = book.id in downloadedIds,
+                            bookmarkState = mergedBm,
+                        )
+                    }
                 _libraryBooks.value = mapped
                 _libraryTotal.value = pageRes.total
                 _hasMoreLibrary.value = pageRes.hasMore
@@ -485,14 +488,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             res.onSuccess { pageRes ->
                 if (pageRes.items.isNotEmpty()) {
                     currentLibraryPage = nextPage
+                    val curSettings = settingsStore.current
                     val existingIds = _libraryBooks.value.mapTo(HashSet()) { it.id }
-                    val newOnes = pageRes.items.filterNot { it.id in existingIds }.map { book ->
-                        val mergedBm = com.mylibrary.audiobook.data.mergeBookmarkStates(localBms[book.webdavKey], book.bookmarkState)
-                        book.copy(
-                            isDownloaded = book.id in downloadedIds,
-                            bookmarkState = mergedBm,
-                        )
-                    }
+                    val newOnes = pageRes.items
+                        .filterNot { it.id in existingIds || curSettings.isBookHidden(it) }
+                        .map { book ->
+                            val mergedBm = com.mylibrary.audiobook.data.mergeBookmarkStates(localBms[book.webdavKey], book.bookmarkState)
+                            book.copy(
+                                isDownloaded = book.id in downloadedIds,
+                                bookmarkState = mergedBm,
+                            )
+                        }
                     val combined = _libraryBooks.value + newOnes
                     _libraryBooks.value = combined
                     _libraryTotal.value = pageRes.total
@@ -541,8 +547,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshDownloads() {
         viewModelScope.launch {
             _downloadsLoading.value = true
+            val curSettings = settingsStore.current
             val localBms = withContext(Dispatchers.IO) { bookmarkRepository.loadAllLocal() }
-            val appDownloaded = withContext(Dispatchers.IO) { app.downloader.listDownloadedBooks(localBms) }
+            val appDownloaded = withContext(Dispatchers.IO) {
+                app.downloader.listDownloadedBooks(localBms).filterNot { curSettings.isBookHidden(it) }
+            }
             val localScans = app.localScanner.scanLocalDownloads(localBms)
             _downloadedBooks.value = appDownloaded
             _localFolderBooks.value = localScans
@@ -560,7 +569,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * (unless the server has newer synthesized Read-to-Me chapters), otherwise fetching
      * chapters from MyLibrary or playing directly from local Downloads.
      */
-    fun playBook(book: Audiobook, onOpened: () -> Unit = {}) {
+    fun playBook(book: Audiobook, autoPlay: Boolean = false, onOpened: () -> Unit = {}) {
         playBookJob?.cancel()
         playBookJob = viewModelScope.launch {
             _openingBookId.value = book.id
@@ -591,14 +600,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     source = AudiobookSource.MYLIBRARY_DOWNLOADED,
                                     sceneIllustrations = freshBook.sceneIllustrations.ifEmpty { offlineCopy.sceneIllustrations },
                                 )
-                                playerController.openAudiobook(hybridBook, autoPlay = true)
+                                playerController.openAudiobook(hybridBook, autoPlay = autoPlay)
                                 refreshBookmarkSyncForBook(hybridBook.id)
-                                _toastMessage.value = "Playing offline Ch.1–${offlineCopy.chapters.size} + ${freshBook.chapters.size - offlineCopy.chapters.size} new Read-to-Me chapter(s) (re-download to save all)"
+                                _toastMessage.value = "Loaded offline Ch.1–${offlineCopy.chapters.size} + ${freshBook.chapters.size - offlineCopy.chapters.size} new Read-to-Me chapter(s) (re-download to save all)"
                                 onOpened()
                                 return@launch
                             }
                         }
-                        playerController.openAudiobook(offlineCopy, autoPlay = true)
+                        playerController.openAudiobook(offlineCopy, autoPlay = autoPlay)
                         if (!likelyOffline) {
                             refreshBookmarkSyncForBook(offlineCopy.id)
                         }
@@ -608,7 +617,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 if (book.chapters.isNotEmpty() && !(isRtm && book.source == AudiobookSource.MYLIBRARY_STREAM)) {
-                    playerController.openAudiobook(book, autoPlay = true)
+                    playerController.openAudiobook(book, autoPlay = autoPlay)
                     if (book.source != AudiobookSource.LOCAL_DOWNLOADS && !likelyOffline) {
                         refreshBookmarkSyncForBook(book.id)
                     }
@@ -621,7 +630,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (fullBook.chapters.isEmpty()) {
                         _toastMessage.value = "No audio chapters found for ${fullBook.title}"
                     } else {
-                        playerController.openAudiobook(fullBook, autoPlay = true)
+                        playerController.openAudiobook(fullBook, autoPlay = autoPlay)
                         if (!app.apiClient.isLikelyOffline()) {
                             refreshBookmarkSyncForBook(fullBook.id)
                         }
@@ -665,6 +674,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshLibrary()
             }
         }
+    }
+
+    /**
+     * Completely removes `book` from this phone app (stops/closes player if active, deletes any offline
+     * or local phone files, clears local cached bookmark JSON, and hides it on this phone) WITHOUT
+     * touching the MyLibrary server or WebDAV copy.
+     */
+    fun removeBookFromPhone(book: Audiobook) {
+        viewModelScope.launch {
+            playerController.closeBookIfMatching(book.id, book.webdavKey)
+            settingsStore.hideBookOnPhone(book)
+            _libraryBooks.value = _libraryBooks.value.filterNot {
+                it.id == book.id || (book.webdavKey.isNotBlank() && it.webdavKey == book.webdavKey)
+            }
+            _downloadedBooks.value = _downloadedBooks.value.filterNot {
+                it.id == book.id || (book.webdavKey.isNotBlank() && it.webdavKey == book.webdavKey)
+            }
+            _localFolderBooks.value = _localFolderBooks.value.filterNot {
+                it.id == book.id || (book.webdavKey.isNotBlank() && it.webdavKey == book.webdavKey)
+            }
+            withContext(Dispatchers.IO) {
+                if (book.source == AudiobookSource.LOCAL_DOWNLOADS) {
+                    app.localScanner.deleteLocalPhoneBookFiles(book)
+                } else {
+                    app.downloader.deleteDownload(book.id)
+                }
+                bookmarkRepository.deleteLocalOnly(book.webdavKey)
+            }
+            _storageBytes.value = withContext(Dispatchers.IO) { app.downloader.totalStorageBytes() }
+            _toastMessage.value = "Removed from this phone (server untouched): ${book.title}"
+        }
+    }
+
+    fun restoreHiddenBook(entry: com.mylibrary.audiobook.data.HiddenPhoneBook) {
+        settingsStore.restoreHiddenBook(entry)
+        _toastMessage.value = "Restored to phone app: ${entry.title}"
+        refreshDownloads()
+        refreshLibrary()
+    }
+
+    fun restoreAllHiddenBooks() {
+        settingsStore.restoreAllHiddenBooks()
+        _toastMessage.value = "Restored all hidden books to phone app"
+        refreshDownloads()
+        refreshLibrary()
     }
 
     fun addLocalDownloadsFolder(uri: Uri) {

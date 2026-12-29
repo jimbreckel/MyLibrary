@@ -131,6 +131,8 @@ class FileSyncAPIView(APIView):
                 library_name = 'Audiobooks'
             elif fp_norm.startswith('/videos/') or '/Media/Videos/' in fp_norm:
                 library_name = 'Videos'
+                if item_type == 'BOOK':
+                    item_type = 'VIDEO'
             elif fp_norm.startswith(('/books/', '/toBooks/')) or '/Media/Books/' in fp_norm:
                 library_name = 'NAS Books'
         cover_thumbnail = data.get('cover_thumbnail')

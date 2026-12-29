@@ -79,6 +79,20 @@
             <i class="fa-solid fa-headphones" style="color:#c084fc;"></i>
             <span>Audiobooks: <strong style="color:#e9d5ff;">{{ stats.audiobook_count|default:0|intcomma }}</strong></span>
         </a>
+        {% if app_options.video_courses_enabled %}
+        <a href="{% url 'catalog:dashboard' %}?shelf=videos" class="stat-badge"
+            title="NAS Video Courses &amp; Videos (Packt .zip courses &amp; MP4s with Web + MyLibrary Video Android bookmark sync)"
+            style="text-decoration:none; color:inherit; border-color:rgba(56,189,248,0.45);">
+            <i class="fa-solid fa-film" style="color:#38bdf8;"></i>
+            <span>Videos: <strong style="color:#bae6fd;">{{ video_courses_count|default:0|intcomma }}</strong></span>
+        </a>
+        {% endif %}
+        <a href="{% url 'catalog:music_jukebox' %}" class="stat-badge"
+            title="Standalone On-Demand MP3 &amp; Music Jukebox (Web + MyLibrary Music Android App — plays loose MP3s &amp; .zip albums without bookmarks)"
+            style="text-decoration:none; color:inherit; border-color:rgba(244,114,182,0.48);">
+            <i class="fa-solid fa-music" style="color:#f472b6;"></i>
+            <span style="color:#fbcfe8; font-weight:700;">Music / MP3s</span>
+        </a>
         {% if app_options.read_to_me_enabled %}
         <button type="button" id="header-rtm-queue-pill" class="stat-badge nav-dashboard-btn"
             onclick="if(window.openReadToMeQueueModal) window.openReadToMeQueueModal();"
@@ -87,6 +101,15 @@
             <i id="header-rtm-pill-icon" class="fa-solid fa-microphone-lines" style="color:#c084fc;"></i>
             <span id="header-rtm-pill-label">Read-to-Me Queue</span>
             <span id="header-rtm-pill-bar" style="display:none; position:absolute; left:0; bottom:0; height:2.5px; width:0%; background:linear-gradient(90deg, #a855f7, #38bdf8); transition:width 0.4s ease;"></span>
+        </button>
+        {% endif %}
+        {% if app_options.open_access_catalog_enabled %}
+        <button type="button" id="header-open-access-pill" class="stat-badge nav-dashboard-btn"
+            onclick="if(window.openOpenAccessModal) window.openOpenAccessModal();"
+            title="Search &amp; 1-click import DRM-free EPUB/PDF books from Standard Ebooks, Project Gutenberg, Open Library / Internet Archive, and DOAB / OpenAlex"
+            style="cursor:pointer; border-color:rgba(52,211,153,0.48);">
+            <i class="fa-solid fa-globe" style="color:#34d399;"></i>
+            <span>Open-Access Books</span>
         </button>
         {% endif %}
         {% if vx_unlocked and stats.archive_x_count %}
@@ -126,6 +149,13 @@
             <i class="fa-solid fa-sliders" style="color:#fbbf24;"></i>
             <span>Options</span>
         </a>
+        <button type="button" class="stat-badge nav-dashboard-btn"
+            onclick="if(window.openInstallAppsModal) window.openInstallAppsModal();"
+            title="Download &amp; step-by-step installation guide for MyLibrary Audio, MyLibrary Video, MyLibrary Music, Moon+ Reader OPDS &amp; Chrome Extension"
+            style="cursor:pointer; border-color:rgba(74,222,128,0.48);">
+            <i class="fa-brands fa-android" style="color:#4ade80;"></i>
+            <span>Install Apps</span>
+        </button>
         <button type="button" class="stat-badge nav-dashboard-btn"
             onclick="window.openAppHelpModal()"
             title="Open Help, CLI, REST API &amp; MCP Reference" style="cursor:pointer;">
@@ -557,6 +587,14 @@
                                 <span><i class="fa-solid fa-laptop-code" style="color:#f97316;"></i> Packt Books</span>
                                 <small id="sidebar-packt-books-count" style="color:#f97316; font-weight:700;">{{ packt_books_count|default:0|intcomma }}</small>
                             </a>
+                            {% if app_options.video_courses_enabled %}
+                            <a href="{% url 'catalog:dashboard' %}?shelf=videos"
+                                style="display:flex; justify-content:space-between; align-items:center; text-decoration:none; padding:0.38rem 0.55rem; border-radius:8px; font-size:0.83rem; color:{% if selected_shelf and selected_shelf in 'videos,video_courses,nas_videos' %}#7dd3fc{% else %}#cbd5e1{% endif %}; background:{% if selected_shelf and selected_shelf in 'videos,video_courses,nas_videos' %}rgba(14,165,233,0.22){% else %}transparent{% endif %}; border:1px solid {% if selected_shelf and selected_shelf in 'videos,video_courses,nas_videos' %}rgba(56,189,248,0.55){% else %}transparent{% endif %};"
+                                title="Video Courses &amp; MP4 Videos in /videos (U:\Media\Videos) — auto-streams Packt Video .zip lessons &amp; syncs bookmarks with the standalone MyLibrary Video Android app">
+                                <span><i class="fa-solid fa-film" style="color:#38bdf8;"></i> Video Courses</span>
+                                <small id="sidebar-video-courses-count" style="color:#7dd3fc; font-weight:700;">{{ video_courses_count|default:0|intcomma }}</small>
+                            </a>
+                            {% endif %}
                         </div>
                     </div>
 
@@ -954,6 +992,8 @@
                             {% elif val == 'MAGAZINE' %}<i class="fa-solid fa-newspaper"></i>
                             {% elif val == 'KINDLE' %}<i class="fa-solid fa-tablet-screen-button"></i>
                             {% elif val == 'AUDIBLE' %}<i class="fa-solid fa-headphones"></i>
+                            {% elif val == 'AUDIOBOOK' %}<i class="fa-solid fa-headphones-simple"></i>
+                            {% elif val == 'VIDEO' %}<i class="fa-solid fa-film"></i>
                             {% endif %}
                             {{ label }}
                         </span>
@@ -1059,7 +1099,33 @@
                         style="display:inline-flex; align-items:center; gap:0.35rem; font-size:0.75rem; font-weight:700; padding:0.18rem 0.65rem; border-radius:999px; cursor:pointer; background:rgba(74,222,128,0.18); border:1px solid rgba(74,222,128,0.58); color:#86efac;">
                         <i class="fa-solid fa-arrows-rotate"></i> <span>Sync &amp; Clean Audiobooks</span>
                     </button>
+                    <button type="button" onclick="if(window.openInstallAppsModal) window.openInstallAppsModal();"
+                        title="View step-by-step installation instructions &amp; APK download for MyLibrary Audio"
+                        style="display:inline-flex; align-items:center; gap:0.32rem; font-size:0.74rem; font-weight:700; padding:0.18rem 0.6rem; border-radius:999px; cursor:pointer; background:rgba(168,85,247,0.2); border:1px solid rgba(192,132,252,0.55); color:#e9d5ff;">
+                        <i class="fa-brands fa-android"></i> <span>Install Audio App Guide</span>
+                    </button>
                     <span id="ku-sync-status-line" style="display:none; font-size:0.76rem; color:#cbd5e1; padding:0.14rem 0.55rem; border-radius:8px; background:rgba(15,23,42,0.85); border:1px solid rgba(148,163,184,0.35);"></span>
+                </span>
+                {% elif selected_shelf == 'videos' or selected_shelf == 'video_courses' or selected_shelf == 'nas_videos' %}
+                &mdash;
+                <span style="display:inline-flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+                    <span style="color:#bae6fd; font-weight:700;"><i class="fa-solid fa-film" style="color:#38bdf8;"></i> NAS Video Courses ({{ video_courses_count|default:0|intcomma }})</span>
+                    <button type="button" id="btn-sync-nas-videos"
+                        onclick="if(window.syncNasVideosNow) window.syncNasVideosNow(this);"
+                        title="Scan U:\Media\Videos (/videos) for new Packt Video .zip courses, video folders &amp; MP4s"
+                        style="display:inline-flex; align-items:center; gap:0.35rem; font-size:0.75rem; font-weight:700; padding:0.18rem 0.65rem; border-radius:999px; cursor:pointer; background:rgba(14,165,233,0.22); border:1px solid rgba(56,189,248,0.62); color:#bae6fd;">
+                        <i class="fa-solid fa-arrows-rotate"></i> <span>Sync /videos</span>
+                    </button>
+                    <a href="{% url 'catalog:api_video_player' %}?app_apk=1"
+                        title="Download standalone MyLibrary Video Android app (syncs video course bookmarks, notes &amp; offline lessons)"
+                        style="text-decoration:none; display:inline-flex; align-items:center; gap:0.35rem; font-size:0.75rem; font-weight:700; padding:0.18rem 0.65rem; border-radius:999px; background:rgba(16,185,129,0.2); border:1px solid rgba(52,211,153,0.6); color:#6ee7b7;">
+                        <i class="fa-brands fa-android"></i> <span>Get MyLibrary Video App (APK)</span>
+                    </a>
+                    <button type="button" onclick="if(window.openInstallAppsModal) window.openInstallAppsModal();"
+                        title="Step-by-step Android installation &amp; companion app setup instructions"
+                        style="display:inline-flex; align-items:center; gap:0.3rem; font-size:0.74rem; font-weight:700; padding:0.18rem 0.6rem; border-radius:999px; cursor:pointer; background:rgba(56,189,248,0.16); border:1px solid rgba(56,189,248,0.5); color:#bae6fd;">
+                        <i class="fa-solid fa-circle-info"></i> <span>Install Guide</span>
+                    </button>
                 </span>
                 {% elif selected_shelf == 'audible' or selected_shelf == 'audible_not_downloaded' %}
                 &mdash;
@@ -2058,6 +2124,14 @@
                                 <i class="fa-solid fa-magnifying-glass"></i> <span class="annas-btn-label">Anna's
                                     Archive ↗</span>
                             </a>
+                            {% if app_options.open_access_catalog_enabled %}
+                            <button type="button"
+                                onclick="event.stopPropagation(); if(window.openOpenAccessModal) window.openOpenAccessModal('{{ qitem.title|escapejs }}');"
+                                title="Search Standard Ebooks, Project Gutenberg, Open Library &amp; DOAB for a 1-click DRM-free replacement"
+                                style="display:inline-flex; align-items:center; justify-content:center; gap:0.25rem; padding:0.42rem 0.52rem; border-radius:8px; font-size:0.74rem; font-weight:700; cursor:pointer; background:rgba(14,165,233,0.18); border:1px solid rgba(56,189,248,0.52); color:#7dd3fc;">
+                                <i class="fa-solid fa-globe"></i> <span>OA</span>
+                            </button>
+                            {% endif %}
                             <a href="{{ qitem.amazon_search_url }}" target="_blank" rel="noopener"
                                 title="Search this book on Amazon"
                                 style="display:inline-flex; align-items:center; justify-content:center; gap:0.25rem; padding:0.42rem 0.52rem; border-radius:8px; font-size:0.74rem; font-weight:700; text-decoration:none; background:rgba(251,146,60,0.16); border:1px solid rgba(251,146,60,0.45); color:#fdba74;">
@@ -2153,7 +2227,8 @@
                         {% if item.item_type == 'BOOK' %}<i class="fa-solid fa-book"></i>
                         {% elif item.item_type == 'MAGAZINE' %}<i class="fa-solid fa-newspaper"></i>
                         {% elif item.item_type == 'KINDLE' %}<i class="fa-solid fa-tablet-screen-button"></i>
-                        {% elif item.item_type == 'AUDIBLE' %}<i class="fa-solid fa-headphones"></i>
+                        {% elif item.item_type == 'AUDIBLE' or item.item_type == 'AUDIOBOOK' %}<i class="fa-solid fa-headphones"></i>
+                        {% elif item.item_type == 'VIDEO' %}<i class="fa-solid fa-film"></i>
                         {% endif %}
                     </div>
                     {% endif %}
@@ -2200,7 +2275,7 @@
                     </span>
                     {% else %}
                     <span
-                        class="card-type-badge {% if item.item_type == 'KINDLE' %}type-kindle{% else %}type-audible{% endif %}">
+                        class="card-type-badge {% if item.item_type == 'KINDLE' %}type-kindle{% elif item.item_type == 'VIDEO' %}type-video{% else %}type-audible{% endif %}">
                         {{ item.item_type }}
                     </span>
                     {% endif %}
@@ -2629,6 +2704,8 @@
                                 <i class="fa-brands fa-amazon text-warning"></i> Kindle Cloud Purchase
                                 {% elif item.item_type == 'AUDIBLE' %}
                                 <i class="fa-solid fa-microphone text-warning"></i> Audible Cloud Purchase
+                                {% elif item.item_type == 'VIDEO' %}
+                                <i class="fa-solid fa-film" style="color:#38bdf8;"></i> Cloud Video Course
                                 {% else %}
                                 <i class="fa-solid fa-cloud"></i> Metadata entry only
                                 {% endif %}
@@ -2756,10 +2833,34 @@
                                         <i class="fa-solid fa-book-open"></i> <span class="annas-btn-label">Anna's
                                             ↗</span>
                                     </a>
+                                    {% if app_options.open_access_catalog_enabled %}
+                                    <button type="button"
+                                        onclick="event.stopPropagation(); if(window.openOpenAccessModal) window.openOpenAccessModal('{{ item.title|escapejs }}');"
+                                        title="Search Standard Ebooks, Project Gutenberg, Open Library &amp; DOAB for a 1-click DRM-free NAS import"
+                                        style="display:inline-flex; align-items:center; justify-content:center; gap:0.28rem; padding:0.4rem 0.52rem; border-radius:8px; font-size:0.73rem; font-weight:700; cursor:pointer; white-space:nowrap; background:rgba(14,165,233,0.18); border:1px solid rgba(56,189,248,0.52); color:#7dd3fc;">
+                                        <i class="fa-solid fa-globe"></i> <span>OA</span>
+                                    </button>
+                                    {% endif %}
                                 </div>
                                 {% endif %}
 
-                                <!-- Row 2: Audiobook Player / Enrichment & Magazine Actions -->
+                                <!-- Row 2: Audiobook / Video Player / Enrichment & Magazine Actions -->
+                                {% if item.has_playable_video_file and app_options.video_courses_enabled %}
+                                <div class="card-row2-actions"
+                                    style="display:flex; gap:0.4rem; align-items:center; width:100%;">
+                                    <button type="button" class="btn-watch-video-card" data-item-id="{{ item.id }}"
+                                        onclick="event.stopPropagation(); if(window.openVideoPlayer) window.openVideoPlayer('{{ item.id }}');"
+                                        title="Open built-in Video Course Player (auto-streams lessons from .zip/MP4 &amp; syncs bookmarks with MyLibrary Video Android app)"
+                                        style="flex:1; display:inline-flex; align-items:center; justify-content:center; gap:0.35rem; padding:0.44rem 0.65rem; border-radius:8px; font-size:0.76rem; font-weight:700; cursor:pointer; white-space:nowrap; background:linear-gradient(135deg, rgba(14,165,233,0.34), rgba(99,102,241,0.30)); border:1px solid rgba(56,189,248,0.75); color:#e0f2fe; box-shadow:0 2px 10px rgba(14,165,233,0.22);">
+                                        <i class="fa-solid fa-film"></i>
+                                        {% if item.video_bookmark and item.video_bookmark.progress_pct > 0 %}
+                                        <span>Resume L{{ item.video_bookmark.lesson_number }} &bull; {{ item.video_bookmark.formatted_position }} ({{ item.video_bookmark.progress_pct|floatformat:0 }}%)</span>
+                                        {% else %}
+                                        <span>Watch &bull; Video Player</span>
+                                        {% endif %}
+                                    </button>
+                                </div>
+                                {% endif %}
                                 {% if item.is_audiobook %}
                                 <div class="card-row2-actions"
                                     style="display:flex; gap:0.4rem; align-items:center; width:100%;">
@@ -3139,6 +3240,12 @@
                     <div id="modal-authors" class="modal-authors">by Authors</div>
                     <div id="modal-title-author-actions"
                         style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap; margin:0.35rem 0 0.55rem 0;">
+                        <button type="button" id="modal-btn-play-video"
+                            onclick="if(window._activeModalItem && window.openVideoPlayer) { const ov = document.getElementById('modal-overlay'); if(ov) { ov.classList.remove('active'); ov.style.display='none'; } window.openVideoPlayer(window._activeModalItem.itemId); }"
+                            style="display:none; align-items:center; gap:0.38rem; background:linear-gradient(135deg, rgba(14,165,233,0.36), rgba(99,102,241,0.32)); border:1px solid rgba(56,189,248,0.78); color:#e0f2fe; border-radius:7px; padding:0.3rem 0.78rem; font-size:0.77rem; font-weight:700; cursor:pointer; white-space:nowrap;"
+                            title="Open built-in Video Course Player with synced bookmarks, notes &amp; lesson checklist">
+                            <i class="fa-solid fa-film"></i> Watch / Play Video
+                        </button>
                         <button type="button" id="modal-btn-play-audiobook"
                             onclick="if(window._activeModalItem && window.openAudiobookPlayer) window.openAudiobookPlayer(window._activeModalItem.itemId);"
                             style="display:none; align-items:center; gap:0.38rem; background:linear-gradient(135deg, rgba(168,85,247,0.32), rgba(14,165,233,0.28)); border:1px solid rgba(192,132,252,0.72); color:#f3e8ff; border-radius:7px; padding:0.3rem 0.78rem; font-size:0.77rem; font-weight:700; cursor:pointer; white-space:nowrap;"
@@ -3415,7 +3522,7 @@
                 <div
                     style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.6rem; border-bottom:1px solid rgba(255,255,255,0.08); padding-bottom:0.5rem;">
                     <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
-                        <strong style="font-size:0.8rem; color:#38bdf8; text-transform:uppercase;"><i
+                        <strong id="modal-peek-title-label" style="font-size:0.8rem; color:#38bdf8; text-transform:uppercase;"><i
                                 class="fa-solid fa-book-open-reader"></i> Peek Inside Book</strong>
                         <span id="modal-peek-meta-info" style="font-size:0.74rem; color:#94a3b8;"></span>
                         {% if app_options.ai_tools_enabled %}
@@ -3461,6 +3568,9 @@
                 </div>
                 <div id="modal-peek-isbns-bar"
                     style="display:none; flex-wrap:wrap; align-items:center; gap:0.4rem; margin-bottom:0.6rem; font-size:0.74rem;">
+                </div>
+                <div id="modal-peek-video-wrap"
+                    style="display:none; margin-bottom:0.7rem; background:rgba(15,23,42,0.92); border:1px solid rgba(56,189,248,0.35); border-radius:9px; padding:0.6rem;">
                 </div>
                 <div id="modal-peek-images-strip"
                     style="display:none; gap:0.65rem; overflow-x:auto; padding-bottom:0.55rem; margin-bottom:0.65rem; border-bottom:1px solid rgba(255,255,255,0.08);">
@@ -4206,7 +4316,7 @@
     window.STATIC_KINDLEPLUS_SVG = "{% static 'img/kindleplus.svg' %}";
     window.STATIC_KINDLEPLUSAUDIO_SVG = "{% static 'img/kindleplusaudio.svg' %}";
 </script>
-<script src="{% static 'js/search.js' %}?v=20261224b"></script>
+<script src="{% static 'js/search.js' %}?v=20261227v"></script>
 <script>
     (function () {
         const BASE_PREFIX = window.location.pathname.startsWith('/mylibrary') ? '/mylibrary' : '';
@@ -8438,6 +8548,9 @@
         };
         // ── AI Scene Illustrations Drawer & Live Audiobook Scene Art Companion ──
         let _illusPollTimer = null;
+        let _illusScenesById = {};
+        let _illusActiveBookId = '';
+        let _activeLightboxMeta = null;
 
         window.stopIllusPoll = function () {
             if (_illusPollTimer) { clearTimeout(_illusPollTimer); _illusPollTimer = null; }
@@ -8448,26 +8561,147 @@
             if (lb) return lb;
             lb = document.createElement('div');
             lb.id = 'mylib-scene-lightbox';
-            lb.style.cssText = 'display:none; position:fixed; inset:0; z-index:10050; background:rgba(2,6,23,0.92); align-items:center; justify-content:center; flex-direction:column; padding:1.5rem; gap:0.75rem;';
+            lb.style.cssText = 'display:none; position:fixed; inset:0; z-index:10050; background:rgba(2,6,23,0.94); align-items:center; justify-content:center; flex-direction:column; padding:1.1rem; gap:0.6rem; overflow-y:auto;';
             lb.onclick = (e) => { if (e.target === lb) lb.style.display = 'none'; };
             lb.innerHTML = `
                 <button type="button" onclick="document.getElementById('mylib-scene-lightbox').style.display='none';"
-                    style="position:fixed; top:18px; right:22px; background:rgba(30,41,59,0.9); border:1px solid rgba(148,163,184,0.45); color:#f8fafc; border-radius:999px; padding:0.35rem 0.78rem; font-size:0.85rem; font-weight:700; cursor:pointer;">✕ Close</button>
-                <img id="mylib-scene-lb-img" src="" alt="Scene Illustration" style="max-width:92vw; max-height:80vh; border-radius:12px; box-shadow:0 20px 60px rgba(0,0,0,0.8); object-fit:contain;">
-                <div id="mylib-scene-lb-cap" style="color:#fde68a; font-size:0.9rem; font-style:italic; text-align:center; max-width:720px;"></div>
+                    style="position:fixed; top:16px; right:20px; background:rgba(30,41,59,0.92); border:1px solid rgba(148,163,184,0.45); color:#f8fafc; border-radius:999px; padding:0.35rem 0.82rem; font-size:0.84rem; font-weight:700; cursor:pointer; z-index:2;">✕ Close</button>
+                <img id="mylib-scene-lb-img" src="" alt="Scene Illustration" style="max-width:92vw; max-height:58vh; border-radius:12px; box-shadow:0 20px 60px rgba(0,0,0,0.85); object-fit:contain;">
+                <div id="mylib-scene-lb-cap" style="color:#fde68a; font-size:0.9rem; font-weight:600; text-align:center; max-width:680px;"></div>
+                <div id="mylib-scene-lb-controls" style="display:none; width:100%; max-width:640px; background:rgba(15,23,42,0.95); border:1px solid rgba(251,191,36,0.42); border-radius:10px; padding:0.7rem 0.85rem; box-sizing:border-box;">
+                    <div id="mylib-scene-lb-curprompt" style="font-size:0.71rem; color:#94a3b8; margin-bottom:0.45rem; line-height:1.35;"></div>
+                    <div style="display:flex; flex-direction:column; gap:0.42rem;">
+                        <input id="mylib-scene-lb-input" type="text"
+                            placeholder="Tell AI what to fix (e.g. 'It is still Harold visiting Earl in the hospital room, not his daughter')…"
+                            onkeydown="if(event.key==='Enter'){event.preventDefault(); window.submitLightboxSceneRedo();}"
+                            style="width:100%; box-sizing:border-box; background:#0f172a; border:1px solid rgba(251,191,36,0.48); color:#f8fafc; border-radius:7px; padding:0.42rem 0.6rem; font-size:0.77rem;">
+                        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.45rem;">
+                            <div id="mylib-scene-lb-status" style="font-size:0.72rem; color:#7dd3fc;">Leave blank to simply repaint, or type a correction above.</div>
+                            <div style="display:flex; gap:0.45rem; align-items:center;">
+                                <button type="button" id="mylib-scene-lb-redo-btn" onclick="window.submitLightboxSceneRedo();"
+                                    style="background:linear-gradient(135deg, rgba(245,158,11,0.45), rgba(236,72,153,0.4)); border:1px solid rgba(251,191,36,0.85); color:#fff; border-radius:7px; padding:0.34rem 0.75rem; font-size:0.75rem; font-weight:700; cursor:pointer;">
+                                    ↻ Redo Illustration
+                                </button>
+                                <button type="button" id="mylib-scene-lb-del-btn" onclick="window.submitLightboxSceneDelete();"
+                                    style="background:rgba(244,63,94,0.2); border:1px solid rgba(244,63,94,0.58); color:#fda4af; border-radius:7px; padding:0.34rem 0.68rem; font-size:0.75rem; font-weight:700; cursor:pointer;">
+                                    🗑 Remove Scene
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
             `;
             document.body.appendChild(lb);
             return lb;
         }
 
-        window.openSceneLightbox = function (imgUrl, caption) {
+        window.openSceneLightbox = function (imgUrl, caption, sceneMeta) {
             if (!imgUrl) return;
             const lb = ensureSceneLightboxDom();
             const im = document.getElementById('mylib-scene-lb-img');
             const cap = document.getElementById('mylib-scene-lb-cap');
+            const ctrls = document.getElementById('mylib-scene-lb-controls');
+            const curP = document.getElementById('mylib-scene-lb-curprompt');
+            const inp = document.getElementById('mylib-scene-lb-input');
+            const st = document.getElementById('mylib-scene-lb-status');
             if (im) im.src = imgUrl;
             if (cap) cap.textContent = caption || '';
+            _activeLightboxMeta = (sceneMeta && sceneMeta.itemId && sceneMeta.sceneId) ? sceneMeta : null;
+            if (ctrls) {
+                if (_activeLightboxMeta) {
+                    ctrls.style.display = 'block';
+                    const fullSc = _illusScenesById[_activeLightboxMeta.sceneId] || {};
+                    const promptTxt = _activeLightboxMeta.imagePrompt || fullSc.image_prompt || '';
+                    if (curP) {
+                        curP.style.display = promptTxt ? 'block' : 'none';
+                        curP.innerHTML = promptTxt ? `<strong style="color:#cbd5e1;">Current scene prompt:</strong> ${String(promptTxt).replace(/</g, '&lt;')}` : '';
+                    }
+                    if (inp) {
+                        inp.value = fullSc.last_correction || '';
+                        if (_activeLightboxMeta.focusPrompt) setTimeout(() => inp.focus(), 60);
+                    }
+                    if (st) st.textContent = 'Type a correction/prompt above (or leave blank to repaint) — updates EPUB & Audiobook automatically.';
+                } else {
+                    ctrls.style.display = 'none';
+                }
+            }
             lb.style.display = 'flex';
+        };
+
+        async function syncOpenAbPlayerScenesIfMatching() {
+            if (!abState || !abState.itemId) return;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/audiobook/?item_id=${encodeURIComponent(abState.itemId)}`);
+                const d = await r.json();
+                if (d && d.ok && Array.isArray(d.scene_illustrations)) {
+                    abState.sceneIllustrations = d.scene_illustrations;
+                    abState.activeSceneId = '__force_refresh__';
+                    const audio = getAbAudio();
+                    updateAbActiveSceneArt(abState.chapterIndex, audio ? Number(audio.currentTime || 0) : 0);
+                }
+            } catch (_) { }
+        }
+
+        window.submitLightboxSceneRedo = async function () {
+            if (!_activeLightboxMeta) return;
+            const { itemId, sceneId } = _activeLightboxMeta;
+            const inp = document.getElementById('mylib-scene-lb-input');
+            const btn = document.getElementById('mylib-scene-lb-redo-btn');
+            const delBtn = document.getElementById('mylib-scene-lb-del-btn');
+            const st = document.getElementById('mylib-scene-lb-status');
+            const hintChk = document.getElementById('illus-cover-hint');
+            const useCoverHint = hintChk ? Boolean(hintChk.checked) : true;
+            const customPrompt = inp ? inp.value.trim() : '';
+
+            if (btn) { btn.disabled = true; btn.textContent = 'Painting…'; }
+            if (delBtn) delBtn.disabled = true;
+            if (st) st.textContent = customPrompt ? 'Rewriting prompt from book text & painting corrected scene…' : 'Repainting scene illustration…';
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/illustrations/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'regenerate_scene',
+                        item_id: itemId,
+                        scene_id: sceneId,
+                        custom_prompt: customPrompt,
+                        use_cover_hint: useCoverHint,
+                    }),
+                });
+                const d = await r.json();
+                if (!r.ok || !d.ok) {
+                    if (st) st.textContent = 'Error: ' + ((d && d.error) || 'Regenerate failed');
+                    return;
+                }
+                const updatedSc = (d.scenes || []).find(s => s.id === sceneId);
+                if (updatedSc) {
+                    const im = document.getElementById('mylib-scene-lb-img');
+                    const cap = document.getElementById('mylib-scene-lb-cap');
+                    const curP = document.getElementById('mylib-scene-lb-curprompt');
+                    if (im && updatedSc.image_url) im.src = updatedSc.image_url;
+                    if (cap) cap.textContent = `Scene #${updatedSc.order}: ${updatedSc.caption || ''}`;
+                    if (curP && updatedSc.image_prompt) {
+                        curP.style.display = 'block';
+                        curP.innerHTML = `<strong style="color:#cbd5e1;">Updated scene prompt:</strong> ${String(updatedSc.image_prompt).replace(/</g, '&lt;')}`;
+                    }
+                }
+                if (st) st.textContent = '✓ Scene updated and [Illustrated].epub rebuilt!';
+                if (document.getElementById('modal-illustrate-drawer')?.style.display === 'block') {
+                    renderIllusDrawer(d);
+                }
+                await syncOpenAbPlayerScenesIfMatching();
+            } catch (err) {
+                if (st) st.textContent = 'Error: ' + err;
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '↻ Redo Illustration'; }
+                if (delBtn) delBtn.disabled = false;
+            }
+        };
+
+        window.submitLightboxSceneDelete = async function () {
+            if (!_activeLightboxMeta) return;
+            const { itemId, sceneId } = _activeLightboxMeta;
+            await window.deleteBookScene(sceneId, document.getElementById('mylib-scene-lb-del-btn'), itemId, true);
         };
 
         function getActiveSceneForTime(chIdx, curSec) {
@@ -8531,16 +8765,16 @@
                     const thumbs = unlocked.map(sc => {
                         const isCur = sc.id === active.id;
                         const safeCap = String(sc.caption || '').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-                        return `<img src="${sc.image_url}" title="Scene #${sc.order}: ${safeCap}" onclick="window.openSceneLightbox('${sc.image_url}', '${safeCap.replace(/'/g, "\\'")}')" style="width:52px; height:68px; object-fit:cover; border-radius:6px; cursor:pointer; border:2px solid ${isCur ? '#fbbf24' : 'rgba(255,255,255,0.16)'};">`;
+                        return `<img src="${sc.image_url}" title="Scene #${sc.order}: ${safeCap} (click to zoom, redo, or remove)" onclick="window.openAbSceneById('${sc.id}')" style="width:52px; height:68px; object-fit:cover; border-radius:6px; cursor:pointer; border:2px solid ${isCur ? '#fbbf24' : 'rgba(255,255,255,0.16)'};">`;
                     }).join('');
                     const actCap = String(active.caption || '').replace(/</g, '&lt;');
                     body.innerHTML = `
                         <div style="display:flex; gap:0.65rem; align-items:flex-start; margin-bottom:0.45rem;">
-                            <img src="${active.image_url}" onclick="window.openSceneLightbox('${active.image_url}', '${actCap.replace(/'/g, "\\'")}')" style="width:76px; height:102px; object-fit:cover; border-radius:8px; cursor:pointer; border:1px solid rgba(251,191,36,0.55); flex-shrink:0;">
+                            <img src="${active.image_url}" onclick="window.openAbSceneById('${active.id}')" style="width:76px; height:102px; object-fit:cover; border-radius:8px; cursor:pointer; border:1px solid rgba(251,191,36,0.55); flex-shrink:0;">
                             <div>
                                 <div style="font-weight:700; color:#fef3c7; font-size:0.78rem;">Scene #${active.order} of ${list.length}</div>
                                 <div style="color:#e2e8f0; font-style:italic; font-size:0.74rem; margin-top:0.2rem;">${actCap}</div>
-                                <div style="color:#94a3b8; font-size:0.69rem; margin-top:0.25rem;">${unlocked.length}/${list.length} unlocked (tap image to zoom)</div>
+                                <div style="color:#94a3b8; font-size:0.69rem; margin-top:0.25rem;">${unlocked.length}/${list.length} unlocked &bull; click image to zoom, redo, or remove</div>
                             </div>
                         </div>
                         <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">${thumbs}</div>
@@ -8548,6 +8782,16 @@
                 }
             }
         }
+
+        window.openAbSceneById = function (sceneId) {
+            const list = Array.isArray(abState.sceneIllustrations) ? abState.sceneIllustrations : [];
+            const sc = list.find(s => s.id === sceneId);
+            if (!sc || !sc.image_url) return;
+            window.openSceneLightbox(sc.image_url, `Scene #${sc.order}: ${sc.caption || ''}`, {
+                itemId: abState.itemId,
+                sceneId: sc.id,
+            });
+        };
 
         window.abToggleSceneArt = function () {
             abState.showSceneArt = !abState.showSceneArt;
@@ -8559,7 +8803,10 @@
             const audio = getAbAudio();
             const active = getActiveSceneForTime(abState.chapterIndex, audio ? Number(audio.currentTime || 0) : 0);
             if (abState.showSceneArt && active && active.image_url) {
-                window.openSceneLightbox(active.image_url, `Scene #${active.order}: ${active.caption || ''}`);
+                window.openSceneLightbox(active.image_url, `Scene #${active.order}: ${active.caption || ''}`, {
+                    itemId: abState.itemId,
+                    sceneId: active.id,
+                });
             } else if (abState.coverUrl) {
                 window.openSceneLightbox(abState.coverUrl, abState.title || 'Book Cover');
             }
@@ -8629,6 +8876,9 @@
                 if (data.quickref_pdf_url) modalTopPdfBtn.href = data.quickref_pdf_url;
             }
             const scenes = Array.isArray(data.scenes) ? data.scenes : [];
+            _illusActiveBookId = data.book_item_id || (window._activeModalItem && window._activeModalItem.itemId) || '';
+            _illusScenesById = {};
+            scenes.forEach(s => { if (s && s.id) _illusScenesById[s.id] = s; });
             if (delBtn) delBtn.style.display = (scenes.length > 0 || data.illustrated_epub_ready || data.quickref_pdf_ready) ? 'inline-block' : 'none';
             if (barWrap && bar) {
                 barWrap.style.display = (isRunning || data.progress_total > 0) ? 'block' : 'none';
@@ -8661,12 +8911,15 @@
                 grid.innerHTML = scenes.map(sc => {
                     const cap = String(sc.caption || '').replace(/</g, '&lt;').replace(/"/g, '&quot;');
                     const imgPart = sc.ready && sc.image_url
-                        ? `<img src="${sc.image_url}" onclick="window.openSceneLightbox('${sc.image_url}', '${cap.replace(/'/g, "\\'")}')" style="width:100%; aspect-ratio:3/4; object-fit:cover; border-radius:6px; cursor:pointer; display:block;">`
+                        ? `<img src="${sc.image_url}" onclick="window.openDrawerSceneEditor('${sc.id}', false)" title="Click to zoom, redo with prompt, or remove" style="width:100%; aspect-ratio:3/4; object-fit:cover; border-radius:6px; cursor:pointer; display:block;">`
                         : `<div style="width:100%; aspect-ratio:3/4; border-radius:6px; background:rgba(30,41,59,0.7); display:flex; align-items:center; justify-content:center; color:#64748b; font-size:0.7rem;">Pending…</div>`;
                     return `<div style="background:rgba(30,41,59,0.65); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:0.35rem; display:flex; flex-direction:column; gap:0.25rem;">
                         ${imgPart}
-                        <div style="font-size:0.68rem; color:#f8fafc; font-weight:600; line-height:1.25;">#${sc.order} &bull; ${Number(sc.book_pct || 0).toFixed(0)}% &mdash; ${cap}</div>
-                        ${sc.ready ? `<button type="button" onclick="window.regenBookScene('${sc.id}', this)" style="background:rgba(245,158,11,0.16); border:1px solid rgba(251,191,36,0.4); color:#fde68a; border-radius:5px; padding:0.12rem 0.35rem; font-size:0.65rem; cursor:pointer;">↻ Regen</button>` : ''}
+                        <div style="font-size:0.68rem; color:#f8fafc; font-weight:600; line-height:1.25; flex:1;">#${sc.order} &bull; ${Number(sc.book_pct || 0).toFixed(0)}% &mdash; ${cap}</div>
+                        ${sc.ready ? `<div style="display:flex; gap:0.25rem;">
+                            <button type="button" onclick="window.openDrawerSceneEditor('${sc.id}', true)" title="Redo this scene with an optional prompt or correction" style="flex:1; background:rgba(245,158,11,0.18); border:1px solid rgba(251,191,36,0.45); color:#fde68a; border-radius:5px; padding:0.14rem 0.3rem; font-size:0.64rem; font-weight:600; cursor:pointer;">✎ Redo</button>
+                            <button type="button" onclick="window.deleteBookScene('${sc.id}', this)" title="Remove this scene illustration &amp; update [Illustrated].epub" style="background:rgba(244,63,94,0.16); border:1px solid rgba(244,63,94,0.42); color:#fda4af; border-radius:5px; padding:0.14rem 0.36rem; font-size:0.64rem; cursor:pointer;">🗑</button>
+                        </div>` : ''}
                     </div>`;
                 }).join('');
             }
@@ -8732,25 +8985,49 @@
             } catch (_) { }
         };
 
-        window.regenBookScene = async function (sceneId, btnEl) {
-            const itemId = window._activeModalItem && window._activeModalItem.itemId;
+        window.openDrawerSceneEditor = function (sceneId, focusPrompt) {
+            const sc = _illusScenesById[sceneId];
+            const itemId = _illusActiveBookId || (window._activeModalItem && window._activeModalItem.itemId);
+            if (!sc || !sc.image_url || !itemId) return;
+            window.openSceneLightbox(sc.image_url, `Scene #${sc.order}: ${sc.caption || ''}`, {
+                itemId,
+                sceneId: sc.id,
+                imagePrompt: sc.image_prompt || '',
+                focusPrompt: Boolean(focusPrompt),
+            });
+        };
+
+        window.deleteBookScene = async function (sceneId, btnEl, overrideItemId, closeLightboxOnDone) {
+            const itemId = overrideItemId || _illusActiveBookId || (window._activeModalItem && window._activeModalItem.itemId);
             if (!itemId || !sceneId) return;
-            const hintChk = document.getElementById('illus-cover-hint');
-            const useCoverHint = hintChk ? Boolean(hintChk.checked) : true;
-            if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Painting…'; }
+            const sc = _illusScenesById[sceneId];
+            const label = sc ? `Scene #${sc.order} ("${sc.caption || ''}")` : sceneId;
+            if (!confirm(`Remove ${label}?\n\nThis deletes only this scene and rebuilds [Illustrated].epub (your original EPUB stays untouched).`)) return;
+            if (btnEl) btnEl.disabled = true;
             try {
                 const r = await fetch(`${BASE_PREFIX}/api/illustrations/`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'regenerate_scene', item_id: itemId, scene_id: sceneId, use_cover_hint: useCoverHint }),
+                    body: JSON.stringify({ action: 'delete_scene', item_id: itemId, scene_id: sceneId }),
                 });
                 const d = await r.json();
-                if (!r.ok || !d.ok) alert((d && d.error) || 'Regenerate failed.');
-                else renderIllusDrawer(d);
+                if (!r.ok || !d.ok) {
+                    alert((d && d.error) || 'Remove scene failed.');
+                    return;
+                }
+                if (closeLightboxOnDone) {
+                    const lb = document.getElementById('mylib-scene-lightbox');
+                    if (lb) lb.style.display = 'none';
+                }
+                if (document.getElementById('modal-illustrate-drawer')?.style.display === 'block') {
+                    renderIllusDrawer(d);
+                }
+                await syncOpenAbPlayerScenesIfMatching();
+                if (window.showToast && d.message) window.showToast(d.message, 'success', 3500);
             } catch (err) {
-                alert('Regenerate error: ' + err);
+                alert('Remove scene error: ' + err);
             } finally {
-                if (btnEl) { btnEl.disabled = false; btnEl.textContent = '↻ Regen'; }
+                if (btnEl) btnEl.disabled = false;
             }
         };
 
@@ -8771,6 +9048,843 @@
                 alert('Delete error: ' + err);
             }
         };
+
+        // ── Open-Access & Public-Domain Book Discovery & 1-Click NAS Import ──
+        let _oaResultsById = {};
+
+        function ensureOpenAccessModalDom() {
+            let m = document.getElementById('mylib-open-access-modal');
+            if (m) return m;
+            m = document.createElement('div');
+            m.id = 'mylib-open-access-modal';
+            m.style.cssText = 'display:none; position:fixed; inset:0; z-index:10020; background:rgba(2,6,23,0.88); backdrop-filter:blur(6px); align-items:center; justify-content:center; padding:1rem;';
+            m.onclick = (e) => { if (e.target === m) m.style.display = 'none'; };
+            m.innerHTML = `
+                <div style="width:100%; max-width:1060px; max-height:90vh; display:flex; flex-direction:column; background:#0f172a; border:1px solid rgba(52,211,153,0.42); border-radius:14px; box-shadow:0 24px 60px rgba(0,0,0,0.75); overflow:hidden;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem; padding:0.9rem 1.15rem; background:rgba(30,41,59,0.75); border-bottom:1px solid rgba(148,163,184,0.2);">
+                        <div>
+                            <div style="font-size:1rem; font-weight:800; color:#f8fafc; display:flex; align-items:center; gap:0.45rem;">
+                                <i class="fa-solid fa-globe" style="color:#34d399;"></i>
+                                <span>Open-Access &amp; Public-Domain Book Discovery</span>
+                            </div>
+                            <div style="font-size:0.75rem; color:#94a3b8; margin-top:0.15rem;">
+                                Search Standard Ebooks, Project Gutenberg, Open Library / Internet Archive &amp; DOAB / OpenAlex and import DRM-free EPUB/PDF editions straight to your NAS.
+                            </div>
+                        </div>
+                        <button type="button" onclick="document.getElementById('mylib-open-access-modal').style.display='none';"
+                            style="background:rgba(30,41,59,0.9); border:1px solid rgba(148,163,184,0.35); color:#e2e8f0; border-radius:8px; padding:0.32rem 0.7rem; font-size:0.82rem; font-weight:700; cursor:pointer;">✕ Close</button>
+                    </div>
+                    <div style="padding:0.85rem 1.15rem; border-bottom:1px solid rgba(148,163,184,0.16); display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
+                        <input id="oa-search-input" type="text" placeholder="Search title, author, topic, or technical subject (e.g. 'Sherlock Holmes', 'Dune', 'Deep Learning', 'Distributed Systems')…"
+                            onkeydown="if(event.key==='Enter'){event.preventDefault(); window.runOpenAccessSearch();}"
+                            style="flex:1 1 280px; background:#020617; border:1px solid rgba(56,189,248,0.45); color:#f8fafc; border-radius:8px; padding:0.48rem 0.75rem; font-size:0.84rem;">
+                        <select id="oa-source-select" onchange="if(document.getElementById('oa-search-input').value.trim()) window.runOpenAccessSearch();"
+                            style="background:#1e293b; border:1px solid rgba(148,163,184,0.35); color:#f8fafc; border-radius:8px; padding:0.46rem 0.6rem; font-size:0.79rem; cursor:pointer;">
+                            <option value="all">All Sources (Parallel)</option>
+                            <option value="standard_ebooks">Standard Ebooks (Curated EPUB)</option>
+                            <option value="gutenberg">Project Gutenberg (75k+ EPUB3)</option>
+                            <option value="open_library">Open Library / Internet Archive</option>
+                            <option value="doab_oa">DOAB &amp; Academic Open-Access (Tech)</option>
+                        </select>
+                        <select id="oa-dest-folder" title="Target folder under /books/ on your NAS when importing"
+                            style="background:#1e293b; border:1px solid rgba(52,211,153,0.38); color:#a7f3d0; border-radius:8px; padding:0.46rem 0.6rem; font-size:0.78rem; cursor:pointer;">
+                            <option value="OpenAccess" selected>Save to /books/OpenAccess</option>
+                            <option value="Fiction">Save to /books/Fiction</option>
+                            <option value="Misc">Save to /books/Misc</option>
+                        </select>
+                        <button type="button" id="oa-search-btn" onclick="window.runOpenAccessSearch();"
+                            style="background:linear-gradient(135deg, rgba(16,185,129,0.42), rgba(14,165,233,0.42)); border:1px solid rgba(52,211,153,0.8); color:#fff; border-radius:8px; padding:0.48rem 0.95rem; font-size:0.82rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-magnifying-glass"></i> Search
+                        </button>
+                    </div>
+                    <div id="oa-status-bar" style="padding:0.45rem 1.15rem; font-size:0.76rem; color:#94a3b8; background:rgba(15,23,42,0.7); border-bottom:1px solid rgba(148,163,184,0.1);">
+                        Enter a book title, author, or technical subject above to search across all 4 open-access catalogs at once.
+                    </div>
+                    <div id="oa-results-list" style="flex:1; overflow-y:auto; padding:0.9rem 1.15rem; display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:0.75rem;"></div>
+                </div>
+            `;
+            document.body.appendChild(m);
+            return m;
+        }
+
+        window.openOpenAccessModal = function (prefillQuery) {
+            const m = ensureOpenAccessModalDom();
+            m.style.display = 'flex';
+            const inp = document.getElementById('oa-search-input');
+            const q = (typeof prefillQuery === 'string' && prefillQuery.trim())
+                ? prefillQuery.trim()
+                : ((document.getElementById('search-input') || {}).value || '').trim();
+            if (inp) {
+                if (q && (!inp.value || prefillQuery)) inp.value = q;
+                setTimeout(() => inp.focus(), 50);
+                if (typeof prefillQuery === 'string' && prefillQuery.trim()) {
+                    window.runOpenAccessSearch();
+                }
+            }
+        };
+
+        const _OA_SOURCE_COLORS = {
+            standard_ebooks: { bg: 'rgba(16,185,129,0.2)', border: 'rgba(52,211,153,0.6)', text: '#6ee7b7' },
+            gutenberg: { bg: 'rgba(245,158,11,0.2)', border: 'rgba(251,191,36,0.6)', text: '#fde68a' },
+            open_library: { bg: 'rgba(56,189,248,0.2)', border: 'rgba(56,189,248,0.6)', text: '#7dd3fc' },
+            doab_oa: { bg: 'rgba(168,85,247,0.22)', border: 'rgba(192,132,252,0.6)', text: '#e9d5ff' },
+        };
+
+        window.runOpenAccessSearch = async function () {
+            const inp = document.getElementById('oa-search-input');
+            const srcSel = document.getElementById('oa-source-select');
+            const btn = document.getElementById('oa-search-btn');
+            const st = document.getElementById('oa-status-bar');
+            const grid = document.getElementById('oa-results-list');
+            const q = inp ? inp.value.trim() : '';
+            if (!q) return;
+
+            const src = srcSel ? srcSel.value : 'all';
+            if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Searching…'; }
+            if (st) st.innerHTML = `<i class="fa-solid fa-spinner fa-spin" style="color:#34d399;"></i> Querying open-access catalogs for <strong>${q.replace(/</g, '&lt;')}</strong>…`;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/open-access/?q=${encodeURIComponent(q)}&source=${encodeURIComponent(src)}`);
+                const d = await r.json();
+                if (!r.ok || !d.ok) {
+                    if (st) st.textContent = 'Search failed: ' + ((d && d.error) || ('HTTP ' + r.status));
+                    return;
+                }
+                const list = Array.isArray(d.results) ? d.results : [];
+                _oaResultsById = {};
+                list.forEach(it => { if (it && it.id) _oaResultsById[it.id] = it; });
+
+                const counts = d.counts_by_source || {};
+                const summaryParts = Object.entries(counts).map(([k, v]) => `${k.replace('_', ' ')}: ${v}`);
+                if (st) {
+                    st.innerHTML = list.length
+                        ? `Found <strong>${list.length}</strong> open-access result(s) (${summaryParts.join(' &bull; ')}). Click <strong>Import to NAS</strong> to save directly to MyLibrary.`
+                        : `No open-access editions matched "${q.replace(/</g, '&lt;')}". Try a broader author or topic query.`;
+                }
+                if (grid) {
+                    grid.innerHTML = list.map(it => {
+                        const col = _OA_SOURCE_COLORS[it.source] || _OA_SOURCE_COLORS.open_library;
+                        const escT = String(it.title || 'Untitled').replace(/</g, '&lt;');
+                        const escA = String(it.authors || 'Unknown').replace(/</g, '&lt;');
+                        const escD = String(it.description || '').replace(/</g, '&lt;');
+                        const escSrc = String(it.source_label || it.source || '').replace(/</g, '&lt;');
+                        const yrPart = it.pub_year ? ` &bull; ${it.pub_year}` : '';
+                        const fmtBadge = String(it.file_format || 'EPUB').toUpperCase();
+                        const covHtml = it.cover_url
+                            ? `<img src="${it.cover_url}" alt="" onerror="this.style.display='none'" style="width:68px; height:98px; object-fit:cover; border-radius:7px; flex-shrink:0; background:#1e293b; border:1px solid rgba(255,255,255,0.1);">`
+                            : `<div style="width:68px; height:98px; border-radius:7px; flex-shrink:0; background:linear-gradient(135deg,#1e293b,#0f172a); border:1px solid rgba(255,255,255,0.1); display:flex; align-items:center; justify-content:center; color:#64748b; font-size:1.3rem;"><i class="fa-solid fa-book"></i></div>`;
+                        const inLibHtml = it.in_library
+                            ? `<a href="${BASE_PREFIX}/?q=${encodeURIComponent(it.title || '')}" style="text-decoration:none; background:rgba(16,185,129,0.18); border:1px solid rgba(52,211,153,0.55); color:#6ee7b7; border-radius:6px; padding:0.22rem 0.5rem; font-size:0.71rem; font-weight:700;">✓ In MyLibrary</a>`
+                            : '';
+                        const escId = String(it.id || '').replace(/'/g, "\\'");
+                        const browserDlHref = String(it.download_url || it.web_url || '');
+                        const actionFooterHtml = window._buildOpenAccessActionRow(it, escId, fmtBadge, browserDlHref);
+                        return `
+                            <div style="background:rgba(30,41,59,0.58); border:1px solid rgba(148,163,184,0.2); border-radius:10px; padding:0.7rem; display:flex; flex-direction:column; justify-content:space-between; gap:0.55rem;">
+                                <div style="display:flex; gap:0.65rem; align-items:flex-start;">
+                                    ${covHtml}
+                                    <div style="min-width:0; flex:1;">
+                                        <div style="display:flex; flex-wrap:wrap; gap:0.3rem; align-items:center; margin-bottom:0.25rem;">
+                                            <span style="background:${col.bg}; border:1px solid ${col.border}; color:${col.text}; border-radius:5px; padding:0.08rem 0.4rem; font-size:0.66rem; font-weight:700;">${escSrc}</span>
+                                            <span style="background:rgba(15,23,42,0.8); border:1px solid rgba(148,163,184,0.3); color:#cbd5e1; border-radius:5px; padding:0.08rem 0.36rem; font-size:0.65rem; font-weight:700;">${fmtBadge}</span>
+                                            ${inLibHtml}
+                                        </div>
+                                        <div style="font-size:0.84rem; font-weight:700; color:#f8fafc; line-height:1.25; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${escT}</div>
+                                        <div style="font-size:0.74rem; color:#94a3b8; margin-top:0.15rem;">by ${escA}${yrPart}</div>
+                                        <div style="font-size:0.7rem; color:#cbd5e1; margin-top:0.28rem; line-height:1.32; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${escD}</div>
+                                    </div>
+                                </div>
+                                <div id="oa-actions-${String(it.id || '').replace(/[^a-zA-Z0-9_-]/g, '_')}">
+                                    ${actionFooterHtml}
+                                </div>
+                            </div>
+                        `;
+                    }).join('');
+                }
+            } catch (err) {
+                if (st) st.textContent = 'Search error: ' + err;
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-magnifying-glass"></i> Search'; }
+            }
+        };
+
+        window._buildOpenAccessActionRow = function (it, escId, fmtBadge, browserDlHref) {
+            if (it.requires_browser_download) {
+                const noteTxt = String(it.browser_download_note || 'Upstream site requires browser verification — download in browser, then click Upload to NAS (or drop in /toBooks).').replace(/</g, '&lt;');
+                return `
+                    <div style="font-size:0.66rem; color:#fcd34d; background:rgba(245,158,11,0.12); border:1px solid rgba(251,191,36,0.32); border-radius:6px; padding:0.22rem 0.45rem; margin-bottom:0.38rem; line-height:1.28;">
+                        <i class="fa-solid fa-user-shield"></i> ${noteTxt}
+                    </div>
+                    <div style="display:flex; gap:0.38rem; align-items:center; flex-wrap:wrap;">
+                        ${browserDlHref ? `<a href="${browserDlHref}" target="_blank" rel="noopener" title="Open download page in browser to complete verification"
+                            style="flex:1; text-align:center; text-decoration:none; background:linear-gradient(135deg, rgba(14,165,233,0.35), rgba(16,185,129,0.28)); border:1px solid rgba(56,189,248,0.75); color:#e0f2fe; border-radius:7px; padding:0.32rem 0.55rem; font-size:0.72rem; font-weight:700;">
+                            <i class="fa-solid fa-arrow-up-right-from-square"></i> Download ${fmtBadge} in Browser ↗
+                        </a>` : ''}
+                        <button type="button" onclick="window.triggerOpenAccessUpload('${escId}', this)" title="Select the downloaded EPUB/PDF file from your computer to import &amp; enrich on your NAS"
+                            style="background:rgba(16,185,129,0.26); border:1px solid rgba(52,211,153,0.72); color:#a7f3d0; border-radius:7px; padding:0.32rem 0.55rem; font-size:0.72rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-file-arrow-up"></i> Upload to NAS
+                        </button>
+                        ${it.web_url ? `<a href="${it.web_url}" target="_blank" rel="noopener" title="Open source catalog page" style="text-decoration:none; background:rgba(30,41,59,0.85); border:1px solid rgba(148,163,184,0.35); color:#cbd5e1; border-radius:7px; padding:0.32rem 0.5rem; font-size:0.72rem; font-weight:600;">Source ↗</a>` : ''}
+                    </div>
+                `;
+            }
+            const importBtnHtml = it.can_direct_import
+                ? `<button type="button" onclick="window.importOpenAccessBook('${escId}', this)"
+                    style="flex:1; background:linear-gradient(135deg, rgba(16,185,129,0.35), rgba(14,165,233,0.32)); border:1px solid rgba(52,211,153,0.75); color:#ecfdf5; border-radius:7px; padding:0.32rem 0.6rem; font-size:0.74rem; font-weight:700; cursor:pointer;">
+                    <i class="fa-solid fa-cloud-arrow-down"></i> Import ${fmtBadge} to NAS
+                   </button>`
+                : '';
+            return `
+                <div style="display:flex; gap:0.4rem; align-items:center;">
+                    ${importBtnHtml}
+                    ${it.web_url ? `<a href="${it.web_url}" target="_blank" rel="noopener" title="Open source catalog page" style="text-decoration:none; background:rgba(30,41,59,0.85); border:1px solid rgba(148,163,184,0.35); color:#cbd5e1; border-radius:7px; padding:0.32rem 0.55rem; font-size:0.73rem; font-weight:600;">Source ↗</a>` : ''}
+                </div>
+            `;
+        };
+
+        window.triggerOpenAccessUpload = function (oaId, btnEl) {
+            const item = _oaResultsById[oaId];
+            if (!item) return;
+            const picker = document.createElement('input');
+            picker.type = 'file';
+            picker.accept = '.epub,.pdf,application/epub+zip,application/pdf';
+            picker.onchange = async () => {
+                const file = picker.files && picker.files[0];
+                if (!file) return;
+                const destFolder = (document.getElementById('oa-dest-folder') || {}).value || 'OpenAccess';
+                const origHtml = btnEl ? btnEl.innerHTML : '';
+                if (btnEl) {
+                    btnEl.disabled = true;
+                    btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Uploading…';
+                }
+                try {
+                    const fd = new FormData();
+                    fd.append('file', file);
+                    fd.append('metadata', JSON.stringify({ ...item, dest_folder: destFolder, auto_enrich: true }));
+                    const r = await fetch(`${BASE_PREFIX}/api/open-access/`, {
+                        method: 'POST',
+                        body: fd,
+                    });
+                    const d = await r.json();
+                    if (!r.ok || !d.ok) {
+                        alert((d && d.error) || 'Upload import failed.');
+                        if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = origHtml; }
+                        return;
+                    }
+                    const wrapId = 'oa-actions-' + String(item.id || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+                    const wrapEl = document.getElementById(wrapId);
+                    const openHref = `${BASE_PREFIX}/?q=${encodeURIComponent(d.title || item.title || '')}`;
+                    const doneHtml = `<a href="${openHref}" style="display:block; text-align:center; text-decoration:none; background:rgba(16,185,129,0.28); border:1px solid rgba(52,211,153,0.85); color:#6ee7b7; border-radius:7px; padding:0.36rem 0.6rem; font-size:0.74rem; font-weight:800;">✓ Saved to NAS &bull; View in Catalog ↗</a>`;
+                    if (wrapEl) wrapEl.innerHTML = doneHtml;
+                    else if (btnEl) btnEl.outerHTML = doneHtml;
+                    if (window.showToast && d.message) window.showToast(d.message, 'success', 4500);
+                } catch (err) {
+                    alert('Upload error: ' + err);
+                    if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = origHtml; }
+                }
+            };
+            picker.click();
+        };
+
+        window.importOpenAccessBook = async function (oaId, btnEl) {
+            const item = _oaResultsById[oaId];
+            if (!item) return;
+            const destFolder = (document.getElementById('oa-dest-folder') || {}).value || 'OpenAccess';
+            const origHtml = btnEl ? btnEl.innerHTML : '';
+            if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Downloading to NAS…';
+            }
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/open-access/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...item, dest_folder: destFolder, auto_enrich: true }),
+                });
+                const d = await r.json();
+                if (!r.ok || !d.ok) {
+                    if (d && d.requires_browser_download) {
+                        item.requires_browser_download = true;
+                        item.can_direct_import = false;
+                        item.browser_download_note = d.error;
+                        const wrapId = 'oa-actions-' + String(item.id || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+                        const wrapEl = document.getElementById(wrapId);
+                        if (wrapEl) {
+                            const escId = String(item.id || '').replace(/'/g, "\\'");
+                            const fmtBadge = String(item.file_format || 'EPUB').toUpperCase();
+                            const browserDlHref = String(item.download_url || item.web_url || '');
+                            wrapEl.innerHTML = window._buildOpenAccessActionRow(item, escId, fmtBadge, browserDlHref);
+                        }
+                        if (window.showToast) window.showToast(d.error, 'info', 6000);
+                        else alert(d.error);
+                        return;
+                    }
+                    alert((d && d.error) || 'Open-access import failed.');
+                    if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = origHtml; }
+                    return;
+                }
+                if (btnEl) {
+                    const openHref = `${BASE_PREFIX}/?q=${encodeURIComponent(d.title || item.title || '')}`;
+                    btnEl.outerHTML = `<a href="${openHref}" style="flex:1; text-align:center; text-decoration:none; background:rgba(16,185,129,0.28); border:1px solid rgba(52,211,153,0.85); color:#6ee7b7; border-radius:7px; padding:0.32rem 0.6rem; font-size:0.74rem; font-weight:800;">✓ Saved to NAS &bull; View in Catalog ↗</a>`;
+                }
+                if (window.showToast && d.message) window.showToast(d.message, 'success', 4500);
+            } catch (err) {
+                alert('Import error: ' + err);
+                if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = origHtml; }
+            }
+        };
+    })();
+</script>
+
+<!-- Web Video Course Player Modal (Two-Way Sync with MyLibrary Video Android App) -->
+<div id="video-player-modal"
+    onclick="if(event.target===this && window.closeVideoPlayer) window.closeVideoPlayer();"
+    style="display:none; position:fixed; inset:0; z-index:10080; background:rgba(2,6,23,0.86); backdrop-filter:blur(6px); align-items:center; justify-content:center; padding:1rem;">
+    <div style="width:min(1280px, 97vw); max-height:93vh; background:linear-gradient(160deg, #0f172a 0%, #020617 100%); border:1px solid rgba(56,189,248,0.42); border-radius:14px; box-shadow:0 24px 64px rgba(0,0,0,0.75); display:flex; flex-direction:column; overflow:hidden; color:#f8fafc;">
+        <!-- Header -->
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; padding:0.7rem 1rem; background:rgba(15,23,42,0.92); border-bottom:1px solid rgba(148,163,184,0.2); flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; gap:0.65rem; min-width:0; flex:1;">
+                <span style="background:rgba(14,165,233,0.22); border:1px solid rgba(56,189,248,0.55); color:#7dd3fc; border-radius:8px; padding:0.32rem 0.55rem; font-size:0.78rem; font-weight:800;">
+                    <i class="fa-solid fa-film"></i> VIDEO COURSE
+                </span>
+                <div style="min-width:0;">
+                    <div id="vp-course-title" style="font-size:0.98rem; font-weight:800; color:#f8fafc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Loading Video Course…</div>
+                    <div id="vp-lesson-subtitle" style="font-size:0.76rem; color:#7dd3fc; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Reading sections, lessons &amp; synced bookmarks…</div>
+                </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                <span id="vp-course-progress-pill" style="font-size:0.74rem; font-weight:700; padding:0.22rem 0.6rem; border-radius:999px; background:rgba(16,185,129,0.18); border:1px solid rgba(52,211,153,0.5); color:#6ee7b7;">0% Complete</span>
+                <button type="button" onclick="window.closeVideoPlayer();"
+                    style="background:rgba(239,68,68,0.18); border:1px solid rgba(248,113,113,0.5); color:#fca5a5; border-radius:8px; padding:0.32rem 0.7rem; font-size:0.8rem; font-weight:700; cursor:pointer;">
+                    <i class="fa-solid fa-xmark"></i> Close
+                </button>
+            </div>
+        </div>
+
+        <!-- Body: Left Video + Controls / Right Lessons & Bookmarks -->
+        <div style="display:grid; grid-template-columns:minmax(0, 1.85fr) minmax(300px, 1fr); gap:0; flex:1; min-height:0; overflow:hidden;">
+            <!-- Left Column -->
+            <div style="display:flex; flex-direction:column; gap:0.65rem; padding:0.85rem 1rem; overflow-y:auto; border-right:1px solid rgba(148,163,184,0.18);">
+                <div style="position:relative; width:100%; aspect-ratio:16/9; background:#000; border-radius:10px; overflow:hidden; border:1px solid rgba(148,163,184,0.25);">
+                    <video id="vp-video-el" controls preload="metadata" style="width:100%; height:100%; background:#000; display:block;"></video>
+                </div>
+
+                <!-- Transport & Speed Row -->
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; background:rgba(15,23,42,0.75); border:1px solid rgba(148,163,184,0.2); border-radius:10px; padding:0.5rem 0.7rem;">
+                    <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.4rem;">
+                        <button type="button" onclick="window.vpPrevLesson();" title="Previous Lesson"
+                            style="background:rgba(30,41,59,0.9); border:1px solid rgba(148,163,184,0.35); color:#e2e8f0; border-radius:7px; padding:0.32rem 0.6rem; font-size:0.76rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-backward-step"></i> Prev
+                        </button>
+                        <button type="button" onclick="window.vpSeekRelative(-15);" title="Rewind 15 seconds"
+                            style="background:rgba(30,41,59,0.9); border:1px solid rgba(148,163,184,0.35); color:#e2e8f0; border-radius:7px; padding:0.32rem 0.55rem; font-size:0.76rem; font-weight:700; cursor:pointer;">
+                            -15s
+                        </button>
+                        <button type="button" onclick="window.vpSeekRelative(15);" title="Forward 15 seconds"
+                            style="background:rgba(30,41,59,0.9); border:1px solid rgba(148,163,184,0.35); color:#e2e8f0; border-radius:7px; padding:0.32rem 0.55rem; font-size:0.76rem; font-weight:700; cursor:pointer;">
+                            +15s
+                        </button>
+                        <button type="button" onclick="window.vpNextLesson();" title="Next Lesson"
+                            style="background:rgba(30,41,59,0.9); border:1px solid rgba(148,163,184,0.35); color:#e2e8f0; border-radius:7px; padding:0.32rem 0.6rem; font-size:0.76rem; font-weight:700; cursor:pointer;">
+                            Next <i class="fa-solid fa-forward-step"></i>
+                        </button>
+                    </div>
+                    <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.45rem;">
+                        <label style="font-size:0.74rem; color:#94a3b8; display:inline-flex; align-items:center; gap:0.3rem;">
+                            Speed:
+                            <select id="vp-speed-select" onchange="window.vpSetPlaybackRate(this.value);"
+                                style="background:#0f172a; border:1px solid rgba(56,189,248,0.45); color:#e0f2fe; border-radius:6px; padding:0.2rem 0.45rem; font-size:0.75rem; font-weight:700;">
+                                <option value="0.75">0.75x</option>
+                                <option value="1">1.0x</option>
+                                <option value="1.25">1.25x</option>
+                                <option value="1.5">1.5x</option>
+                                <option value="1.75">1.75x</option>
+                                <option value="2">2.0x</option>
+                                <option value="2.5">2.5x</option>
+                            </select>
+                        </label>
+                        <button type="button" id="vp-btn-toggle-complete" onclick="window.vpToggleCurrentLessonCompleted();"
+                            style="background:rgba(16,185,129,0.18); border:1px solid rgba(52,211,153,0.55); color:#6ee7b7; border-radius:7px; padding:0.32rem 0.65rem; font-size:0.75rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-regular fa-circle-check"></i> <span>Mark Completed</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Add Named Timestamp Bookmark + Note -->
+                <div style="background:rgba(15,23,42,0.68); border:1px solid rgba(56,189,248,0.28); border-radius:10px; padding:0.6rem 0.75rem; display:flex; flex-direction:column; gap:0.45rem;">
+                    <div style="display:flex; flex-wrap:wrap; gap:0.45rem; align-items:center;">
+                        <input type="text" id="vp-bm-label-input" placeholder="Bookmark title (e.g. Key architecture diagram, CLI flag…)"
+                            style="flex:1; min-width:180px; background:#020617; border:1px solid rgba(148,163,184,0.35); color:#f8fafc; border-radius:7px; padding:0.38rem 0.6rem; font-size:0.78rem;">
+                        <button type="button" onclick="window.vpAddBookmarkPin();"
+                            style="background:linear-gradient(135deg, rgba(14,165,233,0.35), rgba(99,102,241,0.32)); border:1px solid rgba(56,189,248,0.75); color:#e0f2fe; border-radius:7px; padding:0.38rem 0.75rem; font-size:0.77rem; font-weight:700; cursor:pointer; white-space:nowrap;">
+                            <i class="fa-solid fa-bookmark"></i> + Bookmark Timestamp
+                        </button>
+                    </div>
+                    <input type="text" id="vp-bm-note-input" placeholder="Optional note / code snippet / takeaway synced with MyLibrary Video app…"
+                        style="width:100%; background:#020617; border:1px solid rgba(148,163,184,0.25); color:#cbd5e1; border-radius:7px; padding:0.34rem 0.6rem; font-size:0.75rem;">
+                </div>
+
+                <!-- Lesson Summary & Companion PDFs -->
+                <div id="vp-lesson-summary-box" style="display:none; font-size:0.77rem; color:#cbd5e1; background:rgba(30,41,59,0.45); border:1px solid rgba(148,163,184,0.2); border-radius:9px; padding:0.55rem 0.75rem; line-height:1.45; white-space:pre-line;"></div>
+                <div id="vp-companion-pdfs-wrap" style="display:flex; flex-wrap:wrap; gap:0.4rem;"></div>
+            </div>
+
+            <!-- Right Column: Tabs for Lessons Playlist & Bookmarks/Notes -->
+            <div style="display:flex; flex-direction:column; min-height:0; background:rgba(15,23,42,0.55);">
+                <div style="display:flex; border-bottom:1px solid rgba(148,163,184,0.2);">
+                    <button type="button" id="vp-tab-btn-lessons" onclick="window.vpSwitchSideTab('lessons');"
+                        style="flex:1; padding:0.58rem 0.5rem; background:rgba(14,165,233,0.18); border:none; border-bottom:2px solid #38bdf8; color:#e0f2fe; font-size:0.78rem; font-weight:800; cursor:pointer;">
+                        <i class="fa-solid fa-list-check"></i> Lessons (<span id="vp-cnt-lessons">0</span>)
+                    </button>
+                    <button type="button" id="vp-tab-btn-bookmarks" onclick="window.vpSwitchSideTab('bookmarks');"
+                        style="flex:1; padding:0.58rem 0.5rem; background:transparent; border:none; border-bottom:2px solid transparent; color:#94a3b8; font-size:0.78rem; font-weight:800; cursor:pointer;">
+                        <i class="fa-solid fa-bookmark"></i> Bookmarks (<span id="vp-cnt-bookmarks">0</span>)
+                    </button>
+                </div>
+                <div id="vp-lessons-list" style="flex:1; overflow-y:auto; padding:0.55rem; display:flex; flex-direction:column; gap:0.35rem;"></div>
+                <div id="vp-bookmarks-list" style="flex:1; overflow-y:auto; padding:0.55rem; display:none; flex-direction:column; gap:0.45rem;"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    (function () {
+        const BASE_PREFIX = '/mylibrary';
+        const vpState = {
+            itemId: '',
+            title: '',
+            authors: '',
+            filePath: '',
+            lessons: [],
+            companionPdfs: [],
+            lessonIndex: 0,
+            playbackRate: 1.0,
+            completedLessons: new Set(),
+            bookmarks: [],
+            progressPct: 0,
+            lastSaveTs: 0,
+            sideTab: 'lessons',
+        };
+
+        function vpFmtHms(sec) {
+            const s = Math.max(0, Math.round(Number(sec || 0)));
+            const h = Math.floor(s / 3600);
+            const m = Math.floor((s % 3600) / 60);
+            const r = s % 60;
+            return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+        }
+
+        function vpEsc(str) {
+            return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
+        function getVpVideo() {
+            return document.getElementById('vp-video-el');
+        }
+
+        function updateVpCardButtonBadge() {
+            if (!vpState.itemId) return;
+            const vid = getVpVideo();
+            const posFmt = vpFmtHms(vid ? vid.currentTime : 0);
+            document.querySelectorAll(`.btn-watch-video-card[data-item-id="${vpState.itemId}"] span`).forEach((sp) => {
+                if (vpState.progressPct > 0) {
+                    sp.textContent = `Resume L${vpState.lessonIndex + 1} • ${posFmt} (${Math.round(vpState.progressPct)}%)`;
+                }
+            });
+        }
+
+        function applyVpBookmarkState(bm) {
+            if (!bm) return;
+            vpState.completedLessons = new Set((bm.completed_lessons || []).map(Number));
+            vpState.bookmarks = Array.isArray(bm.bookmarks) ? bm.bookmarks : [];
+            vpState.progressPct = Number(bm.progress_pct || 0);
+            const pill = document.getElementById('vp-course-progress-pill');
+            if (pill) {
+                pill.textContent = `${vpState.completedLessons.size}/${vpState.lessons.length || 1} Lessons • ${Math.round(vpState.progressPct)}%`;
+            }
+            const cntBm = document.getElementById('vp-cnt-bookmarks');
+            if (cntBm) cntBm.textContent = String(vpState.bookmarks.length);
+            updateVpCompleteBtnUI();
+            renderVpLessonsList();
+            renderVpBookmarksList();
+            updateVpCardButtonBadge();
+        }
+
+        function updateVpCompleteBtnUI() {
+            const btn = document.getElementById('vp-btn-toggle-complete');
+            if (!btn) return;
+            const done = vpState.completedLessons.has(vpState.lessonIndex);
+            btn.innerHTML = done
+                ? '<i class="fa-solid fa-circle-check"></i> <span>Completed ✓</span>'
+                : '<i class="fa-regular fa-circle-check"></i> <span>Mark Completed</span>';
+            btn.style.background = done ? 'rgba(16,185,129,0.32)' : 'rgba(148,163,184,0.16)';
+            btn.style.borderColor = done ? 'rgba(52,211,153,0.75)' : 'rgba(148,163,184,0.38)';
+            btn.style.color = done ? '#a7f3d0' : '#cbd5e1';
+        }
+
+        async function saveVpPositionToServer(extraPayload) {
+            if (!vpState.itemId) return;
+            const vid = getVpVideo();
+            const curLesson = vpState.lessons[vpState.lessonIndex] || {};
+            const dur = Number((vid && vid.duration && isFinite(vid.duration) ? vid.duration : curLesson.duration_sec) || 0);
+            const pos = Number((vid ? vid.currentTime : 0) || 0);
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/video/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: (extraPayload && extraPayload.action) || 'save_position',
+                        item_id: vpState.itemId,
+                        title: vpState.title,
+                        file_path: vpState.filePath,
+                        lesson_index: vpState.lessonIndex,
+                        lesson_title: curLesson.title || `Lesson ${vpState.lessonIndex + 1}`,
+                        section_title: curLesson.section_title || '',
+                        position_sec: pos,
+                        lesson_duration_sec: dur,
+                        lessons_count: vpState.lessons.length || 1,
+                        playback_rate: vpState.playbackRate,
+                        ...(extraPayload || {}),
+                    }),
+                });
+                const d = await r.json();
+                if (d && d.ok && d.bookmark_state) {
+                    applyVpBookmarkState(d.bookmark_state);
+                }
+            } catch (_) {}
+        }
+
+        function renderVpLessonsList() {
+            const box = document.getElementById('vp-lessons-list');
+            const cnt = document.getElementById('vp-cnt-lessons');
+            if (cnt) cnt.textContent = String(vpState.lessons.length);
+            if (!box) return;
+            let lastSec = '';
+            const html = [];
+            vpState.lessons.forEach((l, idx) => {
+                const sec = l.section_title || 'Lessons';
+                if (sec !== lastSec) {
+                    lastSec = sec;
+                    html.push(`<div style="font-size:0.71rem; font-weight:800; color:#7dd3fc; text-transform:uppercase; letter-spacing:0.03em; padding:0.42rem 0.35rem 0.15rem 0.35rem; border-top:${idx > 0 ? '1px solid rgba(148,163,184,0.16)' : 'none'}; margin-top:${idx > 0 ? '0.25rem' : '0'};">${vpEsc(sec)}</div>`);
+                }
+                const active = idx === vpState.lessonIndex;
+                const done = vpState.completedLessons.has(idx);
+                const durBadge = l.formatted_duration ? `<span style="font-size:0.68rem; color:#94a3b8; flex-shrink:0;">${vpEsc(l.formatted_duration)}</span>` : '';
+                html.push(`
+                    <div style="display:flex; align-items:center; gap:0.45rem; padding:0.42rem 0.5rem; border-radius:8px; cursor:pointer; background:${active ? 'rgba(14,165,233,0.22)' : 'rgba(30,41,59,0.45)'}; border:1px solid ${active ? 'rgba(56,189,248,0.65)' : 'rgba(148,163,184,0.14)'};"
+                         onclick="window.vpLoadLesson(${idx}, 0, true);">
+                        <button type="button" onclick="event.stopPropagation(); window.vpToggleLessonCompletedAt(${idx});"
+                            title="${done ? 'Completed — click to unmark' : 'Mark lesson completed'}"
+                            style="background:none; border:none; padding:0; cursor:pointer; color:${done ? '#4ade80' : '#64748b'}; font-size:0.9rem; flex-shrink:0;">
+                            <i class="${done ? 'fa-solid fa-circle-check' : 'fa-regular fa-circle'}"></i>
+                        </button>
+                        <div style="flex:1; min-width:0;">
+                            <div style="font-size:0.77rem; font-weight:${active ? '800' : '600'}; color:${active ? '#f8fafc' : (done ? '#cbd5e1' : '#e2e8f0')}; line-height:1.28;">${vpEsc(l.title)}</div>
+                        </div>
+                        ${durBadge}
+                    </div>
+                `);
+            });
+            box.innerHTML = html.join('');
+        }
+
+        function renderVpBookmarksList() {
+            const box = document.getElementById('vp-bookmarks-list');
+            if (!box) return;
+            if (!vpState.bookmarks.length) {
+                box.innerHTML = `<div style="padding:1.2rem 0.6rem; text-align:center; font-size:0.77rem; color:#94a3b8;">No timestamp bookmarks saved yet.<br>Use <strong>+ Bookmark Timestamp</strong> to pin moments &amp; notes synced with the MyLibrary Video app.</div>`;
+                return;
+            }
+            box.innerHTML = vpState.bookmarks.map((b) => {
+                const lIdx = Number(b.lesson_index || 0);
+                const pos = Number(b.position_sec || 0);
+                const posFmt = b.formatted_position || vpFmtHms(pos);
+                const lTitle = b.lesson_title || `Lesson ${lIdx + 1}`;
+                const noteHtml = b.note ? `<div style="font-size:0.73rem; color:#cbd5e1; margin-top:0.25rem; white-space:pre-line;">${vpEsc(b.note)}</div>` : '';
+                return `
+                    <div style="background:rgba(30,41,59,0.65); border:1px solid rgba(56,189,248,0.28); border-radius:8px; padding:0.5rem 0.6rem; display:flex; flex-direction:column; gap:0.22rem;">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.4rem;">
+                            <button type="button" onclick="window.vpLoadLesson(${lIdx}, ${pos}, true);"
+                                style="background:rgba(14,165,233,0.2); border:1px solid rgba(56,189,248,0.5); color:#7dd3fc; border-radius:6px; padding:0.15rem 0.45rem; font-size:0.71rem; font-weight:800; cursor:pointer;">
+                                ▶ L${lIdx + 1} &bull; ${vpEsc(posFmt)}
+                            </button>
+                            <button type="button" onclick="window.vpDeleteBookmarkPin('${vpEsc(b.id)}');"
+                                title="Delete bookmark"
+                                style="background:none; border:none; color:#f87171; cursor:pointer; font-size:0.76rem;">
+                                <i class="fa-solid fa-trash-can"></i>
+                            </button>
+                        </div>
+                        <div style="font-size:0.79rem; font-weight:700; color:#f8fafc; margin-top:0.1rem;">${vpEsc(b.label || 'Bookmarked Moment')}</div>
+                        <div style="font-size:0.69rem; color:#94a3b8;">${vpEsc(lTitle)}</div>
+                        ${noteHtml}
+                    </div>
+                `;
+            }).join('');
+        }
+
+        window.vpSwitchSideTab = function (tab) {
+            vpState.sideTab = tab;
+            const lBox = document.getElementById('vp-lessons-list');
+            const bBox = document.getElementById('vp-bookmarks-list');
+            const lBtn = document.getElementById('vp-tab-btn-lessons');
+            const bBtn = document.getElementById('vp-tab-btn-bookmarks');
+            const isLessons = tab === 'lessons';
+            if (lBox) lBox.style.display = isLessons ? 'flex' : 'none';
+            if (bBox) bBox.style.display = isLessons ? 'none' : 'flex';
+            if (lBtn) {
+                lBtn.style.background = isLessons ? 'rgba(14,165,233,0.18)' : 'transparent';
+                lBtn.style.borderBottomColor = isLessons ? '#38bdf8' : 'transparent';
+                lBtn.style.color = isLessons ? '#e0f2fe' : '#94a3b8';
+            }
+            if (bBtn) {
+                bBtn.style.background = !isLessons ? 'rgba(14,165,233,0.18)' : 'transparent';
+                bBtn.style.borderBottomColor = !isLessons ? '#38bdf8' : 'transparent';
+                bBtn.style.color = !isLessons ? '#e0f2fe' : '#94a3b8';
+            }
+        };
+
+        window.vpLoadLesson = function (idx, startSec, autoPlay) {
+            const vid = getVpVideo();
+            if (!vid || !vpState.lessons.length) return;
+            const safeIdx = Math.max(0, Math.min(Number(idx || 0), vpState.lessons.length - 1));
+            vpState.lessonIndex = safeIdx;
+            const lesson = vpState.lessons[safeIdx];
+            const subEl = document.getElementById('vp-lesson-subtitle');
+            if (subEl) {
+                subEl.textContent = `${lesson.section_title ? lesson.section_title + '  ›  ' : ''}${lesson.title} (${safeIdx + 1}/${vpState.lessons.length})`;
+            }
+            const sumBox = document.getElementById('vp-lesson-summary-box');
+            if (sumBox) {
+                if (lesson.summary) {
+                    sumBox.style.display = 'block';
+                    sumBox.textContent = lesson.summary;
+                } else {
+                    sumBox.style.display = 'none';
+                }
+            }
+            updateVpCompleteBtnUI();
+            renderVpLessonsList();
+
+            vid.src = lesson.stream_url;
+            const onMeta = () => {
+                vid.removeEventListener('loadedmetadata', onMeta);
+                vid.playbackRate = vpState.playbackRate;
+                if (vid.duration && isFinite(vid.duration) && vid.duration > 0) {
+                    lesson.duration_sec = vid.duration;
+                    lesson.formatted_duration = vpFmtHms(vid.duration);
+                    renderVpLessonsList();
+                }
+                if (startSec > 0 && startSec < (vid.duration || 999999)) {
+                    try { vid.currentTime = startSec; } catch (_) {}
+                }
+                if (autoPlay) {
+                    vid.play().catch(() => {});
+                }
+            };
+            vid.addEventListener('loadedmetadata', onMeta);
+            vid.load();
+        };
+
+        window.openVideoPlayer = async function (itemId) {
+            if (!itemId) return;
+            const modal = document.getElementById('video-player-modal');
+            if (modal) modal.style.display = 'flex';
+            const titleEl = document.getElementById('vp-course-title');
+            const subEl = document.getElementById('vp-lesson-subtitle');
+            if (titleEl) titleEl.textContent = 'Loading Video Course…';
+            if (subEl) subEl.textContent = 'Reading sections, lessons & synced bookmarks…';
+
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/video/?item_id=${encodeURIComponent(itemId)}`);
+                const d = await r.json();
+                if (!r.ok || !d.ok) {
+                    alert((d && d.error) || 'Failed to load video course.');
+                    if (modal) modal.style.display = 'none';
+                    return;
+                }
+                vpState.itemId = d.item_id;
+                vpState.title = d.title || 'Video Course';
+                vpState.authors = d.authors || '';
+                vpState.filePath = d.file_path || '';
+                vpState.lessons = Array.isArray(d.lessons) ? d.lessons : [];
+                vpState.companionPdfs = Array.isArray(d.companion_pdfs) ? d.companion_pdfs : [];
+
+                if (titleEl) {
+                    titleEl.textContent = `${vpState.title}${vpState.authors && vpState.authors !== 'Unknown Author' ? ' — ' + vpState.authors : ''}`;
+                }
+
+                const bm = d.bookmark_state || {};
+                vpState.lessonIndex = Math.max(0, Math.min(Number(bm.lesson_index || 0), Math.max(0, vpState.lessons.length - 1)));
+                vpState.playbackRate = Number(bm.playback_rate || 1.0);
+                const spdSel = document.getElementById('vp-speed-select');
+                if (spdSel) spdSel.value = String(vpState.playbackRate);
+
+                const pdfWrap = document.getElementById('vp-companion-pdfs-wrap');
+                if (pdfWrap) {
+                    pdfWrap.innerHTML = vpState.companionPdfs.map((p) =>
+                        `<a href="${p.pdf_url}" target="_blank" rel="noopener" style="text-decoration:none; background:rgba(56,189,248,0.16); border:1px solid rgba(56,189,248,0.45); color:#7dd3fc; border-radius:6px; padding:0.2rem 0.55rem; font-size:0.72rem; font-weight:700;"><i class="fa-solid fa-file-pdf"></i> ${vpEsc(p.file_name || 'Companion PDF')}</a>`
+                    ).join('');
+                }
+
+                applyVpBookmarkState(bm);
+                // Load at saved position paused so playback only starts when Play is clicked
+                window.vpLoadLesson(vpState.lessonIndex, Number(bm.position_sec || 0), false);
+            } catch (err) {
+                alert('Error opening video player: ' + err);
+            }
+        };
+
+        window.closeVideoPlayer = function () {
+            const vid = getVpVideo();
+            if (vid && !vid.paused) vid.pause();
+            saveVpPositionToServer();
+            const modal = document.getElementById('video-player-modal');
+            if (modal) modal.style.display = 'none';
+            if (vid) vid.removeAttribute('src');
+        };
+
+        window.vpPrevLesson = function () {
+            const vid = getVpVideo();
+            if (vid && vid.currentTime > 10) {
+                vid.currentTime = 0;
+                saveVpPositionToServer();
+                return;
+            }
+            if (vpState.lessonIndex > 0) {
+                saveVpPositionToServer();
+                window.vpLoadLesson(vpState.lessonIndex - 1, 0, true);
+            }
+        };
+
+        window.vpNextLesson = function () {
+            if (vpState.lessonIndex + 1 < vpState.lessons.length) {
+                saveVpPositionToServer();
+                window.vpLoadLesson(vpState.lessonIndex + 1, 0, true);
+            }
+        };
+
+        window.vpSeekRelative = function (deltaSec) {
+            const vid = getVpVideo();
+            if (!vid || !vpState.itemId) return;
+            const dur = Number(vid.duration || 999999);
+            vid.currentTime = Math.max(0, Math.min(dur, Number(vid.currentTime || 0) + Number(deltaSec)));
+            saveVpPositionToServer();
+        };
+
+        window.vpSetPlaybackRate = function (val) {
+            const r = Math.max(0.5, Math.min(3.0, Number(val || 1.0)));
+            vpState.playbackRate = r;
+            const vid = getVpVideo();
+            if (vid) vid.playbackRate = r;
+            saveVpPositionToServer();
+        };
+
+        window.vpToggleCurrentLessonCompleted = function () {
+            window.vpToggleLessonCompletedAt(vpState.lessonIndex);
+        };
+
+        window.vpToggleLessonCompletedAt = async function (idx) {
+            if (!vpState.itemId) return;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/video/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'toggle_lesson_completed',
+                        item_id: vpState.itemId,
+                        lesson_index: idx,
+                        lessons_count: vpState.lessons.length || 1,
+                        title: vpState.title,
+                        file_path: vpState.filePath,
+                    }),
+                });
+                const d = await r.json();
+                if (d && d.ok && d.bookmark_state) {
+                    applyVpBookmarkState(d.bookmark_state);
+                }
+            } catch (_) {}
+        };
+
+        window.vpAddBookmarkPin = async function () {
+            if (!vpState.itemId) return;
+            const lblInp = document.getElementById('vp-bm-label-input');
+            const noteInp = document.getElementById('vp-bm-note-input');
+            const label = (lblInp && lblInp.value.trim()) || 'Bookmarked Moment';
+            const note = (noteInp && noteInp.value.trim()) || '';
+            if (lblInp) lblInp.value = '';
+            if (noteInp) noteInp.value = '';
+            await saveVpPositionToServer({ action: 'add_bookmark', label, note });
+            window.vpSwitchSideTab('bookmarks');
+        };
+
+        window.vpDeleteBookmarkPin = async function (bmId) {
+            if (!vpState.itemId || !bmId) return;
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/video/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'delete_bookmark',
+                        item_id: vpState.itemId,
+                        bookmark_id: bmId,
+                    }),
+                });
+                const d = await r.json();
+                if (d && d.ok && d.bookmark_state) {
+                    applyVpBookmarkState(d.bookmark_state);
+                }
+            } catch (_) {}
+        };
+
+        window.syncNasVideosNow = async function (btnEl) {
+            const orig = btnEl ? btnEl.innerHTML : '';
+            if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Syncing /videos…</span>';
+            }
+            try {
+                const r = await fetch(`${BASE_PREFIX}/api/video/`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'sync_videos', force_refresh: true }),
+                });
+                const d = await r.json();
+                if (d && d.ok) {
+                    window.location.reload();
+                    return;
+                }
+                alert((d && d.error) || 'Failed to sync /videos.');
+            } catch (err) {
+                alert('Sync error: ' + err);
+            } finally {
+                if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = orig; }
+            }
+        };
+
+        // Wire periodic auto-save & lesson-complete advance on <video>
+        document.addEventListener('DOMContentLoaded', () => {
+            const vid = getVpVideo();
+            if (!vid) return;
+            vid.addEventListener('timeupdate', () => {
+                const now = Date.now();
+                if (now - vpState.lastSaveTs >= 10000 && !vid.paused) {
+                    vpState.lastSaveTs = now;
+                    saveVpPositionToServer();
+                }
+            });
+            vid.addEventListener('pause', () => {
+                if (vpState.itemId && vid.currentTime > 0) {
+                    saveVpPositionToServer();
+                }
+            });
+            vid.addEventListener('ended', async () => {
+                if (!vpState.itemId) return;
+                await saveVpPositionToServer({ mark_lesson_completed: true });
+                if (vpState.lessonIndex + 1 < vpState.lessons.length) {
+                    window.vpLoadLesson(vpState.lessonIndex + 1, 0, true);
+                }
+            });
+        });
     })();
 </script>
 {% endblock %}

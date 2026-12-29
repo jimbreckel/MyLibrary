@@ -12,8 +12,8 @@ android {
         applicationId = "com.mylibrary.audiobook"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "1.9.10"
+        versionCode = 27
+        versionName = "1.9.14"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

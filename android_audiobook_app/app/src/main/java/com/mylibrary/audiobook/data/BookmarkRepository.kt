@@ -66,6 +66,18 @@ class BookmarkRepository(
         return map
     }
 
+    /**
+     * Delete a book's cached bookmark JSON strictly on this phone without modifying WebDAV or the MyLibrary server.
+     */
+    suspend fun deleteLocalOnly(bookKey: String) = withContext(Dispatchers.IO) {
+        if (bookKey.isBlank()) return@withContext
+        pendingRemotePushJobs.remove(bookKey)?.cancel()
+        pendingRemotePushLabels.remove(bookKey)
+        saveMutex.withLock {
+            runCatching { fileForKey(bookKey).delete() }
+        }
+    }
+
     private fun saveLocal(state: BookmarkState) {
         val f = fileForKey(state.bookKey)
         val json = state.toJson().apply {

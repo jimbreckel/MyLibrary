@@ -10,7 +10,7 @@
     
     {% load static %}
     <!-- Custom glassmorphic styling -->
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=20261221c">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=20261227v">
     
     {% block extra_css %}{% endblock %}
 </head>
@@ -25,6 +25,7 @@
 
     {% if request.resolver_match.url_name != 'login' %}
         {% include 'catalog/_help_modal.html' %}
+        {% include 'catalog/_install_apps_modal.html' %}
     {% endif %}
 
     <!-- Global Toast Notification Region -->
@@ -63,6 +64,11 @@
 
             document.addEventListener('keydown', function (e) {
                 if (e.key === 'Escape') {
+                    const instModal = document.getElementById('install-apps-modal');
+                    if (instModal && (instModal.style.display === 'flex' || instModal.classList.contains('open'))) {
+                        if (typeof window.closeInstallAppsModal === 'function') window.closeInstallAppsModal();
+                        return;
+                    }
                     const helpModal = document.getElementById('app-help-modal');
                     if (helpModal && (helpModal.style.display === 'flex' || helpModal.classList.contains('open'))) {
                         if (typeof window.closeAppHelpModal === 'function') window.closeAppHelpModal();

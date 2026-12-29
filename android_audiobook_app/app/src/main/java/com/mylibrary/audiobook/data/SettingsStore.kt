@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class AppSettings(
     val myLibraryLanUrl: String = "http://192.168.1.43:8080/mylibrary",
@@ -39,7 +41,19 @@ data class AppSettings(
     val featureOfflineChapterBadges: Boolean = true,
     val featureCarBedsideMode: Boolean = true,
     val featureSceneIllustrations: Boolean = true,
-)
+    val hiddenBooks: List<HiddenPhoneBook> = emptyList(),
+) {
+    fun isBookHidden(book: Audiobook): Boolean =
+        isBookHidden(id = book.id, webdavKey = book.webdavKey)
+
+    fun isBookHidden(id: String, webdavKey: String = ""): Boolean {
+        if (hiddenBooks.isEmpty()) return false
+        return hiddenBooks.any { h ->
+            (id.isNotBlank() && h.id == id) ||
+                (webdavKey.isNotBlank() && h.webdavKey == webdavKey)
+        }
+    }
+}
 
 class SettingsStore(context: Context) {
     private val prefs: SharedPreferences =
@@ -59,6 +73,29 @@ class SettingsStore(context: Context) {
             setOf("publishers")
         }
         val tagSort = prefs.getString("tag_shelf_sort_mode", "count") ?: "count"
+        val hiddenList = buildList {
+            val rawHidden = prefs.getString("hidden_books_json", "") ?: ""
+            if (rawHidden.isNotBlank()) {
+                runCatching {
+                    val arr = JSONArray(rawHidden)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val hid = o.optString("id", "")
+                        val hkey = o.optString("webdav_key", "")
+                        if (hid.isNotBlank() || hkey.isNotBlank()) {
+                            add(
+                                HiddenPhoneBook(
+                                    id = hid,
+                                    webdavKey = hkey,
+                                    title = o.optString("title", hid.ifBlank { hkey }),
+                                    authors = o.optString("authors", ""),
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
         return AppSettings(
             myLibraryLanUrl = prefs.getString("mylibrary_lan_url", "http://192.168.1.43:8080/mylibrary")
                 ?.trimEnd('/') ?: "http://192.168.1.43:8080/mylibrary",
@@ -96,11 +133,24 @@ class SettingsStore(context: Context) {
             featureOfflineChapterBadges = prefs.getBoolean("feature_offline_chapter_badges", true),
             featureCarBedsideMode = prefs.getBoolean("feature_car_bedside_mode", true),
             featureSceneIllustrations = prefs.getBoolean("feature_scene_illustrations", true),
+            hiddenBooks = hiddenList,
         )
     }
 
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
+        val hiddenJson = JSONArray().apply {
+            next.hiddenBooks.forEach { hb ->
+                put(
+                    JSONObject().apply {
+                        put("id", hb.id)
+                        put("webdav_key", hb.webdavKey)
+                        put("title", hb.title)
+                        put("authors", hb.authors)
+                    }
+                )
+            }
+        }.toString()
         prefs.edit()
             .putString("mylibrary_lan_url", next.myLibraryLanUrl.trim().trimEnd('/'))
             .putString("mylibrary_ext_url", next.myLibraryExternalUrl.trim().trimEnd('/'))
@@ -134,6 +184,7 @@ class SettingsStore(context: Context) {
             .putBoolean("feature_offline_chapter_badges", next.featureOfflineChapterBadges)
             .putBoolean("feature_car_bedside_mode", next.featureCarBedsideMode)
             .putBoolean("feature_scene_illustrations", next.featureSceneIllustrations)
+            .putString("hidden_books_json", hiddenJson)
             .apply()
         _settings.value = load()
     }
@@ -163,5 +214,39 @@ class SettingsStore(context: Context) {
 
     fun removeLocalFolderUri(uri: String) {
         update { s -> s.copy(localFolderUris = s.localFolderUris.filterNot { it == uri }) }
+    }
+
+    fun hideBookOnPhone(book: Audiobook) {
+        update { s ->
+            val filtered = s.hiddenBooks.filterNot {
+                (book.id.isNotBlank() && it.id == book.id) ||
+                    (book.webdavKey.isNotBlank() && it.webdavKey == book.webdavKey)
+            }
+            s.copy(
+                hiddenBooks = listOf(
+                    HiddenPhoneBook(
+                        id = book.id,
+                        webdavKey = book.webdavKey,
+                        title = book.title,
+                        authors = book.authors,
+                    )
+                ) + filtered
+            )
+        }
+    }
+
+    fun restoreHiddenBook(entry: HiddenPhoneBook) {
+        update { s ->
+            s.copy(
+                hiddenBooks = s.hiddenBooks.filterNot {
+                    (entry.id.isNotBlank() && it.id == entry.id) ||
+                        (entry.webdavKey.isNotBlank() && it.webdavKey == entry.webdavKey)
+                }
+            )
+        }
+    }
+
+    fun restoreAllHiddenBooks() {
+        update { s -> s.copy(hiddenBooks = emptyList()) }
     }
 }

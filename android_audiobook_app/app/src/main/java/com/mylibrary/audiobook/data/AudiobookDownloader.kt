@@ -324,8 +324,9 @@ class AudiobookDownloader(
     suspend fun syncSceneIllustrationsForDownload(
         bookId: String,
         remoteScenes: List<SceneIllustration>,
+        allowEmptyClear: Boolean = false,
     ): List<SceneIllustration> = withContext(Dispatchers.IO) {
-        if (remoteScenes.isEmpty() || !isDownloaded(bookId)) return@withContext remoteScenes
+        if ((remoteScenes.isEmpty() && !allowEmptyClear) || !isDownloaded(bookId)) return@withContext remoteScenes
         val dir = bookDir(bookId)
         val manifestFile = File(dir, "manifest.json")
         if (!manifestFile.exists()) return@withContext remoteScenes
@@ -355,8 +356,12 @@ class AudiobookDownloader(
         existingArray: JSONArray?,
     ): Pair<JSONArray, List<SceneIllustration>> {
         val scenesJson = JSONArray()
-        if (scenes.isEmpty()) return scenesJson to emptyList()
-        val scenesDir = File(dir, "scenes").apply { mkdirs() }
+        val scenesDir = File(dir, "scenes")
+        if (scenes.isEmpty()) {
+            if (scenesDir.exists()) scenesDir.deleteRecursively()
+            return scenesJson to emptyList()
+        }
+        scenesDir.mkdirs()
 
         val prevRemoteById = mutableMapOf<String, String>()
         if (existingArray != null) {
@@ -368,18 +373,21 @@ class AudiobookDownloader(
             }
         }
 
+        val keepFileNames = mutableSetOf<String>()
         val resolvedList = mutableListOf<SceneIllustration>()
         scenes.forEachIndexed { idx, sc ->
             val safeId = sc.id.ifBlank { String.format("scene_%02d", idx + 1) }
                 .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
-            val relPath = "scenes/$safeId.jpg"
+            val verTag = sc.imageUrl.substringAfter("v=", "").takeWhile { it.isDigit() }
+            val fileName = if (verTag.isNotBlank()) "${safeId}_v${verTag}.jpg" else "$safeId.jpg"
+            val relPath = "scenes/$fileName"
             val dest = File(dir, relPath)
             val alreadyFresh = dest.exists() && dest.length() > 0L &&
                 (sc.imageUrl.startsWith("file:") || prevRemoteById[sc.id] == sc.imageUrl)
 
             if (!alreadyFresh && (sc.imageUrl.startsWith("http://") || sc.imageUrl.startsWith("https://"))) {
                 runCatching {
-                    val tmp = File(scenesDir, "$safeId.jpg.part")
+                    val tmp = File(scenesDir, "$fileName.part")
                     downloadFile(sc.imageUrl, tmp) {}
                     if (tmp.exists() && tmp.length() > 0L) {
                         if (dest.exists()) dest.delete()
@@ -390,6 +398,9 @@ class AudiobookDownloader(
                 }
             }
 
+            if (dest.exists() && dest.length() > 0L) {
+                keepFileNames.add(dest.name)
+            }
             val finalUrl = if (dest.exists() && dest.length() > 0L) {
                 Uri.fromFile(dest).toString()
             } else {
@@ -413,6 +424,14 @@ class AudiobookDownloader(
                 put("remote_url", remoteRef)
             })
             resolvedList.add(sc.copy(imageUrl = finalUrl))
+        }
+        // Clean up any superseded old version files or deleted scenes
+        if (keepFileNames.isNotEmpty()) {
+            scenesDir.listFiles()?.forEach { f ->
+                if (f.isFile && !f.name.endsWith(".part") && f.name !in keepFileNames) {
+                    runCatching { f.delete() }
+                }
+            }
         }
         return scenesJson to resolvedList
     }

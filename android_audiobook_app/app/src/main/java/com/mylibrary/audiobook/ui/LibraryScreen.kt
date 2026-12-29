@@ -60,6 +60,7 @@ fun LibraryScreen(
     onRefresh: () -> Unit,
     onSyncWebDav: () -> Unit,
     onPlayBook: (Audiobook) -> Unit,
+    onOpenBook: (Audiobook) -> Unit = onPlayBook,
     onDownloadBook: (Audiobook) -> Unit,
     onCancelDownload: (String) -> Unit,
     onToggleInteresting: (Audiobook) -> Unit,
@@ -67,10 +68,13 @@ fun LibraryScreen(
     onRemoveTag: (Audiobook, String) -> Unit,
     onToggleFinished: (Audiobook) -> Unit,
     onResetProgress: (Audiobook) -> Unit,
+    onDeleteDownloadOnly: (Audiobook) -> Unit = {},
+    onRemoveFromPhone: (Audiobook) -> Unit = {},
     onOpenBookSync: (Audiobook) -> Unit = {},
     showMoonSync: Boolean = true,
 ) {
     var detailBookId by remember { mutableStateOf<String?>(null) }
+    var confirmRemoveBook by remember { mutableStateOf<Audiobook?>(null) }
     var showSearchHelp by remember { mutableStateOf(false) }
 
     val activeDetailBook = remember(books, detailBookId) {
@@ -349,16 +353,32 @@ fun LibraryScreen(
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(MyLibColors.BgCard)
                                     .border(1.dp, MyLibColors.PurpleLight.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                                    .clickable { onPlayBook(book) }
+                                    .clickable { onOpenBook(book) }
                                     .padding(8.dp),
                             ) {
-                                AudiobookCover(
-                                    coverUrl = book.coverUrl,
-                                    title = book.title,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(106.dp),
-                                )
+                                Box(modifier = Modifier.fillMaxWidth().height(106.dp)) {
+                                    AudiobookCover(
+                                        coverUrl = book.coverUrl,
+                                        title = book.title,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    IconButton(
+                                        onClick = { onPlayBook(book) },
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(4.dp)
+                                            .size(28.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color.Black.copy(alpha = 0.65f)),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "Play ${book.title}",
+                                            tint = MyLibColors.Emerald,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
                                 Spacer(Modifier.height(6.dp))
                                 Text(book.title, color = MyLibColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
@@ -386,6 +406,7 @@ fun LibraryScreen(
                     isOpening = openingBookId == book.id,
                     showAddedDate = (sortMode == "added" || newAdditionsDays > 0),
                     downloadProgress = activeDownloads[book.id],
+                    onOpen = { onOpenBook(book) },
                     onPlay = { onPlayBook(book) },
                     onOpenDetails = { detailBookId = book.id },
                     onDownload = { onDownloadBook(book) },
@@ -394,6 +415,8 @@ fun LibraryScreen(
                     onTagClick = { tag -> onSelectTagShelf(tag) },
                     onToggleFinished = { onToggleFinished(book) },
                     onResetProgress = { onResetProgress(book) },
+                    onDeleteDownloadOnly = { onDeleteDownloadOnly(book) },
+                    onRemoveFromPhone = { confirmRemoveBook = book },
                     onOpenBookSync = { onOpenBookSync(book) },
                     showMoonSync = showMoonSync,
                 )
@@ -441,6 +464,18 @@ fun LibraryScreen(
             onAddTag = { tag -> onAddTag(activeDetailBook, tag) },
             onRemoveTag = { tag -> onRemoveTag(activeDetailBook, tag) },
             onOpenBookmarkSync = if (showMoonSync) ({ onOpenBookSync(activeDetailBook) }) else null,
+            onDeleteDownloadOnly = if (activeDetailBook.isDownloaded) ({ onDeleteDownloadOnly(activeDetailBook) }) else null,
+            onRemoveFromPhone = { confirmRemoveBook = activeDetailBook },
+        )
+    }
+
+    val pendingRemove = confirmRemoveBook
+    if (pendingRemove != null) {
+        ConfirmRemoveFromPhoneDialog(
+            book = pendingRemove,
+            onDismiss = { confirmRemoveBook = null },
+            onConfirmRemoveEntirely = { onRemoveFromPhone(pendingRemove) },
+            onDeleteDownloadOnly = if (pendingRemove.isDownloaded) ({ onDeleteDownloadOnly(pendingRemove) }) else null,
         )
     }
 }
@@ -451,6 +486,7 @@ private fun LibraryBookRow(
     isOpening: Boolean,
     showAddedDate: Boolean,
     downloadProgress: DownloadProgress?,
+    onOpen: () -> Unit,
     onPlay: () -> Unit,
     onOpenDetails: () -> Unit,
     onDownload: () -> Unit,
@@ -459,6 +495,8 @@ private fun LibraryBookRow(
     onTagClick: (String) -> Unit,
     onToggleFinished: () -> Unit,
     onResetProgress: () -> Unit,
+    onDeleteDownloadOnly: () -> Unit = {},
+    onRemoveFromPhone: () -> Unit = {},
     onOpenBookSync: () -> Unit,
     showMoonSync: Boolean = true,
 ) {
@@ -481,7 +519,7 @@ private fun LibraryBookRow(
                 },
                 RoundedCornerShape(12.dp),
             )
-            .clickable { onPlay() }
+            .clickable { onOpen() }
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -544,8 +582,17 @@ private fun LibraryBookRow(
                 } else if (book.isDownloaded) {
                     Text("Downloaded • Ready Offline", color = MyLibColors.Emerald, fontSize = 11.sp)
                 } else {
-                    Text("Tap to stream from NAS", color = MyLibColors.TextMuted, fontSize = 11.sp)
+                    Text("Tap to open • ▶ to play", color = MyLibColors.TextMuted, fontSize = 11.sp)
                 }
+            }
+            // Explicit Play Button (starts playback immediately)
+            IconButton(onClick = onPlay, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayCircle,
+                    contentDescription = "Play ${book.title}",
+                    tint = MyLibColors.PurpleLight,
+                    modifier = Modifier.size(25.dp),
+                )
             }
             // 1-Tap Interesting Star Button
             IconButton(onClick = onToggleInteresting, modifier = Modifier.size(34.dp)) {
@@ -608,6 +655,19 @@ private fun LibraryBookRow(
                             onClick = { showRowMenu = false; onResetProgress() },
                         )
                     }
+                    if (book.isDownloaded) {
+                        DropdownMenuItem(
+                            text = { Text("Delete Offline Download Only") },
+                            leadingIcon = { Icon(Icons.Rounded.CloudOff, contentDescription = null) },
+                            onClick = { showRowMenu = false; onDeleteDownloadOnly() },
+                        )
+                    }
+                    HorizontalDivider(color = MyLibColors.BorderSubtle)
+                    DropdownMenuItem(
+                        text = { Text("Remove from This Phone", color = MyLibColors.Rose, fontWeight = FontWeight.Bold) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MyLibColors.Rose) },
+                        onClick = { showRowMenu = false; onRemoveFromPhone() },
+                    )
                 }
             }
         }

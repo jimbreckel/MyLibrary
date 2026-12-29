@@ -42,6 +42,7 @@ _MAIN_DASHBOARD_CACHE: dict = {
     'available_formats': None,
     '_refreshing': False,
 }
+_LAST_DROP_FOLDER_POLL_AT: float = 0.0
 
 
 def _get_dashboard_meta_disk_paths() -> list[Path]:
@@ -372,23 +373,41 @@ def _rebuild_dashboard_meta_cache() -> tuple[dict, list[str]]:
         kindle_count=Count('id', filter=Q(item_type='KINDLE')),
         audible_count=Count('id', filter=Q(item_type='AUDIBLE')),
         audiobook_count=Count('id', filter=Q(item_type='AUDIOBOOK')),
+        videos_count=Count('id', filter=Q(item_type='VIDEO')),
         recent_pub_count=Count('id', filter=Q(pub_date__gte=cutoff_1yr, pub_date__lte=today_dt)),
     )
-    total_files = FileLocation.objects.count()
-    vx_file_q = (
-        Q(library_name__in=['Archive-X', 'NAS Archive-X'])
-        | Q(file_path__startswith='/xAdult/')
-        | Q(file_path__startswith='/xtoAdult/')
-    )
-    vx_files_count = FileLocation.objects.filter(vx_file_q).count()
-    vx_items_count = CatalogItem.objects.filter(
-        Q(files__library_name__in=['Archive-X', 'NAS Archive-X'])
-        | Q(files__file_path__startswith='/xAdult/')
-        | Q(files__file_path__startswith='/xtoAdult/')
-    ).distinct().count()
-    available_formats = list(
-        FileLocation.objects.order_by().values_list('file_format', flat=True).distinct().order_by('file_format')
-    )
+    try:
+        from django.db import connection as _meta_conn
+        total_files = FileLocation.objects.count()
+        if _meta_conn.vendor == 'postgresql':
+            with _meta_conn.cursor() as _mcur:
+                _mcur.execute(
+                    """
+                    SELECT COUNT(*), COUNT(DISTINCT catalog_item_id)
+                    FROM catalog_filelocation
+                    WHERE LOWER(catalog_top_folder(file_path)) = 'archive-x'
+                    """
+                )
+                _vx_row = _mcur.fetchone() or (0, 0)
+                vx_files_count = int(_vx_row[0] or 0)
+                vx_items_count = int(_vx_row[1] or 0)
+        else:
+            vx_file_q = (
+                Q(library_name__in=['Archive-X', 'NAS Archive-X'])
+                | Q(file_path__startswith='/xAdult/')
+                | Q(file_path__startswith='/xtoAdult/')
+            )
+            vx_files_count = FileLocation.objects.filter(vx_file_q).count()
+            vx_items_count = CatalogItem.objects.filter(
+                Q(files__library_name__in=['Archive-X', 'NAS Archive-X'])
+                | Q(files__file_path__startswith='/xAdult/')
+                | Q(files__file_path__startswith='/xtoAdult/')
+            ).distinct().count()
+        available_formats = list(
+            FileLocation.objects.order_by().values_list('file_format', flat=True).distinct().order_by('file_format')
+        )
+    finally:
+        pass
     stats = {
         'total_items': catalog_agg['total_items'] or 0,
         'total_files': total_files or 0,
@@ -399,11 +418,12 @@ def _rebuild_dashboard_meta_cache() -> tuple[dict, list[str]]:
         'kindle_count': catalog_agg['kindle_count'] or 0,
         'audible_count': catalog_agg['audible_count'] or 0,
         'audiobook_count': catalog_agg['audiobook_count'] or 0,
+        'videos_count': catalog_agg['videos_count'] or 0,
         'recent_pub_count': catalog_agg['recent_pub_count'] or 0,
     }
     _MAIN_DASHBOARD_CACHE['stats'] = stats
     _MAIN_DASHBOARD_CACHE['available_formats'] = available_formats
-    _MAIN_DASHBOARD_CACHE['expires_at'] = _time.monotonic() + 120.0
+    _MAIN_DASHBOARD_CACHE['expires_at'] = _time.monotonic() + 600.0
     _MAIN_DASHBOARD_CACHE['_refreshing'] = False
     try:
         disk_payload = json.dumps({'stats': stats, 'available_formats': available_formats})
@@ -462,6 +482,18 @@ _FAST_EXCLUDE_WINDOW_CACHE: dict[str, dict] = {}
 _FAST_EXCLUDE_DISK_FILE = Path('/tmp/mylibrary_needs_enriching_window.json')
 
 
+def _get_fast_exclude_disk_paths() -> list[Path]:
+    paths: list[Path] = [_FAST_EXCLUDE_DISK_FILE]
+    for _d in (Path('/books_bad'), Path('/volume1/common/Media/Books_bad'), Path(r'U:\Media\Books_bad')):
+        try:
+            if _d.exists() and _d.is_dir():
+                paths.append(_d / '.needs_enriching_window.json')
+                break
+        except Exception:
+            continue
+    return paths
+
+
 def _load_fast_exclude_window(cache_key: str) -> dict:
     import time as _time
     import uuid as _uuid
@@ -473,23 +505,38 @@ def _load_fast_exclude_window(cache_key: str) -> dict:
         win = None
 
     try:
-        if _FAST_EXCLUDE_DISK_FILE.exists():
-            st_mtime = _FAST_EXCLUDE_DISK_FILE.stat().st_mtime
-            if (now_w - st_mtime < 1800.0) and (win is None or st_mtime > win.get('disk_mtime', 0.0)):
-                raw = json.loads(_FAST_EXCLUDE_DISK_FILE.read_text(encoding='utf-8')) or {}
-                entry = raw.get(cache_key)
-                if isinstance(entry, dict):
-                    cands = [_uuid.UUID(str(x)) for x in (entry.get('candidate_ids') or ()) if x]
-                    win = {
-                        'candidate_ids': cands,
-                        'next_cursor': int(entry.get('next_cursor') or 0),
-                        'last_title': str(entry.get('last_title') or ''),
-                        'last_id': str(entry.get('last_id') or ''),
-                        'exhausted_until': float(entry.get('exhausted_until') or 0.0),
-                        'updated_at': now_m,
-                        'disk_mtime': st_mtime,
-                    }
-                    _FAST_EXCLUDE_WINDOW_CACHE[cache_key] = win
+        candidates_on_disk: list[tuple[float, Path]] = []
+        for disk_p in _get_fast_exclude_disk_paths():
+            try:
+                if disk_p.exists():
+                    st_mtime = disk_p.stat().st_mtime
+                    if (now_w - st_mtime) < 1800.0:
+                        candidates_on_disk.append((st_mtime, disk_p))
+            except Exception:
+                continue
+        candidates_on_disk.sort(key=lambda pair: pair[0], reverse=True)
+        for st_mtime, disk_p in candidates_on_disk:
+            if win is not None and st_mtime <= float(win.get('disk_mtime', 0.0) or 0.0):
+                break
+            try:
+                raw = json.loads(disk_p.read_text(encoding='utf-8')) or {}
+            except Exception:
+                continue
+            entry = raw.get(cache_key)
+            if isinstance(entry, dict):
+                cands = [_uuid.UUID(str(x)) for x in (entry.get('candidate_ids') or ()) if x]
+                win = {
+                    'candidate_ids': cands,
+                    'next_cursor': int(entry.get('next_cursor') or 0),
+                    'last_title': str(entry.get('last_title') or ''),
+                    'last_id': str(entry.get('last_id') or ''),
+                    'exhausted_until': float(entry.get('exhausted_until') or 0.0),
+                    'exhausted_complete_until': float(entry.get('exhausted_complete_until') or 0.0),
+                    'updated_at': now_m,
+                    'disk_mtime': st_mtime,
+                }
+                _FAST_EXCLUDE_WINDOW_CACHE[cache_key] = win
+                break
     except Exception:
         pass
 
@@ -499,6 +546,8 @@ def _load_fast_exclude_window(cache_key: str) -> dict:
             'next_cursor': 0,
             'last_title': '',
             'last_id': '',
+            'exhausted_until': 0.0,
+            'exhausted_complete_until': 0.0,
             'updated_at': now_m,
             'disk_mtime': now_w,
         }
@@ -507,6 +556,7 @@ def _load_fast_exclude_window(cache_key: str) -> dict:
 
 
 def _save_fast_exclude_window(cache_key: str, win: dict) -> None:
+    import threading as _threading
     import time as _time
 
     now_m = _time.monotonic()
@@ -514,36 +564,43 @@ def _save_fast_exclude_window(cache_key: str, win: dict) -> None:
     win['updated_at'] = now_m
     win['disk_mtime'] = now_w
     _FAST_EXCLUDE_WINDOW_CACHE[cache_key] = win
-    try:
-        existing: dict = {}
-        if _FAST_EXCLUDE_DISK_FILE.exists():
-            try:
-                existing = json.loads(_FAST_EXCLUDE_DISK_FILE.read_text(encoding='utf-8')) or {}
-            except Exception:
-                existing = {}
-        if len(existing) > 16:
-            existing.clear()
-        existing[cache_key] = {
-            'next_cursor': int(win.get('next_cursor') or 0),
-            'last_title': str(win.get('last_title') or ''),
-            'last_id': str(win.get('last_id') or ''),
-            'exhausted_until': float(win.get('exhausted_until') or 0.0),
-            'candidate_ids': [str(x) for x in (win.get('candidate_ids') or ())[:2500]],
-        }
-        tmp_p = _FAST_EXCLUDE_DISK_FILE.with_suffix(f'.tmp.{os.getpid()}')
-        tmp_p.write_text(json.dumps(existing), encoding='utf-8')
-        tmp_p.replace(_FAST_EXCLUDE_DISK_FILE)
+    serialized_entry = {
+        'next_cursor': int(win.get('next_cursor') or 0),
+        'last_title': str(win.get('last_title') or ''),
+        'last_id': str(win.get('last_id') or ''),
+        'exhausted_until': float(win.get('exhausted_until') or 0.0),
+        'exhausted_complete_until': float(win.get('exhausted_complete_until') or 0.0),
+        'candidate_ids': [str(x) for x in (win.get('candidate_ids') or ())[:2500]],
+    }
+    tid = _threading.get_ident()
+    for disk_p in _get_fast_exclude_disk_paths():
         try:
-            win['disk_mtime'] = _FAST_EXCLUDE_DISK_FILE.stat().st_mtime
+            existing: dict = {}
+            if disk_p.exists():
+                try:
+                    existing = json.loads(disk_p.read_text(encoding='utf-8')) or {}
+                except Exception:
+                    existing = {}
+            if len(existing) > 32:
+                # Keep most recent 16 entries plus the new entry
+                keep_keys = list(existing.keys())[-16:]
+                existing = {k: existing[k] for k in keep_keys}
+            existing[cache_key] = serialized_entry
+            tmp_p = disk_p.with_suffix(f'.tmp.{os.getpid()}.{tid}')
+            tmp_p.write_text(json.dumps(existing), encoding='utf-8')
+            tmp_p.replace(disk_p)
+            if disk_p == _FAST_EXCLUDE_DISK_FILE:
+                try:
+                    win['disk_mtime'] = disk_p.stat().st_mtime
+                except Exception:
+                    pass
         except Exception:
-            pass
-    except Exception:
-        pass
+            continue
 
 
 def _lookup_waterfall_cached_count(query: str, file_formats: list[str] | None = None, top_level_only: bool = False) -> int | None:
     """
-    Look up a precomputed count from the Unenriched Books Waterfall cache (`/tmp` or in-memory)
+    Look up a precomputed count from the Unenriched Books Waterfall cache (`/tmp`, `/books_bad`, or in-memory)
     for Waterfall drill-down queries (`missing:author`, `has:author @9999..0000@`, `has:author missing:year`,
     `has:author @YYYY@`, `has:author missing:year fletter:<X>`, with optional `format:epub|pdf|mobi|azw3`).
     Never triggers a DB refresh if no cached Waterfall payload is present.
@@ -553,14 +610,16 @@ def _lookup_waterfall_cached_count(query: str, file_formats: list[str] | None = 
         return None
     wf = _UNENRICHED_WATERFALL_CACHE.get('data')
     if not isinstance(wf, dict) or not wf.get('totals'):
-        try:
-            if _UNENRICHED_WATERFALL_FILE.exists():
-                disk_wf = json.loads(_UNENRICHED_WATERFALL_FILE.read_text(encoding='utf-8'))
-                if isinstance(disk_wf, dict) and disk_wf.get('totals'):
-                    _UNENRICHED_WATERFALL_CACHE['data'] = disk_wf
-                    wf = disk_wf
-        except Exception:
-            wf = None
+        for wf_path in _get_unenriched_waterfall_disk_paths():
+            try:
+                if wf_path.exists():
+                    disk_wf = json.loads(wf_path.read_text(encoding='utf-8'))
+                    if isinstance(disk_wf, dict) and disk_wf.get('totals'):
+                        _UNENRICHED_WATERFALL_CACHE['data'] = disk_wf
+                        wf = disk_wf
+                        break
+            except Exception:
+                continue
     if not isinstance(wf, dict) or not wf.get('totals'):
         return None
 
@@ -718,25 +777,51 @@ class _PrecomputedCountPaginator(Paginator):
 
     def _fill_fast_exclude_window(self, min_needed: int = 48) -> tuple[list, dict, int, str, bool]:
         import time as _time
+        from django.db import connection as _dj_conn, transaction as _dj_tx
+
         memo = getattr(self, '_req_fill_memo', None)
         if memo is not None:
             memo_ids, memo_exhausted, memo_win, memo_cur, memo_lt = memo[:5]
-            if memo_exhausted or len(memo_ids) >= min_needed:
+            memo_exh_zero = bool(memo[5]) if len(memo) >= 6 else False
+            if memo_exhausted or memo_exh_zero or len(memo_ids) >= min_needed:
                 return list(memo_ids), memo_win, memo_cur, memo_lt, False
 
-        excl_set = self._fast_exclude_ids_set or set()
+        excl_set = self._fast_exclude_ids_set
+        if excl_set is None:
+            excl_set = set()
+        if len(excl_set) < 1000:
+            try:
+                from .opds import get_enriched_item_ids_index, get_tomags_item_ids
+                enr_idx_live = get_enriched_item_ids_index()
+                live_excl = enr_idx_live.get('excluded_from_needs_enriching_ids_set') or set(
+                    enr_idx_live.get('excluded_from_needs_enriching_ids')
+                    or enr_idx_live.get('enriched_ids')
+                    or ()
+                )
+                if live_excl:
+                    excl_set = set(live_excl) | set(get_tomags_item_ids(sync_disk=False)) | set(excl_set)
+                    self._fast_exclude_ids_set = excl_set
+            except Exception:
+                pass
+
         cache_key = self._fast_exclude_cache_key or 'default'
         win = _load_fast_exclude_window(cache_key)
         matched_ids = [
             cid for cid in (win.get('candidate_ids') or ())
             if cid not in excl_set and str(cid) not in excl_set
         ]
-        if not matched_ids and _time.time() < float(win.get('exhausted_until') or 0.0):
+        now_wall = _time.time()
+        if (not matched_ids and now_wall < float(win.get('exhausted_until') or 0.0)) or (
+            now_wall < float(win.get('exhausted_complete_until') or 0.0)
+        ):
             if len(matched_ids) != len(win.get('candidate_ids') or ()):
                 win['candidate_ids'] = matched_ids[:2500]
+                if not matched_ids:
+                    win['exhausted_until'] = max(float(win.get('exhausted_until') or 0.0), now_wall + 30.0)
                 _save_fast_exclude_window(cache_key, win)
             self._req_fill_memo = (list(matched_ids), True, win, 0, '', True)
             return matched_ids, win, 0, '', False
+
         seen_matched = set(matched_ids)
         cursor = int(win.get('next_cursor') or 0)
         last_title = str(win.get('last_title') or '')
@@ -750,83 +835,262 @@ class _PrecomputedCountPaginator(Paginator):
         use_title_keyset = sort_part in ('', 'title_asc') and qs_order_by in ((), ('title',))
         target_fill = max(min_needed + 24, 96)
         window_dirty = len(matched_ids) != len(win.get('candidate_ids') or ())
-        scan_deadline = _time.monotonic() + 8.0
+        scan_deadline = _time.monotonic() + 6.0
         exhausted_scan = False
         exhausted_from_zero = False
+        timed_out_scan = False
 
-        base_unproc_qs = self._build_base_unproc_qs()
-        sql_batch_sz = max(target_fill + 32, 128)
+        pg_live_verify = is_postgres_scanner_enabled()
+        use_python_anti_join = len(excl_set) >= 1000
 
-        for pass_idx in range(2):
-            hit_end_of_pass = False
-            while len(matched_ids) < target_fill:
-                if len(matched_ids) >= min_needed and _time.monotonic() >= scan_deadline:
-                    break
-                if _time.monotonic() >= scan_deadline + 6.0:
-                    break
-                if use_title_keyset:
-                    keyset_qs = base_unproc_qs.order_by('title', 'id')
-                    if last_title:
-                        if last_id:
-                            scan_qs = keyset_qs.filter(Q(title__gt=last_title) | Q(title=last_title, id__gt=last_id))
+        def _eval_pg_bounded(fn, timeout_ms: int = 4500):
+            if _dj_conn.vendor == 'postgresql':
+                with _dj_tx.atomic(), _dj_conn.cursor() as _cur:
+                    _cur.execute(f"SET LOCAL statement_timeout = '{int(timeout_ms)}';")
+                    return fn()
+            return fn()
+
+        def _flush_pending_cands(cands_batch: list) -> None:
+            if not cands_batch:
+                return
+            if pg_live_verify:
+                for _off in range(0, len(cands_batch), 256):
+                    _sub = cands_batch[_off:_off + 256]
+                    valid_sub = set(
+                        _eval_pg_bounded(
+                            lambda _s=_sub: list(
+                                CatalogItem.objects.filter(id__in=_s)
+                                .extra(where=[self._UNPROC_EBOOK_SQL_WHERE])
+                                .order_by()
+                                .values_list('id', flat=True)
+                            ),
+                            timeout_ms=4000,
+                        )
+                    )
+                    for _cid in _sub:
+                        if _cid in valid_sub:
+                            if _cid not in seen_matched:
+                                matched_ids.append(_cid)
+                                seen_matched.add(_cid)
                         else:
-                            scan_qs = keyset_qs.filter(title__gt=last_title)
-                    else:
-                        scan_qs = keyset_qs
-                    cand_rows = list(scan_qs.values_list('id', 'title')[:sql_batch_sz])
+                            excl_set.add(_cid)
+            else:
+                for _cid in cands_batch:
+                    if _cid not in seen_matched:
+                        matched_ids.append(_cid)
+                        seen_matched.add(_cid)
+
+        if use_python_anti_join:
+            # Fast Index-Only Scan path (~85ms across all 90,437 incomplete-book index entries):
+            # avoid correlated 3-way NOT EXISTS / EXISTS subqueries in the outer scan and subtract
+            # the in-memory `excl_set` (~783K processed/excluded UUIDs) in Python O(1), verifying
+            # `_UNPROC_EBOOK_SQL_WHERE` only on the tiny surviving shortlist via PK lookup (~2ms).
+            scan_base_qs = self.object_list.prefetch_related(None)
+            fast_batch_sz = 32768
+
+            for pass_idx in range(2):
+                hit_end_of_pass = False
+                pending_cands: list = []
+                while len(matched_ids) < target_fill:
+                    if len(matched_ids) >= min_needed and _time.monotonic() >= scan_deadline:
+                        timed_out_scan = True
+                        break
+                    if _time.monotonic() >= scan_deadline + 4.0:
+                        timed_out_scan = True
+                        break
+                    try:
+                        if use_title_keyset:
+                            keyset_qs = scan_base_qs.order_by('title', 'id')
+                            if last_title:
+                                if last_id:
+                                    if _dj_conn.vendor == 'postgresql':
+                                        scan_qs = keyset_qs.extra(
+                                            where=["(catalog_catalogitem.title, catalog_catalogitem.id) > (%s, %s::uuid)"],
+                                            params=[last_title, last_id],
+                                        )
+                                    else:
+                                        scan_qs = keyset_qs.filter(Q(title__gt=last_title) | Q(title=last_title, id__gt=last_id))
+                                else:
+                                    scan_qs = keyset_qs.filter(title__gt=last_title)
+                            else:
+                                scan_qs = keyset_qs
+                            cand_rows = _eval_pg_bounded(
+                                lambda _q=scan_qs: list(_q.values_list('id', 'title')[:fast_batch_sz]),
+                                timeout_ms=4500,
+                            )
+                        else:
+                            _cur_off = cursor
+                            cand_rows = _eval_pg_bounded(
+                                lambda _o=_cur_off: list(scan_base_qs.values_list('id', flat=True)[_o:_o + fast_batch_sz]),
+                                timeout_ms=4500,
+                            )
+                    except Exception:
+                        timed_out_scan = True
+                        break
+
                     if not cand_rows:
                         hit_end_of_pass = True
                         break
-                    last_id = str(cand_rows[-1][0])
-                    last_title = str(cand_rows[-1][1] or last_title)
-                    cursor += len(cand_rows)
-                    window_dirty = True
-                    for cid, _ctitle in cand_rows:
+
+                    consumed_count = 0
+                    last_consumed_id = last_id
+                    last_consumed_title = last_title
+                    for row_item in cand_rows:
+                        if use_title_keyset:
+                            cid, ctitle = row_item
+                            last_consumed_id = str(cid)
+                            last_consumed_title = str(ctitle or last_consumed_title)
+                        else:
+                            cid = row_item
+                        consumed_count += 1
                         if cid not in excl_set and str(cid) not in excl_set and cid not in seen_matched:
-                            matched_ids.append(cid)
-                            seen_matched.add(cid)
-                    if len(cand_rows) < sql_batch_sz:
-                        hit_end_of_pass = True
-                        break
-                else:
-                    cand_batch = list(base_unproc_qs.values_list('id', flat=True)[cursor:cursor + sql_batch_sz])
-                    if not cand_batch:
-                        hit_end_of_pass = True
-                        break
-                    cursor += len(cand_batch)
+                            pending_cands.append(cid)
+                            if len(pending_cands) >= 256:
+                                try:
+                                    _flush_pending_cands(pending_cands)
+                                except Exception:
+                                    timed_out_scan = True
+                                    pending_cands = []
+                                    break
+                                pending_cands = []
+                                if len(matched_ids) >= target_fill:
+                                    break
+
+                    cursor += consumed_count
+                    if use_title_keyset:
+                        last_id = last_consumed_id
+                        last_title = last_consumed_title
                     window_dirty = True
-                    for cid in cand_batch:
-                        if cid not in excl_set and str(cid) not in excl_set and cid not in seen_matched:
-                            matched_ids.append(cid)
-                            seen_matched.add(cid)
-                    if len(cand_batch) < sql_batch_sz:
+                    if timed_out_scan:
+                        break
+                    if consumed_count == len(cand_rows) and len(cand_rows) < fast_batch_sz:
                         hit_end_of_pass = True
                         break
 
-            started_from_zero = (initial_cursor == 0 and not initial_last_title)
-            if started_from_zero or pass_idx == 1:
-                if hit_end_of_pass:
-                    exhausted_scan = True
-                    if started_from_zero and len(matched_ids) < 2500:
-                        exhausted_from_zero = True
-                    cursor = 0
-                    last_title = ''
-                    last_id = ''
-                break
-            if len(matched_ids) >= min_needed:
-                break
-            cursor = 0
-            last_title = ''
-            last_id = ''
-            initial_cursor = 0
-            initial_last_title = ''
+                if pending_cands:
+                    try:
+                        _flush_pending_cands(pending_cands)
+                    except Exception:
+                        timed_out_scan = True
+                    pending_cands = []
+
+                started_from_zero = (initial_cursor == 0 and not initial_last_title)
+                if timed_out_scan:
+                    break
+                if started_from_zero or pass_idx == 1:
+                    if hit_end_of_pass:
+                        exhausted_scan = True
+                        if started_from_zero and len(matched_ids) < 2500:
+                            exhausted_from_zero = True
+                        cursor = 0
+                        last_title = ''
+                        last_id = ''
+                    break
+                if len(matched_ids) >= min_needed:
+                    break
+                cursor = 0
+                last_title = ''
+                last_id = ''
+                initial_cursor = 0
+                initial_last_title = ''
+        else:
+            # Cold fallback when `excl_set` has not hydrated yet: strictly bound each SQL probe to 3.5s
+            base_unproc_qs = self._build_base_unproc_qs().prefetch_related(None)
+            sql_batch_sz = max(target_fill + 32, 128)
+
+            for pass_idx in range(2):
+                hit_end_of_pass = False
+                while len(matched_ids) < target_fill:
+                    if len(matched_ids) >= min_needed and _time.monotonic() >= scan_deadline:
+                        timed_out_scan = True
+                        break
+                    if _time.monotonic() >= scan_deadline + 2.0:
+                        timed_out_scan = True
+                        break
+                    try:
+                        if use_title_keyset:
+                            keyset_qs = base_unproc_qs.order_by('title', 'id')
+                            if last_title:
+                                if last_id:
+                                    if _dj_conn.vendor == 'postgresql':
+                                        scan_qs = keyset_qs.extra(
+                                            where=["(catalog_catalogitem.title, catalog_catalogitem.id) > (%s, %s::uuid)"],
+                                            params=[last_title, last_id],
+                                        )
+                                    else:
+                                        scan_qs = keyset_qs.filter(Q(title__gt=last_title) | Q(title=last_title, id__gt=last_id))
+                                else:
+                                    scan_qs = keyset_qs.filter(title__gt=last_title)
+                            else:
+                                scan_qs = keyset_qs
+                            cand_rows = _eval_pg_bounded(
+                                lambda _q=scan_qs: list(_q.values_list('id', 'title')[:sql_batch_sz]),
+                                timeout_ms=3500,
+                            )
+                            if not cand_rows:
+                                hit_end_of_pass = True
+                                break
+                            last_id = str(cand_rows[-1][0])
+                            last_title = str(cand_rows[-1][1] or last_title)
+                            cursor += len(cand_rows)
+                            window_dirty = True
+                            for cid, _ctitle in cand_rows:
+                                if cid not in excl_set and str(cid) not in excl_set and cid not in seen_matched:
+                                    matched_ids.append(cid)
+                                    seen_matched.add(cid)
+                            if len(cand_rows) < sql_batch_sz:
+                                hit_end_of_pass = True
+                                break
+                        else:
+                            _cur_off = cursor
+                            cand_batch = _eval_pg_bounded(
+                                lambda _o=_cur_off: list(base_unproc_qs.values_list('id', flat=True)[_o:_o + sql_batch_sz]),
+                                timeout_ms=3500,
+                            )
+                            if not cand_batch:
+                                hit_end_of_pass = True
+                                break
+                            cursor += len(cand_batch)
+                            window_dirty = True
+                            for cid in cand_batch:
+                                if cid not in excl_set and str(cid) not in excl_set and cid not in seen_matched:
+                                    matched_ids.append(cid)
+                                    seen_matched.add(cid)
+                            if len(cand_batch) < sql_batch_sz:
+                                hit_end_of_pass = True
+                                break
+                    except Exception:
+                        timed_out_scan = True
+                        break
+
+                if timed_out_scan:
+                    break
+                started_from_zero = (initial_cursor == 0 and not initial_last_title)
+                if started_from_zero or pass_idx == 1:
+                    if hit_end_of_pass:
+                        exhausted_scan = True
+                        if started_from_zero and len(matched_ids) < 2500:
+                            exhausted_from_zero = True
+                        cursor = 0
+                        last_title = ''
+                        last_id = ''
+                    break
+                if len(matched_ids) >= min_needed:
+                    break
+                cursor = 0
+                last_title = ''
+                last_id = ''
+                initial_cursor = 0
+                initial_last_title = ''
 
         if window_dirty or exhausted_scan:
             win['candidate_ids'] = matched_ids[:2500]
             win['next_cursor'] = cursor
             win['last_title'] = last_title
             win['last_id'] = last_id
-            win['exhausted_until'] = (_time.time() + 8.0) if (exhausted_scan and not matched_ids) else 0.0
+            now_save_ts = _time.time()
+            win['exhausted_until'] = (now_save_ts + 30.0) if (exhausted_scan and not matched_ids) else 0.0
+            win['exhausted_complete_until'] = (now_save_ts + 45.0) if exhausted_from_zero else 0.0
             _save_fast_exclude_window(cache_key, win)
         self._req_fill_memo = (list(matched_ids), exhausted_scan, win, cursor, last_title, exhausted_from_zero)
         return matched_ids, win, cursor, last_title, window_dirty
@@ -836,26 +1100,26 @@ class _PrecomputedCountPaginator(Paginator):
         if self._precomputed_count is not None:
             return self._precomputed_count
         try:
-            if self._fast_exclude_ids_set:
+            if self._fast_exclude_ids_set is not None:
                 matched_ids, _win, cursor, _lt, _dirty = self._fill_fast_exclude_window(min_needed=48)
                 memo = getattr(self, '_req_fill_memo', None)
                 if memo is not None and len(memo) >= 6 and memo[5]:
                     return len(matched_ids)
+                key_parts = (self._fast_exclude_cache_key or '').split('|')
+                is_versioned_key = bool(key_parts and key_parts[0].startswith('v') and key_parts[0][1:].isdigit())
+                if len(key_parts) > 6 and is_versioned_key:
+                    q_part = key_parts[1]
+                    fmt_part = [x for x in key_parts[6].split(',') if x]
+                    wf_cnt = _lookup_waterfall_cached_count(q_part, fmt_part, top_level_only=False)
+                    if wf_cnt is not None:
+                        return max(wf_cnt, len(matched_ids))
                 try:
                     from django.db import connection as _dj_conn, transaction as _dj_tx
                     with _dj_tx.atomic(), _dj_conn.cursor() as _cur:
-                        _cur.execute("SET LOCAL statement_timeout = '4000';")
+                        _cur.execute("SET LOCAL statement_timeout = '3000';")
                         exact_cnt = int(self._build_base_unproc_qs().order_by().count())
                     return max(exact_cnt, len(matched_ids))
                 except Exception:
-                    key_parts = (self._fast_exclude_cache_key or '').split('|')
-                    is_versioned_key = bool(key_parts and key_parts[0].startswith('v') and key_parts[0][1:].isdigit())
-                    if len(key_parts) > 6 and is_versioned_key:
-                        q_part = key_parts[1]
-                        fmt_part = [x for x in key_parts[6].split(',') if x]
-                        wf_cnt = _lookup_waterfall_cached_count(q_part, fmt_part, top_level_only=False)
-                        if wf_cnt is not None:
-                            return max(wf_cnt, len(matched_ids))
                     if len(matched_ids) >= 72 and cursor >= 120:
                         return max(len(matched_ids), 1200)
                     return len(matched_ids[:1200])
@@ -871,7 +1135,7 @@ class _PrecomputedCountPaginator(Paginator):
 
     def page(self, number):
         excl_set = self._fast_exclude_ids_set
-        if not excl_set:
+        if excl_set is None:
             return super().page(number)
         number = self.validate_number(number)
         bottom = (number - 1) * self.per_page
@@ -966,16 +1230,27 @@ class _PrecomputedCountPaginator(Paginator):
                 if len(page_items) >= need_cnt:
                     break
 
+            pre_memo = getattr(self, '_req_fill_memo', None)
+            was_exhausted_complete = bool(pre_memo is not None and len(pre_memo) >= 6 and pre_memo[5])
+
             if stale_ids:
+                import time as _st_time
                 matched_ids = [cid for cid in matched_ids if cid not in stale_ids]
                 win['candidate_ids'] = matched_ids[:2500]
                 win['next_cursor'] = cursor
                 win['last_title'] = last_title
-                win['exhausted_until'] = 0.0
+                if was_exhausted_complete:
+                    win['exhausted_until'] = (_st_time.time() + 30.0) if not matched_ids else 0.0
+                else:
+                    win['exhausted_until'] = 0.0
+                    win['exhausted_complete_until'] = 0.0
                 _save_fast_exclude_window(cache_key, win)
-                self._req_fill_memo = None
-                if len(page_items) < need_cnt and len(matched_ids) < top + 24:
-                    matched_ids, win, cursor, last_title, _ = self._fill_fast_exclude_window(min_needed=top + 48)
+                if was_exhausted_complete:
+                    self._req_fill_memo = (list(matched_ids), True, win, 0, '', True)
+                else:
+                    self._req_fill_memo = None
+                    if len(page_items) < need_cnt and len(matched_ids) < top + 24:
+                        matched_ids, win, cursor, last_title, _ = self._fill_fast_exclude_window(min_needed=top + 48)
                 if self._precomputed_count is None and 'count' in self.__dict__:
                     try:
                         prev_cnt = int(self.__dict__['count'] or 0)
@@ -1027,6 +1302,14 @@ class _PrecomputedCountPaginator(Paginator):
                             page_items.append(it)
                             if len(page_items) >= need_cnt:
                                 break
+
+            final_memo = getattr(self, '_req_fill_memo', None)
+            if final_memo is not None and len(final_memo) >= 6 and final_memo[5]:
+                exact_rem = len(final_memo[0])
+                self._precomputed_count = exact_rem
+                self.__dict__['count'] = exact_rem
+                if 'num_pages' in self.__dict__:
+                    del self.__dict__['num_pages']
 
             return self._get_page(page_items, number, self)
         except Exception:
@@ -1543,6 +1826,15 @@ class DashboardView(ListView):
                 qs = CatalogItem.objects.prefetch_related('files').filter(item_type='AUDIOBOOK')
             if not sort_by:
                 qs = qs.order_by('title')
+        elif shelf in ('videos', 'video_courses', 'nas_videos'):
+            from .video_courses import get_video_shelf_item_ids
+            vid_ids = get_video_shelf_item_ids(sync_if_empty=True)
+            if query:
+                qs = qs.filter(id__in=vid_ids)
+            else:
+                qs = CatalogItem.objects.prefetch_related('files').filter(id__in=vid_ids)
+            if not sort_by:
+                qs = qs.order_by('title')
         elif shelf in ('avail_ku', 'avail_ku_audio', 'avail_audible', 'matchmaker_deals', 'book_series', 'next_in_series'):
             import uuid as _uuid_av
             from django.db.models.expressions import RawSQL
@@ -1832,8 +2124,9 @@ class DashboardView(ListView):
                         'KINDLE': 'kindle_count',
                         'AUDIBLE': 'audible_count',
                         'AUDIOBOOK': 'audiobook_count',
+                        'VIDEO': 'videos_count',
                     }
-                    if all(t in type_key_map for t in item_types):
+                    if all(t in type_key_map and type_key_map[t] in stats for t in item_types):
                         raw_sum = sum(int(stats.get(type_key_map[t]) or 0) for t in set(item_types))
                         if 'MAGAZINE' in set(item_types) and not vx_unlocked:
                             raw_sum = max(0, raw_sum - vx_sub)
@@ -2096,9 +2389,14 @@ class DashboardView(ListView):
             raw_sort = 'pubdate_desc'
         context['selected_sort'] = raw_sort
         try:
-            from .opds import auto_sync_nas_audiobooks_if_changed, sync_tobooks_drop_folder
-            sync_tobooks_drop_folder(run_async=True)
-            auto_sync_nas_audiobooks_if_changed('/audiobooks', run_async=True)
+            import time as _drop_t
+            global _LAST_DROP_FOLDER_POLL_AT
+            now_drop_m = _drop_t.monotonic()
+            if (now_drop_m - _LAST_DROP_FOLDER_POLL_AT) >= 30.0:
+                _LAST_DROP_FOLDER_POLL_AT = now_drop_m
+                from .opds import auto_sync_nas_audiobooks_if_changed, sync_tobooks_drop_folder
+                sync_tobooks_drop_folder(run_async=True)
+                auto_sync_nas_audiobooks_if_changed('/audiobooks', run_async=True)
         except Exception:
             pass
         context['selected_read_status'] = self.request.GET.get('read_status', '').strip().lower()
@@ -2126,13 +2424,15 @@ class DashboardView(ListView):
         context['available_types'] = CatalogItem.ITEM_TYPES
         context['stats'] = stats
 
-        enr_idx = get_enriched_item_ids_index()
-        enr_cnt = len(enr_idx.get('enriched_ids') or [])
-        rev_cnt = len(enr_idx.get('needs_review_ids') or [])
-        strict_rev_cnt = len(enr_idx.get('strict_in_review_ids') or [])
-        no_match_cnt = len(enr_idx.get('no_match_ids') or [])
+        from .opds import batch_lookup_processed_status_for_paths, get_fast_enriched_sidebar_counts
+        fast_enr = get_fast_enriched_sidebar_counts()
+        enr_cache_warm = bool(fast_enr.get('cache_warm'))
+        enr_cnt = int(fast_enr.get('enriched_count') or 0)
+        rev_cnt = int(fast_enr.get('needs_review_count') or 0)
+        strict_rev_cnt = int(fast_enr.get('strict_in_review_count') or 0)
+        no_match_cnt = int(fast_enr.get('no_match_count') or 0)
         no_isbn_rev_cnt = no_match_cnt or max(0, rev_cnt - strict_rev_cnt)
-        excl_cnt = len(enr_idx.get('excluded_from_needs_enriching_ids') or enr_idx.get('enriched_ids') or [])
+        excl_cnt = int(fast_enr.get('excluded_count') or enr_cnt)
         cyc_metrics = _get_scanner_cycle_metrics(
             fallback_total_files=stats.get('total_files') or 0,
             fallback_total_processed=excl_cnt,
@@ -2326,7 +2626,41 @@ class DashboardView(ListView):
             for it in page_items
         ) if page_items else False
         audiobook_bm_map = get_all_audiobook_bookmarks_map() if has_any_audio_on_page else {}
-        enr_excl_set = enr_idx.get('excluded_from_needs_enriching_ids_set') or set()
+        has_any_video_on_page = any(
+            any(
+                f.library_name == 'Videos'
+                or str(f.file_path or '').startswith('/videos/')
+                or (f.file_format or '').upper().lstrip('.') in ('MP4', 'MKV', 'WEBM', 'M4V', 'MOV')
+                for f in it.files.all()
+            )
+            for it in page_items
+        ) if page_items else False
+        if has_any_video_on_page:
+            try:
+                from .video_courses import get_all_video_bookmarks_map
+                video_bm_map = get_all_video_bookmarks_map()
+            except Exception:
+                video_bm_map = {}
+        else:
+            video_bm_map = {}
+        if context['selected_shelf'] in ('videos', 'video_courses', 'nas_videos'):
+            try:
+                from .video_courses import get_video_catalog_index
+                context['video_courses_count'] = int(get_video_catalog_index(force_refresh=False, sync_if_empty=True)['shelves'].get('total_count') or 0)
+            except Exception:
+                context['video_courses_count'] = int(stats.get('videos_count') or 0)
+        else:
+            context['video_courses_count'] = int(stats.get('videos_count') or 0)
+        enr_excl_set = fast_enr.get('excluded_set') or set()
+        cold_page_pf_status: dict = {}
+        if not enr_cache_warm and page_items:
+            page_fps = [
+                f.file_path
+                for it in page_items
+                for f in it.files.all()
+                if f.file_path
+            ]
+            cold_page_pf_status = batch_lookup_processed_status_for_paths(page_fps)
         for it in page_items:
             if it.cover_thumbnail and it.cover_thumbnail.startswith('data:image'):
                 it.cover_thumb_sig = f"{len(it.cover_thumbnail)}-{hashlib.md5(it.cover_thumbnail[:128].encode('utf-8', 'ignore')).hexdigest()[:8]}"
@@ -2352,6 +2686,29 @@ class DashboardView(ListView):
                     for f in f_list
                 )
             )
+            it.is_video = (
+                it.item_type == 'VIDEO'
+                or any(
+                    f.library_name == 'Videos'
+                    or str(f.file_path or '').startswith('/videos/')
+                    or (f.file_format or '').upper().lstrip('.') in ('MP4', 'MKV', 'WEBM', 'M4V', 'MOV')
+                    for f in f_list
+                )
+            )
+            it.has_playable_video_file = any(
+                f.library_name == 'Videos'
+                or str(f.file_path or '').startswith('/videos/')
+                or (f.file_format or '').upper().lstrip('.') in ('MP4', 'MKV', 'WEBM', 'M4V', 'MOV')
+                for f in f_list
+            )
+            vid_bm = video_bm_map.get(str(it.id)) if it.is_video else None
+            if vid_bm and (float(vid_bm.get('progress_pct') or 0.0) > 0 or float(vid_bm.get('position_sec') or 0.0) > 0 or (vid_bm.get('bookmarks') or [])):
+                vid_bm = dict(vid_bm)
+                vid_bm['lesson_number'] = int(vid_bm.get('lesson_index') or 0) + 1
+                vid_bm['formatted_position'] = format_duration_hms(float(vid_bm.get('position_sec') or 0.0))
+                it.video_bookmark = vid_bm
+            else:
+                it.video_bookmark = None
             it.counterpart_info = lookup_counterpart_for_item(it, is_audiobook_override=it.is_audiobook)
             it.audible_ownership_info = lookup_audible_ownership_for_item(it)
             ab_bm = audiobook_bm_map.get(str(it.id))
@@ -2383,9 +2740,32 @@ class DashboardView(ListView):
             ):
                 it.item_type = 'MAGAZINE'
                 CatalogItem.objects.filter(id=it.id).update(item_type='MAGAZINE')
+            if (
+                it.item_type == 'BOOK'
+                and f_list
+                and all(
+                    f.library_name == 'Videos'
+                    or str(f.file_path or '').startswith('/videos/')
+                    or (f.file_format or '').upper().lstrip('.') in ('MP4', 'MKV', 'WEBM', 'M4V', 'MOV')
+                    for f in f_list
+                )
+            ):
+                it.item_type = 'VIDEO'
+                CatalogItem.objects.filter(id=it.id).update(item_type='VIDEO')
             it.has_tomags_file = any(str(f.file_path or '').startswith('/toMags/') for f in f_list)
+            for _f_enr in f_list:
+                _f_enr._precomputed_is_enriched = (
+                    ((cold_page_pf_status.get(_f_enr.file_path) == 'SUCCESS') if not enr_cache_warm else bool(is_file_enriched(_f_enr.file_path)))
+                    if _f_enr.file_path
+                    else False
+                )
             it.is_enriched = (
-                any(is_file_enriched(f.file_path) for f in f_list if f.file_path)
+                any(getattr(f, '_precomputed_is_enriched', False) for f in f_list)
+                or (
+                    it.item_type == 'VIDEO'
+                    and bool(it.cover_thumbnail or it.cover_image_url)
+                    and bool((it.description or '').strip())
+                )
                 or (
                     it.item_type == 'MAGAZINE'
                     and bool(it.cover_thumbnail or it.cover_image_url)
@@ -2410,9 +2790,12 @@ class DashboardView(ListView):
                 if not it.cover_thumbnail and not it.cover_image_url:
                     it.cover_issue = 'missing'
             it.has_enrichable_file = (
-                any((f.file_format or '').upper().lstrip('.') in ENRICHABLE_FORMATS for f in f_list)
-                or it.item_type in ('AUDIOBOOK', 'AUDIBLE', 'KINDLE')
-                or bool(getattr(it, 'is_audiobook', False))
+                it.item_type != 'VIDEO'
+                and (
+                    any((f.file_format or '').upper().lstrip('.') in ENRICHABLE_FORMATS for f in f_list)
+                    or it.item_type in ('AUDIOBOOK', 'AUDIBLE', 'KINDLE')
+                    or bool(getattr(it, 'is_audiobook', False))
+                )
             )
             it.enrich_diag = None
             it.enrich_diag_json = ''
@@ -2450,12 +2833,14 @@ class DashboardView(ListView):
             cid_s = str(it.id)
             it.store_availability = store_avail_map.get(cid_s)
             has_ebook_f = any(
-                not str(f.file_path or '').startswith('/audiobooks/')
-                and (f.file_format or '').upper().lstrip('.') not in ('DIR', 'M4B', 'MP3', 'M4A', 'OPUS', 'OGG', 'FLAC', 'WAV', 'AAC')
+                not str(f.file_path or '').startswith(('/audiobooks/', '/videos/'))
+                and f.library_name != 'Videos'
+                and (f.file_format or '').upper().lstrip('.') not in ('DIR', 'M4B', 'MP3', 'M4A', 'OPUS', 'OGG', 'FLAC', 'WAV', 'AAC', 'MP4', 'MKV', 'WEBM', 'M4V', 'MOV')
                 for f in it.files.all()
             )
             it.store_avail_eligible = (
                 it.item_type == 'BOOK'
+                and not getattr(it, 'is_video', False)
                 and (has_ebook_f or not getattr(it, 'is_audiobook', False))
                 and cid_s not in store_all_excl
             )
@@ -2542,9 +2927,16 @@ class DashboardView(ListView):
         except Exception:
             pass
         if page_items:
-            has_ab_on_page = any(getattr(_it, 'item_type', '') == 'AUDIOBOOK' for _it in page_items)
+            has_rtm_ab_on_page = any(
+                getattr(_it, 'item_type', '') == 'AUDIOBOOK'
+                and (
+                    'read-to-me' in str(getattr(_it, 'publisher', '') or '').lower()
+                    or any('[read-to-me]' in str(_f.file_path or '').lower() for _f in _it.files.all())
+                )
+                for _it in page_items
+            )
             _sup_map = {}
-            if has_ab_on_page and context.get('app_options', {}).get('rtm_superseded_banner_enabled', True):
+            if has_rtm_ab_on_page and context.get('app_options', {}).get('rtm_superseded_banner_enabled', True):
                 try:
                     from .read_to_me import find_superseded_read_to_me_audiobooks
                     _sup_map = find_superseded_read_to_me_audiobooks()
@@ -2619,20 +3011,26 @@ class DashboardView(ListView):
                         wf_cached['reconciliation']['left_to_enrich_pct'] = 0.0
                 if not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
                     import threading as _wf_thr0
-                    _wf_thr0.Thread(
-                        target=lambda: get_unenriched_books_waterfall_status(force_refresh=True),
-                        daemon=True,
-                    ).start()
+                    from .pg_scanner_db import close_thread_scanner_db as _close_wf_db0
+                    def _run_wf0():
+                        try:
+                            get_unenriched_books_waterfall_status(force_refresh=True)
+                        finally:
+                            _close_wf_db0()
+                    _wf_thr0.Thread(target=_run_wf0, daemon=True).start()
             elif q_str and _is_waterfall_queue_query(q_str):
                 context['needs_enriching_slice_complete'] = True
                 wf_prev_cnt = _lookup_waterfall_cached_count(q_str, fmt_list, top_level_only=False)
                 context['waterfall_prev_slice_count'] = wf_prev_cnt or 0
                 if wf_prev_cnt and wf_prev_cnt > 0 and not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
                     import threading as _wf_thr
-                    _wf_thr.Thread(
-                        target=lambda: get_unenriched_books_waterfall_status(force_refresh=True),
-                        daemon=True,
-                    ).start()
+                    from .pg_scanner_db import close_thread_scanner_db as _close_wf_db1
+                    def _run_wf1():
+                        try:
+                            get_unenriched_books_waterfall_status(force_refresh=True)
+                        finally:
+                            _close_wf_db1()
+                    _wf_thr.Thread(target=_run_wf1, daemon=True).start()
                 try:
                     parsed_empty = parse_search_query(q_str)
                     fletter_val = next(
@@ -5786,10 +6184,13 @@ def _get_cached_unenriched_summary(allow_sync: bool = False) -> dict | None:
         ttl_s = 1800.0 if (0 < cached_rem <= 500) else 14400.0
         if age_s > ttl_s and not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
             def _bg():
+                from .pg_scanner_db import close_thread_scanner_db as _close_wf_db2
                 try:
                     get_unenriched_books_waterfall_status(force_refresh=True)
                 except Exception:
                     pass
+                finally:
+                    _close_wf_db2()
             _threading.Thread(target=_bg, daemon=True).start()
         return cached
 
@@ -5801,10 +6202,13 @@ def _get_cached_unenriched_summary(allow_sync: bool = False) -> dict | None:
 
     if not _UNENRICHED_WATERFALL_CACHE.get('refreshing'):
         def _bg_warm():
+            from .pg_scanner_db import close_thread_scanner_db as _close_wf_db3
             try:
                 get_unenriched_books_waterfall_status(force_refresh=True)
             except Exception:
                 pass
+            finally:
+                _close_wf_db3()
         _threading.Thread(target=_bg_warm, daemon=True).start()
     return cached if isinstance(cached, dict) else None
 
@@ -9268,6 +9672,8 @@ class AiDescriptionGenerateAPIView(APIView):
         publisher = str(body.get('publisher') or '').strip()
         apply_immediately = str(body.get('apply_immediately', 'true')).lower() not in ('0', 'false', 'no')
         mode = str(body.get('mode') or self.default_mode or 'description').strip().lower()
+        raw_imgs = body.get('image_data_uris')
+        extra_imgs = [str(u) for u in raw_imgs if isinstance(u, str) and u.startswith('data:image')] if isinstance(raw_imgs, list) else []
 
         if not (item_id or file_id or file_path or isbn or title):
             return Response({'ok': False, 'error': 'Please provide item_id, file_id, file_path, isbn, or title.'}, status=400)
@@ -9282,6 +9688,7 @@ class AiDescriptionGenerateAPIView(APIView):
             publisher=publisher,
             apply_immediately=apply_immediately,
             mode=mode,
+            extra_image_data_uris=extra_imgs,
         )
         return Response(res, status=200 if res.get('ok') else 422)
 
@@ -12059,6 +12466,7 @@ class BookIllustrationsAPIView(APIView):
         from .illustrations import (
             cancel_illustration_job,
             delete_book_illustrations,
+            delete_single_scene,
             regenerate_single_scene,
             start_illustration_job,
         )
@@ -12085,6 +12493,14 @@ class BookIllustrationsAPIView(APIView):
                 scene_id=str(body.get('scene_id') or '').strip(),
                 custom_prompt=str(body.get('custom_prompt') or '').strip(),
                 use_cover_hint=use_hint,
+                new_caption=str(body.get('new_caption') or '').strip(),
+                raw_prompt_override=bool(body.get('raw_prompt_override', False)),
+            )
+            return Response(res, status=200 if res.get('ok') else 400)
+        if action in ('delete_scene', 'remove_scene'):
+            res = delete_single_scene(
+                item_id=item_id,
+                scene_id=str(body.get('scene_id') or '').strip(),
             )
             return Response(res, status=200 if res.get('ok') else 400)
         if action == 'cancel':
@@ -12146,6 +12562,866 @@ class BookIllustrationQuickRefPdfDownloadView(View):
         enc = urllib.parse.quote(dl_name)
         resp['Content-Disposition'] = f'{disp_mode}; filename="{dl_name}"; filename*=UTF-8\'\'{enc}'
         return resp
+
+
+class OpenAccessCatalogAPIView(APIView):
+    """
+    REST API (`/mylibrary/api/open-access/`) for searching & importing DRM-free books
+    from Standard Ebooks, Project Gutenberg, Open Library / Internet Archive, and DOAB / OpenAlex:
+      - `GET ?q=<query>&source=<all|standard_ebooks|gutenberg|open_library|doab_oa>`
+      - `POST` (`action="import"`): downloads validated `.epub`/`.pdf` to `/books/<dest_folder>/...` and registers in BookDB.
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        from .app_options import is_feature_enabled
+        from .open_access import search_open_access_catalogs
+
+        if not is_feature_enabled('open_access_catalog_enabled', True):
+            return Response({'ok': False, 'error': 'Open-Access Catalog Discovery is disabled in Options.'}, status=403)
+        q = str(request.GET.get('q') or '').strip()
+        source = str(request.GET.get('source') or 'all').strip().lower()
+        try:
+            limit = max(4, min(20, int(request.GET.get('limit') or 10)))
+        except ValueError:
+            limit = 10
+        return Response(search_open_access_catalogs(query=q, source=source, limit_per_source=limit))
+
+    def post(self, request):
+        from .app_options import is_feature_enabled
+        from .open_access import BrowserVerificationRequiredError, import_open_access_book
+
+        if not is_feature_enabled('open_access_catalog_enabled', True):
+            return Response({'ok': False, 'error': 'Open-Access Catalog Discovery is disabled in Options.'}, status=403)
+        uploaded_file = request.FILES.get('file')
+        uploaded_bytes = None
+        if uploaded_file is not None:
+            uploaded_bytes = uploaded_file.read()
+            raw_meta = request.data.get('metadata')
+            body = {}
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    body = json.loads(raw_meta) or {}
+                except Exception:
+                    body = {}
+            elif isinstance(raw_meta, dict):
+                body = dict(raw_meta)
+            for k in ('title', 'authors', 'publisher', 'isbn', 'description', 'cover_url', 'pub_year', 'dest_folder', 'auto_enrich', 'source_label'):
+                if k in request.data and k not in body:
+                    body[k] = request.data.get(k)
+        else:
+            body = request.data if isinstance(request.data, dict) else {}
+        try:
+            res = import_open_access_book(body, uploaded_bytes=uploaded_bytes)
+            return Response(res, status=200 if res.get('ok') else 400)
+        except BrowserVerificationRequiredError as exc:
+            return Response(
+                {
+                    'ok': False,
+                    'requires_browser_download': True,
+                    'error': str(exc)[:300],
+                },
+                status=400,
+            )
+        except Exception as exc:
+            return Response({'ok': False, 'error': str(exc)[:300]}, status=400)
+
+
+class VideoPlayerAPIView(APIView):
+    """
+    REST API endpoint (`/mylibrary/api/video/`) for the Web Video Player & standalone
+    `MyLibrary Video` Android app:
+      - `GET ?app_update=1` / `GET ?app_apk=1`: OTA self-updater for `MyLibraryVideo.apk`
+      - `GET ?webdav_bookmarks=1[&video_key=...]`: Direct HTTP <-> WebDAV JSON bookmark mirror (`Apps/Videos/*.json`)
+      - `GET ?shelves=1`: Video shelves, tag/author/publisher counts
+      - `GET` / `GET ?list=1&q=...&sort=...`: Searchable paginated video courses & standalone videos
+      - `GET ?item_id=<uuid>`: Full course manifest (sections, ordered lessons with stream URLs,
+        companion PDFs, resume state, completed lessons, and named timestamp bookmarks + notes)
+      - `POST`:
+          * `action: "save_position"` — saves current lesson, timestamp, playback rate, optional auto-complete
+          * `action: "add_bookmark"` — adds a named timestamp bookmark + optional note
+          * `action: "update_bookmark"` — edits label/note on an existing bookmark pin
+          * `action: "delete_bookmark"` — deletes a saved bookmark pin by id
+          * `action: "toggle_lesson_completed"` — marks/unmarks a lesson completed
+          * `action: "put_webdav_bookmark"` — mirrors Android WebDAV JSON bookmark state over HTTP
+          * `action: "sync_videos"` — scans `/videos` (`U:\\Media\\Videos`) and registers new courses/videos
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        import json as _json
+        import os as _os
+        import re as _re
+        from django.http import FileResponse
+        from .opds import get_interesting_item_ids, resolve_catalog_item_by_id_or_fallback
+        from .video_courses import (
+            compute_video_webdav_key,
+            derive_video_tags,
+            get_all_video_custom_tags_map,
+            get_video_bookmark,
+            get_video_catalog_index,
+            get_video_webdav_dir,
+            inspect_video_item,
+        )
+
+        # 1. OTA update metadata & APK download for standalone MyLibrary Video Android app
+        if request.GET.get('app_update') in ('1', 'true', 'yes'):
+            dav_dir = get_video_webdav_dir()
+            ver_file = (dav_dir / 'version.json') if dav_dir else None
+            if not ver_file or not ver_file.exists():
+                return Response({'ok': False, 'error': 'No MyLibrary Video version.json published yet'}, status=404)
+            try:
+                vdata = _json.loads(ver_file.read_text(encoding='utf-8-sig'))
+            except Exception as exc:
+                return Response({'ok': False, 'error': f'Invalid version.json: {exc}'}, status=500)
+            vdata['ok'] = True
+            vdata['apk_url'] = '/mylibrary/api/video/?app_apk=1'
+            return Response(vdata)
+
+        if request.GET.get('app_apk') in ('1', 'true', 'yes'):
+            dav_dir = get_video_webdav_dir()
+            apk_file = (dav_dir / 'MyLibraryVideo.apk') if dav_dir else None
+            if not apk_file or not apk_file.exists():
+                return Response({'ok': False, 'error': 'MyLibraryVideo.apk not found'}, status=404)
+            resp = FileResponse(
+                open(str(apk_file), 'rb'),
+                content_type='application/vnd.android.package-archive',
+            )
+            resp['Content-Disposition'] = 'attachment; filename="MyLibraryVideo.apk"'
+            resp['Content-Length'] = str(apk_file.stat().st_size)
+            return resp
+
+        # 2. Direct Server <-> WebDAV JSON bookmark mirror (`/webdav/Apps/Videos/*.json`)
+        if request.GET.get('webdav_bookmarks') in ('1', 'true', 'yes'):
+            dav_dir = get_video_webdav_dir()
+            if not dav_dir or not dav_dir.exists():
+                return Response({'ok': True, 'bookmarks': {}, 'count': 0})
+            only_key = _re.sub(r'[^a-zA-Z0-9._-]+', '_', str(request.GET.get('video_key') or '').strip()).strip('_')
+            if only_key:
+                fp = dav_dir / f'{only_key}.json'
+                if not fp.exists():
+                    return Response({'ok': True, 'video_key': only_key, 'bookmark': None})
+                try:
+                    obj = _json.loads(fp.read_text(encoding='utf-8-sig'))
+                    return Response({'ok': True, 'video_key': only_key, 'bookmark': obj if isinstance(obj, dict) else None})
+                except Exception:
+                    return Response({'ok': True, 'video_key': only_key, 'bookmark': None})
+
+            bm_map = {}
+            try:
+                for entry in _os.scandir(dav_dir):
+                    if not entry.is_file() or not entry.name.endswith('.json') or entry.name == 'version.json':
+                        continue
+                    k = entry.name[:-5]
+                    try:
+                        with open(entry.path, 'r', encoding='utf-8-sig') as fh:
+                            obj = _json.load(fh)
+                        if isinstance(obj, dict):
+                            bm_map[k] = obj
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            return Response({'ok': True, 'bookmarks': bm_map, 'count': len(bm_map)})
+
+        item_id = (request.GET.get('item_id') or '').strip()
+        if request.GET.get('shelves') in ('1', 'true', 'yes'):
+            force_ref = request.GET.get('refresh') in ('1', 'true', 'yes')
+            idx = get_video_catalog_index(force_refresh=force_ref)
+            return Response({'ok': True, **idx['shelves']})
+
+        # 3. Searchable paginated list of Video Courses & Videos
+        if not item_id or request.GET.get('list') in ('1', 'true', 'yes'):
+            q = (request.GET.get('q') or '').strip()
+            sort_mode = (request.GET.get('sort') or 'recent').strip().lower()
+            only_interesting = request.GET.get('interesting') in ('1', 'true', 'yes')
+            only_in_progress = request.GET.get('in_progress') in ('1', 'true', 'yes')
+            only_completed = request.GET.get('completed') in ('1', 'true', 'yes')
+            tag_filter = (request.GET.get('tag') or '').strip()
+            author_filter = (request.GET.get('author') or '').strip()
+            publisher_filter = (request.GET.get('publisher') or '').strip()
+            include_shelves = request.GET.get('include_shelves') in ('1', 'true', 'yes')
+            force_ref = request.GET.get('refresh') in ('1', 'true', 'yes')
+            try:
+                page = max(1, int(request.GET.get('page') or 1))
+            except ValueError:
+                page = 1
+            try:
+                per_page = max(1, min(200, int(request.GET.get('per_page') or 60)))
+            except ValueError:
+                per_page = 60
+
+            idx = get_video_catalog_index(force_refresh=force_ref)
+            rows_out = list(idx['rows'])
+
+            if only_interesting:
+                rows_out = [r for r in rows_out if r.get('is_interesting')]
+            if only_in_progress:
+                rows_out = [r for r in rows_out if (0.0 < float(r.get('progress_pct') or 0) < 99.5) or (float(r.get('position_sec') or 0) > 5 and float(r.get('progress_pct') or 0) < 99.5)]
+            if only_completed:
+                rows_out = [r for r in rows_out if float(r.get('progress_pct') or 0) >= 99.5]
+            if tag_filter:
+                tf_low = tag_filter.lower()
+                rows_out = [r for r in rows_out if any(t.lower() == tf_low for t in (r.get('tags') or []))]
+            if author_filter:
+                af_low = author_filter.lower()
+                rows_out = [r for r in rows_out if af_low in (r.get('authors') or '').lower()]
+            if publisher_filter:
+                pf_low = publisher_filter.lower()
+                rows_out = [r for r in rows_out if pf_low in (r.get('publisher') or '').lower()]
+            if q:
+                tokens = [t.lower() for t in q.split() if t.strip()]
+                rows_out = [
+                    r for r in rows_out
+                    if all(
+                        tok in f"{r.get('title', '')} {r.get('authors', '')} {r.get('publisher', '')} {r.get('isbn', '')} {' '.join(r.get('tags') or [])}".lower()
+                        for tok in tokens
+                    )
+                ]
+
+            if sort_mode == 'added':
+                rows_out.sort(key=lambda x: (-float(x.get('added_epoch') or 0.0), x['title'].lower()))
+            elif sort_mode == 'recent':
+                rows_out.sort(key=lambda x: (-float(x.get('updated_epoch') or 0.0), -float(x.get('added_epoch') or 0.0), x['title'].lower()))
+            elif sort_mode == 'author':
+                rows_out.sort(key=lambda x: ((x.get('authors') or '').lower(), x['title'].lower()))
+            elif sort_mode == 'lessons':
+                rows_out.sort(key=lambda x: (-int(x.get('lessons_count') or 0), x['title'].lower()))
+            else:
+                rows_out.sort(key=lambda x: x['title'].lower())
+
+            total = len(rows_out)
+            start_i = (page - 1) * per_page
+            page_items = rows_out[start_i : start_i + per_page]
+            resp_data = {
+                'ok': True,
+                'total': total,
+                'page': page,
+                'per_page': per_page,
+                'has_more': (start_i + per_page) < total,
+                'items': page_items,
+            }
+            if include_shelves:
+                resp_data['shelves'] = idx['shelves']
+            return Response(resp_data)
+
+        # 4. Single Video Course / Item detail
+        item = resolve_catalog_item_by_id_or_fallback(item_id)
+        if not item:
+            return Response({'ok': False, 'error': f'Video item not found: {item_id}'}, status=404)
+
+        f_list = list(item.files.all())
+        target_path = ''
+        for fl in f_list:
+            fp = str(fl.file_path or '')
+            if fl.library_name == 'Videos' or fp.startswith('/videos/') or (fl.file_format or '').upper().lstrip('.') in ('MP4', 'MKV', 'WEBM', 'M4V', 'MOV'):
+                target_path = fp
+                break
+        if not target_path and f_list:
+            target_path = str(f_list[0].file_path or '')
+
+        info = inspect_video_item(target_path)
+        if not info.get('ok'):
+            return Response(info, status=404)
+
+        cid_str = str(item.id)
+        lessons = [dict(l) for l in (info.get('lessons') or [])]
+        for l_obj in lessons:
+            l_obj['stream_url'] = f"/mylibrary/api/video/stream/?item_id={cid_str}&lesson={l_obj['index']}"
+
+        companion_pdfs = [dict(p) for p in (info.get('companion_pdfs') or [])]
+        for idx_p, p_obj in enumerate(companion_pdfs):
+            p_obj['pdf_url'] = f"/mylibrary/api/video/stream/?item_id={cid_str}&pdf={idx_p}"
+
+        canon_path = info.get('canonical_path') or target_path
+        bm_state = get_video_bookmark(cid_str, title=item.title or info.get('title') or '', file_path=canon_path, lessons_count=len(lessons))
+        comp_set = {int(x) for x in (bm_state.get('completed_lessons') or [])}
+        for l_obj in lessons:
+            l_obj['is_completed'] = l_obj['index'] in comp_set
+
+        wkey = compute_video_webdav_key(title=item.title or info.get('title') or '', file_path=canon_path, item_id=cid_str)
+        is_interesting = cid_str in set(get_interesting_item_ids())
+        custom_tags = get_all_video_custom_tags_map().get(cid_str, [])
+        pub_val = item.publisher or ('Packt Publishing' if 'packt' in canon_path.lower() else '')
+        tags_list = derive_video_tags(
+            item.title or info.get('title') or '',
+            item.description or info.get('description') or '',
+            pub_val,
+            custom_tags,
+        )
+        cover_url = f'/mylibrary/opds/cover/{cid_str}.jpg' if item.cover_thumbnail else (
+            item.cover_image_url or f'/mylibrary/opds/cover/{cid_str}.jpg'
+        )
+        return Response({
+            'ok': True,
+            'item_id': cid_str,
+            'webdav_key': wkey,
+            'title': item.title or info.get('title') or '',
+            'authors': (item.authors if item.authors and item.authors != 'Unknown Author' else info.get('authors')) or 'Unknown Author',
+            'publisher': pub_val,
+            'isbn': item.isbn or info.get('isbn') or '',
+            'cover_url': cover_url,
+            'file_path': canon_path,
+            'container_kind': info.get('container_kind') or 'file',
+            'is_interesting': is_interesting,
+            'tags': tags_list,
+            'description': (item.description or info.get('description') or '')[:1800],
+            'pub_year': item.pub_date.year if item.pub_date else None,
+            'total_size': info.get('total_size') or 0,
+            'total_duration_sec': info.get('total_duration_sec') or 0.0,
+            'formatted_duration': info.get('formatted_duration') or '',
+            'sections_count': info.get('sections_count') or 1,
+            'lessons_count': len(lessons),
+            'lessons': lessons,
+            'companion_pdfs': companion_pdfs,
+            'bookmark_state': bm_state,
+        })
+
+    def post(self, request):
+        import json as _json
+        import re as _re
+        from .opds import set_book_interesting
+        from .video_courses import (
+            delete_video_bookmark_pin,
+            get_video_webdav_dir,
+            invalidate_video_catalog_cache,
+            save_video_position,
+            set_video_custom_tag,
+            sync_nas_videos_to_bookdb,
+            toggle_video_lesson_completed,
+            update_video_bookmark_pin,
+        )
+
+        body = request.data if isinstance(request.data, dict) else {}
+        action = str(body.get('action') or 'save_position').strip().lower()
+
+        if action == 'sync_videos':
+            force = bool(body.get('force_refresh', False))
+            res = sync_nas_videos_to_bookdb(force_refresh=force)
+            _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
+            return Response(res)
+
+        if action == 'put_webdav_bookmark':
+            dav_dir = get_video_webdav_dir()
+            if not dav_dir:
+                return Response({'ok': False, 'error': 'WebDAV videos directory not mounted'}, status=500)
+            raw_key = str(body.get('video_key') or '').strip()
+            bm_obj = body.get('bookmark')
+            if not raw_key or not isinstance(bm_obj, dict):
+                return Response({'ok': False, 'error': 'video_key and bookmark object are required'}, status=400)
+            safe_key = _re.sub(r'[^a-zA-Z0-9._-]+', '_', raw_key).strip('_') or 'video'
+            try:
+                dav_dir.mkdir(parents=True, exist_ok=True)
+                dest = dav_dir / f'{safe_key}.json'
+                tmp = dav_dir / f'.{safe_key}.json.tmp'
+                tmp.write_text(_json.dumps(bm_obj, indent=2, ensure_ascii=False), encoding='utf-8')
+                tmp.replace(dest)
+                invalidate_video_catalog_cache()
+                return Response({'ok': True, 'video_key': safe_key})
+            except Exception as exc:
+                return Response({'ok': False, 'error': str(exc)}, status=500)
+
+        item_id = str(body.get('item_id') or '').strip()
+        if not item_id:
+            return Response({'ok': False, 'error': 'item_id is required'}, status=400)
+
+        if action == 'toggle_interesting':
+            raw_state = body.get('is_interesting')
+            target_state = None if raw_state is None else (str(raw_state).lower() in ('1', 'true', 'yes'))
+            res = set_book_interesting(item_id, target_state)
+            invalidate_video_catalog_cache()
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action == 'add_tag':
+            res = set_video_custom_tag(item_id, str(body.get('tag') or ''), remove=False)
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action == 'remove_tag':
+            res = set_video_custom_tag(item_id, str(body.get('tag') or ''), remove=True)
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action == 'toggle_lesson_completed':
+            comp_raw = body.get('completed')
+            comp_bool = None if comp_raw is None else (bool(comp_raw) if isinstance(comp_raw, bool) else str(comp_raw).lower() in ('1', 'true', 'yes'))
+            res = toggle_video_lesson_completed(
+                item_id=item_id,
+                lesson_index=int(body.get('lesson_index') or 0),
+                completed=comp_bool,
+                lessons_count=int(body.get('lessons_count') or 1),
+                title=str(body.get('title') or ''),
+                file_path=str(body.get('file_path') or ''),
+            )
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        if action == 'delete_bookmark':
+            bm_id = str(body.get('bookmark_id') or '').strip()
+            return Response(delete_video_bookmark_pin(item_id, bm_id))
+
+        if action == 'update_bookmark':
+            bm_id = str(body.get('bookmark_id') or '').strip()
+            return Response(update_video_bookmark_pin(item_id, bm_id, str(body.get('label') or ''), str(body.get('note') or '')))
+
+        label = str(body.get('label') or '').strip()
+        note = str(body.get('note') or '').strip()
+        if action == 'add_bookmark' and not label and not note:
+            label = 'Bookmarked Moment'
+
+        mark_done_raw = body.get('mark_lesson_completed')
+        mark_done = None if mark_done_raw is None else bool(mark_done_raw)
+
+        res = save_video_position(
+            item_id=item_id,
+            title=str(body.get('title') or ''),
+            file_path=str(body.get('file_path') or ''),
+            lesson_index=int(body.get('lesson_index') or 0),
+            lesson_title=str(body.get('lesson_title') or ''),
+            section_title=str(body.get('section_title') or ''),
+            position_sec=float(body.get('position_sec') or 0.0),
+            lesson_duration_sec=float(body.get('lesson_duration_sec') or 0.0),
+            lessons_count=int(body.get('lessons_count') or 1),
+            playback_rate=float(body.get('playback_rate') or 1.0),
+            mark_lesson_completed=mark_done,
+            bookmark_label=label,
+            bookmark_note=note,
+        )
+        return Response(res)
+
+
+class VideoStreamView(View):
+    """
+    HTTP 206 Byte-Range streaming endpoint (`/mylibrary/api/video/stream/?item_id=<uuid>&lesson=<idx>`)
+    for video lessons (including on-demand extraction from Packt Video `.zip` archives) and companion PDFs.
+    """
+
+    def get(self, request):
+        import urllib.parse
+        from django.http import Http404, StreamingHttpResponse
+        from .opds import resolve_catalog_item_by_id_or_fallback
+        from .video_courses import materialize_video_stream_target
+
+        item_id = (request.GET.get('item_id') or '').strip()
+        if not item_id:
+            raise Http404('item_id is required.')
+        item = resolve_catalog_item_by_id_or_fallback(item_id)
+        if not item:
+            raise Http404('Video item not found.')
+
+        f_list = list(item.files.all())
+        target_path = ''
+        for fl in f_list:
+            fp = str(fl.file_path or '')
+            if fl.library_name == 'Videos' or fp.startswith('/videos/') or (fl.file_format or '').upper().lstrip('.') in ('MP4', 'MKV', 'WEBM', 'M4V', 'MOV'):
+                target_path = fp
+                break
+        if not target_path and f_list:
+            target_path = str(f_list[0].file_path or '')
+
+        pdf_idx_str = request.GET.get('pdf')
+        if pdf_idx_str is not None and str(pdf_idx_str).isdigit():
+            phys_file, content_type, dl_name = materialize_video_stream_target(target_path, pdf_index=int(pdf_idx_str))
+        else:
+            try:
+                lesson_idx = int(request.GET.get('lesson') or 0)
+            except (ValueError, TypeError):
+                lesson_idx = 0
+            phys_file, content_type, dl_name = materialize_video_stream_target(target_path, lesson_index=lesson_idx)
+
+        if not phys_file or not phys_file.exists():
+            raise Http404('Video lesson or companion PDF not found on NAS.')
+
+        file_size = phys_file.stat().st_size
+        range_header = request.META.get('HTTP_RANGE', '').strip()
+
+        def _file_chunk_iterator(path_obj: Path, offset: int, length: int, chunk_sz: int = 131072):
+            with open(str(path_obj), 'rb') as fh:
+                fh.seek(offset)
+                rem = length
+                while rem > 0:
+                    data = fh.read(min(chunk_sz, rem))
+                    if not data:
+                        break
+                    rem -= len(data)
+                    yield data
+
+        if range_header and range_header.startswith('bytes='):
+            try:
+                range_spec = range_header.split('=', 1)[1].split(',')[0].strip()
+                start_s, end_s = range_spec.split('-', 1)
+                if start_s == '':
+                    suffix_len = int(end_s)
+                    start_b = max(0, file_size - suffix_len)
+                    end_b = file_size - 1
+                else:
+                    start_b = int(start_s)
+                    end_b = int(end_s) if end_s else (file_size - 1)
+                start_b = max(0, min(start_b, file_size - 1))
+                end_b = max(start_b, min(end_b, file_size - 1))
+                content_len = (end_b - start_b) + 1
+                resp = StreamingHttpResponse(
+                    _file_chunk_iterator(phys_file, start_b, content_len),
+                    status=206,
+                    content_type=content_type,
+                )
+                resp['Content-Length'] = str(content_len)
+                resp['Content-Range'] = f'bytes {start_b}-{end_b}/{file_size}'
+                resp['Accept-Ranges'] = 'bytes'
+                resp['Cache-Control'] = 'no-cache'
+                return resp
+            except Exception:
+                pass
+
+        resp = StreamingHttpResponse(
+            _file_chunk_iterator(phys_file, 0, file_size),
+            status=200,
+            content_type=content_type,
+        )
+        resp['Content-Length'] = str(file_size)
+        resp['Accept-Ranges'] = 'bytes'
+        enc_name = urllib.parse.quote(dl_name or phys_file.name)
+        disp = 'attachment' if request.GET.get('download') in ('1', 'true', 'yes') else 'inline'
+        resp['Content-Disposition'] = f'{disp}; filename="{dl_name or phys_file.name}"; filename*=UTF-8\'\'{enc_name}'
+        return resp
+
+
+class MusicJukeboxView(_VxSessionDispatchMixin, TemplateView):
+    """
+    Standalone On-Demand MP3 / Music Web Jukebox (`/mylibrary/music/`).
+    Isolated from BookDB so tens of thousands of songs never pollute book/author search or bookmarks.
+    """
+    template_name = 'catalog/music.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        from .mp3_music import get_music_catalog_index
+
+        idx = get_music_catalog_index(force_refresh=False)
+        context['music_summary'] = idx.get('summary') or {}
+        return context
+
+
+class MusicPlayerAPIView(APIView):
+    """
+    REST API endpoint (`/mylibrary/api/music/`) for the Web Music Jukebox & standalone
+    `MyLibrary Music` Android app (`com.mylibrary.music`):
+      - `GET ?app_update=1` / `GET ?app_apk=1`: OTA self-updater for `MyLibraryMusic.apk`
+      - `GET ?summary=1`: Counts & top genres
+      - `GET ?album_id=<id>&album_detail=1`: Full album object + ordered tracks list
+      - `GET ?mode=tracks|albums|artists&q=...&artist=...&genre=...&album_id=...&sort=...&page=1&per_page=80`
+      - `POST`:
+          * `action: "refresh"` — force rescan `/mp3s` & `/music`
+          * `action: "move_to_audiobooks"` — move/unpack an album folder or `.zip` into `/audiobooks`
+    """
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        import json as _json
+        import random as _random
+        from django.http import FileResponse
+        from .mp3_music import get_music_catalog_index, get_music_webdav_dir
+
+        if request.GET.get('app_update') in ('1', 'true', 'yes'):
+            dav_dir = get_music_webdav_dir()
+            ver_file = (dav_dir / 'version.json') if dav_dir else None
+            if not ver_file or not ver_file.exists():
+                return Response({'ok': False, 'error': 'No MyLibrary Music version.json published yet'}, status=404)
+            try:
+                vdata = _json.loads(ver_file.read_text(encoding='utf-8-sig'))
+            except Exception as exc:
+                return Response({'ok': False, 'error': f'Invalid version.json: {exc}'}, status=500)
+            vdata['ok'] = True
+            vdata['apk_url'] = '/mylibrary/api/music/?app_apk=1'
+            return Response(vdata)
+
+        if request.GET.get('app_apk') in ('1', 'true', 'yes'):
+            dav_dir = get_music_webdav_dir()
+            apk_file = (dav_dir / 'MyLibraryMusic.apk') if dav_dir else None
+            if not apk_file or not apk_file.exists():
+                return Response({'ok': False, 'error': 'MyLibraryMusic.apk not found'}, status=404)
+            resp = FileResponse(
+                open(str(apk_file), 'rb'),
+                content_type='application/vnd.android.package-archive',
+            )
+            resp['Content-Disposition'] = 'attachment; filename="MyLibraryMusic.apk"'
+            resp['Content-Length'] = str(apk_file.stat().st_size)
+            return resp
+
+        force_ref = request.GET.get('refresh') in ('1', 'true', 'yes')
+        idx = get_music_catalog_index(force_refresh=force_ref)
+        summary = idx.get('summary') or {}
+
+        if request.GET.get('summary') in ('1', 'true', 'yes'):
+            return Response({'ok': True, 'summary': summary})
+
+        album_id = (request.GET.get('album_id') or '').strip()
+        mode = (request.GET.get('mode') or '').strip().lower()
+        if album_id and (request.GET.get('album_detail') in ('1', 'true', 'yes') or not mode):
+            alb = (idx.get('album_by_id') or {}).get(album_id)
+            if not alb:
+                return Response({'ok': False, 'error': f'Album not found: {album_id}'}, status=404)
+            tr_map = idx.get('track_by_id') or {}
+            alb_tracks = [tr_map[tid] for tid in (alb.get('track_ids') or []) if tid in tr_map]
+            return Response({
+                'ok': True,
+                'album': alb,
+                'tracks': alb_tracks,
+                'total': len(alb_tracks),
+            })
+
+        mode = mode or 'tracks'
+        q = (request.GET.get('q') or '').strip()
+        artist_filter = (request.GET.get('artist') or '').strip()
+        genre_filter = (request.GET.get('genre') or '').strip()
+        container_filter = (request.GET.get('container') or '').strip().lower()
+        sort_mode = (request.GET.get('sort') or '').strip().lower()
+
+        try:
+            page = max(1, int(request.GET.get('page') or 1))
+        except ValueError:
+            page = 1
+        try:
+            per_page = max(1, min(500, int(request.GET.get('per_page') or 80)))
+        except ValueError:
+            per_page = 80
+
+        tokens = [t.lower() for t in q.split() if t.strip()]
+
+        if mode == 'artists':
+            rows = list(idx.get('artists') or [])
+            if tokens:
+                rows = [r for r in rows if all(tok in r['name'].lower() for tok in tokens)]
+            if sort_mode == 'name':
+                rows.sort(key=lambda r: r['name'].lower())
+            elif sort_mode == 'albums':
+                rows.sort(key=lambda r: (-r['albums_count'], -r['tracks_count'], r['name'].lower()))
+            total = len(rows)
+            start_i = (page - 1) * per_page
+            return Response({
+                'ok': True,
+                'mode': 'artists',
+                'total': total,
+                'page': page,
+                'per_page': per_page,
+                'has_more': (start_i + per_page) < total,
+                'items': rows[start_i : start_i + per_page],
+                'summary': summary if page == 1 else None,
+            })
+
+        if mode == 'albums':
+            rows = list(idx.get('albums') or [])
+            if container_filter in ('zip', 'folder', 'singles'):
+                rows = [r for r in rows if r.get('container_kind') == container_filter]
+            if artist_filter:
+                af_l = artist_filter.lower()
+                rows = [r for r in rows if af_l in (r.get('artist') or '').lower()]
+            if genre_filter:
+                gf_l = genre_filter.lower()
+                rows = [r for r in rows if gf_l in (r.get('genre') or '').lower()]
+            if tokens:
+                rows = [
+                    r for r in rows
+                    if all(
+                        tok in f"{r.get('title', '')} {r.get('artist', '')} {r.get('genre', '')} {r.get('year', '')} {r.get('rel_path', '')}".lower()
+                        for tok in tokens
+                    )
+                ]
+            if sort_mode in ('random', 'shuffle'):
+                _random.shuffle(rows)
+            elif sort_mode == 'artist':
+                rows.sort(key=lambda r: (0 if r.get('container_kind') == 'singles' else 1, (r.get('artist') or '').lower(), (r.get('title') or '').lower()))
+            elif sort_mode == 'recent':
+                rows.sort(key=lambda r: (-float(r.get('mtime') or 0.0), (r.get('title') or '').lower()))
+            elif sort_mode == 'tracks':
+                rows.sort(key=lambda r: (-int(r.get('tracks_count') or 0), (r.get('title') or '').lower()))
+            elif sort_mode == 'year':
+                rows.sort(key=lambda r: (0 if r.get('year') else 1, -(int(r['year']) if str(r.get('year') or '').isdigit() else 0), (r.get('title') or '').lower()))
+            else:
+                rows.sort(key=lambda r: (0 if r.get('container_kind') == 'singles' else 1, (r.get('title') or '').lower()))
+
+            total = len(rows)
+            start_i = (page - 1) * per_page
+            return Response({
+                'ok': True,
+                'mode': 'albums',
+                'total': total,
+                'page': page,
+                'per_page': per_page,
+                'has_more': (start_i + per_page) < total,
+                'items': rows[start_i : start_i + per_page],
+                'summary': summary if page == 1 else None,
+            })
+
+        # Default: mode == 'tracks'
+        rows = list(idx.get('tracks') or [])
+        if album_id:
+            rows = [r for r in rows if r.get('album_id') == album_id]
+        if container_filter in ('zip', 'folder', 'file'):
+            rows = [r for r in rows if r.get('container_kind') == container_filter]
+        if artist_filter:
+            af_l = artist_filter.lower()
+            rows = [r for r in rows if af_l == (r.get('artist') or '').lower() or af_l in (r.get('artist') or '').lower()]
+        if genre_filter:
+            gf_l = genre_filter.lower()
+            rows = [r for r in rows if gf_l == (r.get('genre') or '').lower() or gf_l in (r.get('genre') or '').lower()]
+        if tokens:
+            rows = [
+                r for r in rows
+                if all(
+                    tok in f"{r.get('title', '')} {r.get('artist', '')} {r.get('album', '')} {r.get('genre', '')} {r.get('year', '')}".lower()
+                    for tok in tokens
+                )
+            ]
+
+        if sort_mode in ('random', 'shuffle'):
+            _random.shuffle(rows)
+        elif sort_mode == 'title':
+            rows.sort(key=lambda r: ((r.get('title') or '').lower(), (r.get('artist') or '').lower()))
+        elif sort_mode == 'album':
+            rows.sort(key=lambda r: ((r.get('album') or '').lower(), int(r.get('track_num') or 0), (r.get('title') or '').lower()))
+        elif sort_mode == 'recent':
+            rows.sort(key=lambda r: (-float(r.get('mtime') or 0.0), (r.get('artist') or '').lower(), (r.get('title') or '').lower()))
+        elif sort_mode == 'year':
+            rows.sort(key=lambda r: (0 if r.get('year') else 1, -(int(r['year']) if str(r.get('year') or '').isdigit() else 0), (r.get('artist') or '').lower(), (r.get('title') or '').lower()))
+        else:
+            # Default: Artist -> Album -> Track# -> Title
+            rows.sort(key=lambda r: ((r.get('artist') or '').lower(), (r.get('album') or '').lower(), int(r.get('track_num') or 0), (r.get('title') or '').lower()))
+
+        total = len(rows)
+        start_i = (page - 1) * per_page
+        return Response({
+            'ok': True,
+            'mode': 'tracks',
+            'total': total,
+            'page': page,
+            'per_page': per_page,
+            'has_more': (start_i + per_page) < total,
+            'items': rows[start_i : start_i + per_page],
+            'summary': summary if page == 1 else None,
+        })
+
+    def post(self, request):
+        from .mp3_music import get_music_catalog_index, promote_music_album_to_audiobooks
+
+        body = request.data if isinstance(request.data, dict) else {}
+        action = str(body.get('action') or '').strip().lower()
+
+        if action in ('refresh', 'sync', 'rescan'):
+            idx = get_music_catalog_index(force_refresh=True)
+            return Response({'ok': True, 'summary': idx.get('summary') or {}})
+
+        if action == 'move_to_audiobooks':
+            album_id = str(body.get('album_id') or '').strip()
+            if not album_id:
+                return Response({'ok': False, 'error': 'album_id is required'}, status=400)
+            res = promote_music_album_to_audiobooks(album_id)
+            return Response(res, status=200 if res.get('ok') else 400)
+
+        return Response({'ok': False, 'error': f'Unknown action: {action}'}, status=400)
+
+
+class MusicStreamView(View):
+    """
+    HTTP 206 Byte-Range streaming endpoint (`/mylibrary/api/music/stream/?track_id=<id>`)
+    for loose MP3s, album folder tracks, and zero-setup on-demand `.zip` album tracks.
+    """
+
+    def get(self, request):
+        import urllib.parse
+        from django.http import Http404, StreamingHttpResponse
+        from .mp3_music import materialize_music_track_stream
+
+        track_id = (request.GET.get('track_id') or '').strip()
+        if not track_id:
+            raise Http404('track_id is required.')
+
+        phys_file, content_type, dl_name = materialize_music_track_stream(track_id)
+        if not phys_file or not phys_file.exists():
+            raise Http404('Music track not found on NAS.')
+
+        file_size = phys_file.stat().st_size
+        range_header = request.META.get('HTTP_RANGE', '').strip()
+
+        def _file_chunk_iterator(path_obj: Path, offset: int, length: int, chunk_sz: int = 131072):
+            with open(str(path_obj), 'rb') as fh:
+                fh.seek(offset)
+                rem = length
+                while rem > 0:
+                    data = fh.read(min(chunk_sz, rem))
+                    if not data:
+                        break
+                    rem -= len(data)
+                    yield data
+
+        if range_header and range_header.startswith('bytes='):
+            try:
+                range_spec = range_header.split('=', 1)[1].split(',')[0].strip()
+                start_s, end_s = range_spec.split('-', 1)
+                if start_s == '':
+                    suffix_len = int(end_s)
+                    start_b = max(0, file_size - suffix_len)
+                    end_b = file_size - 1
+                else:
+                    start_b = int(start_s)
+                    end_b = int(end_s) if end_s else (file_size - 1)
+                start_b = max(0, min(start_b, file_size - 1))
+                end_b = max(start_b, min(end_b, file_size - 1))
+                content_len = (end_b - start_b) + 1
+                resp = StreamingHttpResponse(
+                    _file_chunk_iterator(phys_file, start_b, content_len),
+                    status=206,
+                    content_type=content_type,
+                )
+                resp['Content-Length'] = str(content_len)
+                resp['Content-Range'] = f'bytes {start_b}-{end_b}/{file_size}'
+                resp['Accept-Ranges'] = 'bytes'
+                resp['Cache-Control'] = 'public, max-age=3600'
+                return resp
+            except Exception:
+                pass
+
+        resp = StreamingHttpResponse(
+            _file_chunk_iterator(phys_file, 0, file_size),
+            status=200,
+            content_type=content_type,
+        )
+        resp['Content-Length'] = str(file_size)
+        resp['Accept-Ranges'] = 'bytes'
+        safe_dl = re.sub(r'[\r\n"\\]+', '_', dl_name or phys_file.name)
+        enc_name = urllib.parse.quote(safe_dl)
+        disp = 'attachment' if request.GET.get('download') in ('1', 'true', 'yes') else 'inline'
+        resp['Content-Disposition'] = f'{disp}; filename="{safe_dl}"; filename*=UTF-8\'\'{enc_name}'
+        return resp
+
+
+class MusicCoverView(View):
+    """
+    Album & Track Cover Art endpoint (`/mylibrary/api/music/cover/?album_id=<id>` or `?track_id=<id>`).
+    Extracts folder/zip cover images or embedded ID3v2 APIC artwork and caches on disk.
+    """
+
+    def get(self, request):
+        from django.http import Http404, HttpResponse
+        from .mp3_music import extract_music_cover_bytes
+
+        album_id = (request.GET.get('album_id') or '').strip()
+        track_id = (request.GET.get('track_id') or '').strip()
+        raw = extract_music_cover_bytes(album_id=album_id, track_id=track_id)
+        if not raw:
+            raise Http404('No cover art available.')
+
+        if raw[:8] == b'\x89PNG\r\n\x1a\n':
+            ctype = 'image/png'
+        elif raw[:4] == b'RIFF':
+            ctype = 'image/webp'
+        else:
+            ctype = 'image/jpeg'
+
+        resp = HttpResponse(raw, content_type=ctype)
+        resp['Cache-Control'] = 'public, max-age=86400'
+        return resp
+
 
 
 

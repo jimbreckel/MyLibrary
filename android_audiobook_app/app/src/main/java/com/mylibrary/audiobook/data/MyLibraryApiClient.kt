@@ -408,6 +408,50 @@ class MyLibraryApiClient(
         }
     }
 
+    suspend fun regenerateSceneOnServer(
+        itemId: String,
+        sceneId: String,
+        customPrompt: String = "",
+    ): Result<Unit> = withServerFailover { base ->
+        val body = JSONObject().apply {
+            put("action", "regenerate_scene")
+            put("item_id", itemId)
+            put("scene_id", sceneId)
+            put("custom_prompt", customPrompt.trim())
+        }.toString().toRequestBody(jsonType)
+        val longClient = httpClient.newBuilder()
+            .callTimeout(75, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(70, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder().url("$base/api/illustrations/").post(body).build()
+        longClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || json?.optBoolean("ok", false) != true) {
+                throw IOException(json?.optString("error")?.ifBlank { null } ?: "Regenerate HTTP ${resp.code}")
+            }
+        }
+    }
+
+    suspend fun deleteSceneOnServer(
+        itemId: String,
+        sceneId: String,
+    ): Result<Unit> = withServerFailover { base ->
+        val body = JSONObject().apply {
+            put("action", "delete_scene")
+            put("item_id", itemId)
+            put("scene_id", sceneId)
+        }.toString().toRequestBody(jsonType)
+        val req = Request.Builder().url("$base/api/illustrations/").post(body).build()
+        httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = runCatching { JSONObject(raw) }.getOrNull()
+            if (!resp.isSuccessful || json?.optBoolean("ok", false) != true) {
+                throw IOException(json?.optString("error")?.ifBlank { null } ?: "Remove scene HTTP ${resp.code}")
+            }
+        }
+    }
+
     suspend fun toggleInterestingOnServer(itemId: String, targetState: Boolean? = null): Result<Boolean> =
         withServerFailover { base ->
             val body = JSONObject().apply {

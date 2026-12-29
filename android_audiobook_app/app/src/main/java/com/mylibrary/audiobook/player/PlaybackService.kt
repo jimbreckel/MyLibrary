@@ -265,9 +265,11 @@ class PlaybackService : MediaLibraryService() {
 
     private suspend fun loadBooksForNode(app: MyLibraryAudioApp?, nodeId: String): List<Audiobook> {
         if (app == null) return emptyList()
+        val curSettings = app.settingsStore.current
         val localBms = app.bookmarkRepository.loadAllLocal()
-        val offline = app.downloader.listDownloadedBooks(localBms) +
-            app.localScanner.scanLocalDownloads(localBms)
+        val offline = (app.downloader.listDownloadedBooks(localBms) +
+            app.localScanner.scanLocalDownloads(localBms))
+            .filterNot { curSettings.isBookHidden(it) }
 
         return when (nodeId) {
             NODE_DOWNLOADS -> offline

@@ -848,6 +848,13 @@ const initCatalogSearch = () => {
         // Cover Image
         const coverImg = document.getElementById('modal-cover');
         const coverFallback = document.getElementById('modal-cover-fallback');
+        const upperType = String(type || '').toUpperCase();
+        if (coverFallback) {
+            const fbIcon = upperType === 'VIDEO' ? 'fa-film'
+                : (['AUDIOBOOK', 'AUDIBLE'].includes(upperType) ? 'fa-headphones'
+                    : (upperType === 'MAGAZINE' ? 'fa-newspaper' : 'fa-book'));
+            coverFallback.className = `fa-solid ${fbIcon} card-icon-fallback`;
+        }
         if (cover) {
             coverImg.src = cover;
             coverImg.style.display = 'block';
@@ -1341,12 +1348,24 @@ const initCatalogSearch = () => {
         overlay.offsetHeight;
         overlay.classList.add('active');
 
-        // Always show Table of Contents section in View Details for all item types (Books, Periodicals, Kindle, etc.)
+        // Always show Table of Contents section in View Details for all item types (Books, Periodicals, Kindle, Videos, etc.)
+        const playVidBtn = document.getElementById('modal-btn-play-video');
+        const isVideoModalItem = String(type || '').toUpperCase() === 'VIDEO' ||
+            filesData.some(f => String(f.file_path || '').startsWith('/videos/') || f.library_name === 'Videos' || /^(MP4|MKV|WEBM|M4V|MOV)$/i.test(String(f.file_format || f.format || '')));
+        if (playVidBtn) {
+            playVidBtn.style.display = (isVideoModalItem && filesData.length > 0) ? 'inline-flex' : 'none';
+        }
         const playAbBtn = document.getElementById('modal-btn-play-audiobook');
         const isAb = String(type || '').toUpperCase() === 'AUDIOBOOK' ||
             filesData.some(f => String(f.file_path || '').startsWith('/audiobooks/') || /^(M4B|MP3|M4A|OPUS|OGG|FLAC|WAV|AAC)$/i.test(String(f.file_format || f.format || '')));
         if (playAbBtn) {
             playAbBtn.style.display = isAb ? 'inline-flex' : 'none';
+        }
+        const modalIllusBtn = document.getElementById('modal-btn-illustrate');
+        const modalIllusDrawer = document.getElementById('modal-illustrate-drawer');
+        if (modalIllusDrawer) modalIllusDrawer.style.display = 'none';
+        if (modalIllusBtn) {
+            modalIllusBtn.style.display = (isVideoModalItem || isAb) ? 'none' : 'inline-flex';
         }
         const modalSyncBtn = document.getElementById('modal-btn-bookmark-sync');
         const modalSyncDrawer = document.getElementById('modal-bookmark-sync-drawer');
@@ -1358,34 +1377,69 @@ const initCatalogSearch = () => {
         const modalRtmDrawer = document.getElementById('modal-read-to-me-drawer');
         if (modalRtmDrawer) modalRtmDrawer.style.display = 'none';
         const isMagItem = String(type || '').toUpperCase() === 'MAGAZINE';
-        const hasTtsFile = filesData.some(f => {
+        const hasTtsFile = !isVideoModalItem && filesData.some(f => {
             const fmt = String(f.file_format || f.format || '').toUpperCase().replace(/^\./, '');
             const fn = String(f.file_name || f.file_path || '').toLowerCase();
             return fmt === 'EPUB' || fmt === 'PDF' || fmt === 'TXT' || fn.endsWith('.epub') || fn.endsWith('.pdf') || fn.endsWith('.txt');
         });
         const hasAudioCounterpart = counterpartKind === 'audiobook';
         if (modalRtmBtn) {
-            modalRtmBtn.style.display = (!isAb && !isMagItem && !hasAudioCounterpart && hasTtsFile) ? 'inline-flex' : 'none';
-            if (!isAb && !isMagItem && hasTtsFile && itemId && typeof window.checkModalReadToMeStatus === 'function') {
+            modalRtmBtn.style.display = (!isAb && !isVideoModalItem && !isMagItem && !hasAudioCounterpart && hasTtsFile) ? 'inline-flex' : 'none';
+            if (!isAb && !isVideoModalItem && !isMagItem && hasTtsFile && itemId && typeof window.checkModalReadToMeStatus === 'function') {
                 window.checkModalReadToMeStatus(itemId);
             }
         }
         const magTocSec = document.getElementById('modal-magazine-toc-section');
-        if (magTocSec) {
-            magTocSec.style.display = 'block';
-            if (itemId && typeof window.loadMagazineTocIntoModal === 'function') {
-                window.loadMagazineTocIntoModal(itemId);
-            }
-        }
         const synExtractTocBtn = document.getElementById('modal-btn-synopsis-extract-toc');
-        if (synExtractTocBtn) {
-            synExtractTocBtn.disabled = false;
-            synExtractTocBtn.innerHTML = `<i class="fa-solid fa-list-ol"></i> Extract Table of Contents`;
-        }
         const secExtractTocBtn = document.getElementById('modal-btn-extract-toc');
-        if (secExtractTocBtn) {
-            secExtractTocBtn.disabled = false;
-            secExtractTocBtn.innerHTML = `<i class="fa-solid fa-list-ol"></i> Extract Table of Contents`;
+        if (isVideoModalItem) {
+            if (synExtractTocBtn) synExtractTocBtn.style.display = 'none';
+            if (secExtractTocBtn) secExtractTocBtn.style.display = 'none';
+            if (magTocSec) {
+                magTocSec.style.display = 'block';
+                const bodyEl = document.getElementById('modal-mag-toc-body');
+                const badgeEl = document.getElementById('modal-mag-toc-badge');
+                if (bodyEl && itemId) {
+                    bodyEl.style.display = 'block';
+                    bodyEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin" style="color:#38bdf8;"></i> Loading video lessons…`;
+                    fetch(`${BASE_PREFIX}/api/video/?item_id=${encodeURIComponent(itemId)}`)
+                        .then(r => r.json())
+                        .then(d => {
+                            const lessons = (d && d.ok && Array.isArray(d.lessons)) ? d.lessons : [];
+                            if (badgeEl) badgeEl.textContent = lessons.length ? `(${lessons.length} lesson${lessons.length === 1 ? '' : 's'})` : '';
+                            if (!lessons.length) {
+                                bodyEl.style.display = 'none';
+                                return;
+                            }
+                            let lastS = '';
+                            bodyEl.innerHTML = lessons.map((l, idx) => {
+                                const secHdr = (l.section_title && l.section_title !== lastS)
+                                    ? `<div style="font-size:0.71rem; font-weight:800; color:#7dd3fc; text-transform:uppercase; margin-top:${idx > 0 ? '0.45rem' : '0'}; margin-bottom:0.2rem;">${escapeHtml(lastS = l.section_title)}</div>`
+                                    : '';
+                                const durStr = l.formatted_duration ? `<span style="color:#94a3b8; font-size:0.73rem; margin-left:auto;">${escapeHtml(l.formatted_duration)}</span>` : '';
+                                return `${secHdr}<div onclick="const ov=document.getElementById('modal-overlay'); if(ov){ov.classList.remove('active'); ov.style.display='none';} if(window.openVideoPlayer){window.openVideoPlayer('${escapeJsString(itemId)}').then(()=>{ if(window.vpLoadLesson) window.vpLoadLesson(${idx}, 0, false); });}" style="display:flex; align-items:center; gap:0.45rem; padding:0.32rem 0.5rem; border-radius:6px; cursor:pointer; background:rgba(30,41,59,0.55); border:1px solid rgba(255,255,255,0.06); margin-bottom:0.25rem;"><i class="fa-solid fa-circle-play" style="color:#38bdf8; font-size:0.78rem;"></i><span style="font-weight:600; color:#f8fafc;">${escapeHtml(l.title)}</span>${durStr}</div>`;
+                            }).join('');
+                        })
+                        .catch(() => { bodyEl.style.display = 'none'; });
+                }
+            }
+        } else {
+            if (synExtractTocBtn) {
+                synExtractTocBtn.style.display = 'inline-flex';
+                synExtractTocBtn.disabled = false;
+                synExtractTocBtn.innerHTML = `<i class="fa-solid fa-list-ol"></i> Extract Table of Contents`;
+            }
+            if (secExtractTocBtn) {
+                secExtractTocBtn.style.display = 'inline-flex';
+                secExtractTocBtn.disabled = false;
+                secExtractTocBtn.innerHTML = `<i class="fa-solid fa-list-ol"></i> Extract Table of Contents`;
+            }
+            if (magTocSec) {
+                magTocSec.style.display = 'block';
+                if (itemId && typeof window.loadMagazineTocIntoModal === 'function') {
+                    window.loadMagazineTocIntoModal(itemId);
+                }
+            }
         }
     };
 
@@ -1972,13 +2026,17 @@ const initCatalogSearch = () => {
             drawer._peekCtx = { itemId: targetItemId, fileId, filePath: targetFilePath };
             const textBody = document.getElementById('modal-peek-text-body');
             const imgStrip = document.getElementById('modal-peek-images-strip');
+            const vidWrap = document.getElementById('modal-peek-video-wrap');
+            const peekTitleLbl = document.getElementById('modal-peek-title-label');
             const tabsEl = document.getElementById('modal-peek-section-tabs');
             const isbnsBar = document.getElementById('modal-peek-isbns-bar');
             const metaInfo = document.getElementById('modal-peek-meta-info');
             const rawLink = document.getElementById('modal-peek-raw-link');
 
-            if (textBody) textBody.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Reading pages, cover images, and front matter from book file on NAS...`;
+            if (textBody) textBody.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Loading preview from NAS...`;
             if (imgStrip) { imgStrip.style.display = 'none'; imgStrip.innerHTML = ''; }
+            if (vidWrap) { vidWrap.style.display = 'none'; vidWrap.innerHTML = ''; }
+            if (peekTitleLbl) peekTitleLbl.innerHTML = `<i class="fa-solid fa-book-open-reader"></i> Peek Inside Book`;
             if (tabsEl) tabsEl.innerHTML = '';
             if (isbnsBar) { isbnsBar.style.display = 'none'; isbnsBar.innerHTML = ''; }
             if (metaInfo) metaInfo.textContent = '';
@@ -2012,40 +2070,83 @@ const initCatalogSearch = () => {
                         return;
                     }
                     drawer.dataset.loadedFor = key;
-                    if (metaInfo) {
-                        metaInfo.textContent = `${res.file_name || ''} (${res.file_ext} • ${res.file_size_mb} MB • ${res.total_sections || 0} pages/sections)`;
+                    if (res.is_video_preview && peekTitleLbl) {
+                        peekTitleLbl.innerHTML = `<i class="fa-solid fa-film"></i> Peek Inside Video`;
                     }
-                    if (rawLink && res.raw_stream_url) {
+                    if (metaInfo) {
+                        const secLbl = res.is_video_preview
+                            ? `${res.lessons_count || 1} lesson(s)${res.formatted_duration ? ' • ' + res.formatted_duration : ''}`
+                            : `${res.total_sections || 0} pages/sections`;
+                        metaInfo.textContent = `${res.file_name || ''} (${res.file_ext} • ${res.file_size_mb} MB • ${secLbl})`;
+                    }
+                    if (rawLink && res.raw_stream_url && !res.is_video_preview) {
                         rawLink.href = res.raw_stream_url;
                         rawLink.style.display = 'inline-flex';
                     }
 
-                    if (isbnsBar && Array.isArray(res.detected_isbns) && res.detected_isbns.length > 0) {
-                        isbnsBar.style.display = 'flex';
-                        isbnsBar.innerHTML = `<span style="color:#94a3b8;"><i class="fa-solid fa-barcode" style="color:#4ade80;"></i> ISBNs found inside book:</span>` +
-                            res.detected_isbns.map(isbn =>
-                                `<button type="button" onclick="window.enrichModalFromPeekIsbn('${escapeJsString(isbn)}', this)" style="background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.45); color:#4ade80; border-radius:999px; padding:0.12rem 0.55rem; font-family:monospace; font-size:0.73rem; font-weight:700; cursor:pointer;" title="Click to enrich this book using ISBN ${escapeHtml(isbn)}"><i class="fa-solid fa-wand-magic-sparkles"></i> Enrich with ${escapeHtml(isbn)}</button>`
-                            ).join('');
-                    }
-
-                    if (imgStrip && Array.isArray(res.images) && res.images.length > 0) {
+                    const renderPeekImagesStrip = (imgsList) => {
+                        if (!imgStrip || !Array.isArray(imgsList) || imgsList.length === 0) return;
                         imgStrip.style.display = 'flex';
-                        imgStrip.innerHTML = res.images.map((img, i) => `
-                            <div style="flex:0 0 auto; width:132px; background:rgba(15,23,42,0.9); border:1px solid rgba(255,255,255,0.14); border-radius:8px; padding:0.35rem; display:flex; flex-direction:column; align-items:center; gap:0.25rem;">
-                                <img src="${img.data_uri}" alt="${escapeHtml(img.label)}" onclick="window.open().document.write('<body style=\\'margin:0;background:#0f172a;display:flex;justify-content:center;align-items:center;min-height:100vh;\\'><img src=\\'${img.data_uri}\\' style=\\'max-width:95vw;max-height:95vh;\\'></body>')" style="width:100%; height:160px; object-fit:contain; border-radius:5px; cursor:zoom-in; background:#020617;" title="Click to view full size: ${escapeHtml(img.label)}">
+                        imgStrip.innerHTML = imgsList.map((img, i) => `
+                            <div style="flex:0 0 auto; width:148px; background:rgba(15,23,42,0.9); border:1px solid rgba(255,255,255,0.14); border-radius:8px; padding:0.35rem; display:flex; flex-direction:column; align-items:center; gap:0.25rem;">
+                                <img src="${img.data_uri}" alt="${escapeHtml(img.label)}" onclick="window.open().document.write('<body style=\\'margin:0;background:#0f172a;display:flex;justify-content:center;align-items:center;min-height:100vh;\\'><img src=\\'${img.data_uri}\\' style=\\'max-width:95vw;max-height:95vh;\\'></body>')" style="width:100%; height:110px; object-fit:contain; border-radius:5px; cursor:zoom-in; background:#020617;" title="Click to view full size: ${escapeHtml(img.label)}">
                                 <span style="font-size:0.66rem; color:#94a3b8; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%;">${escapeHtml(img.label)}</span>
                                 <div style="display:flex; flex-direction:column; gap:0.22rem; width:100%;">
                                     <button type="button" onclick="window.useModalPeekCover(${i}, this)" style="width:100%; background:rgba(56,189,248,0.15); border:1px solid rgba(56,189,248,0.38); color:#38bdf8; border-radius:4px; font-size:0.65rem; font-weight:600; padding:0.15rem 0.3rem; cursor:pointer;">Use as Cover</button>
-                                    <button type="button" onclick="window.modalPeekAiReevaluate(${i}, this)" style="width:100%; background:rgba(168,85,247,0.2); border:1px solid rgba(168,85,247,0.48); color:#e9d5ff; border-radius:4px; font-size:0.65rem; font-weight:700; padding:0.16rem 0.3rem; cursor:pointer;" title="Have Gemini AI Vision inspect this page image to identify the book and re-evaluate enrichment"><i class="fa-solid fa-wand-magic-sparkles"></i> AI Re-Evaluate</button>
+                                    <button type="button" onclick="window.modalPeekAiReevaluate(${i}, this)" style="width:100%; background:rgba(168,85,247,0.2); border:1px solid rgba(168,85,247,0.48); color:#e9d5ff; border-radius:4px; font-size:0.65rem; font-weight:700; padding:0.16rem 0.3rem; cursor:pointer;" title="Have Gemini AI Vision inspect this frame/image"><i class="fa-solid fa-wand-magic-sparkles"></i> AI Re-Evaluate</button>
                                 </div>
                             </div>
                         `).join('');
-                        drawer._previewImages = res.images;
+                        drawer._previewImages = imgsList;
+                    };
+
+                    if (res.is_video_preview && res.video_stream_url && vidWrap) {
+                        vidWrap.style.display = 'block';
+                        const vId = res.item_id || targetItemId;
+                        vidWrap.innerHTML = `
+                            <div style="display:flex; flex-direction:column; gap:0.5rem;">
+                                <video id="modal-peek-video-el" src="${escapeHtml(res.video_stream_url)}" controls preload="metadata" style="width:100%; max-height:320px; background:#000; border-radius:7px;"></video>
+                                <div style="display:flex; flex-wrap:wrap; gap:0.45rem; align-items:center; justify-content:space-between;">
+                                    <span style="font-size:0.73rem; color:#94a3b8;">Scrub to any frame and click <strong>Capture Current Frame as Cover</strong>, or pick an auto-sampled frame below:</span>
+                                    <div style="display:flex; gap:0.4rem; flex-wrap:wrap;">
+                                        <button type="button" onclick="window.capturePeekVideoFrameAsCover(this)" style="background:rgba(56,189,248,0.2); border:1px solid rgba(56,189,248,0.55); color:#7dd3fc; border-radius:6px; padding:0.25rem 0.6rem; font-size:0.73rem; font-weight:700; cursor:pointer;">
+                                            <i class="fa-solid fa-camera"></i> Capture Current Frame as Cover
+                                        </button>
+                                        <button type="button" onclick="const ov=document.getElementById('modal-overlay'); if(ov){ov.classList.remove('active'); ov.style.display='none';} if(window.openVideoPlayer) window.openVideoPlayer('${escapeJsString(vId)}');" style="background:rgba(16,185,129,0.2); border:1px solid rgba(52,211,153,0.55); color:#6ee7b7; border-radius:6px; padding:0.25rem 0.6rem; font-size:0.73rem; font-weight:700; cursor:pointer;">
+                                            <i class="fa-solid fa-film"></i> Open Full Video Player
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        `;
+                        // Sample 4 frames over HTTP 206 Byte-Range and merge into the frame strip!
+                        if (typeof window.sampleVideoFramesAsObjects === 'function') {
+                            window.sampleVideoFramesAsObjects(res.video_stream_url, [0.10, 0.35, 0.60, 0.85]).then((sampled) => {
+                                const combined = [...(Array.isArray(res.images) ? res.images : []), ...sampled];
+                                if (combined.length > 0) renderPeekImagesStrip(combined);
+                            });
+                        }
+                    }
+
+                    if (isbnsBar && Array.isArray(res.detected_isbns) && res.detected_isbns.length > 0) {
+                        isbnsBar.style.display = 'flex';
+                        isbnsBar.innerHTML = `<span style="color:#94a3b8;"><i class="fa-solid fa-barcode" style="color:#4ade80;"></i> ISBNs found:</span>` +
+                            res.detected_isbns.map(isbn =>
+                                `<button type="button" onclick="window.enrichModalFromPeekIsbn('${escapeJsString(isbn)}', this)" style="background:rgba(74,222,128,0.16); border:1px solid rgba(74,222,128,0.45); color:#4ade80; border-radius:999px; padding:0.12rem 0.55rem; font-family:monospace; font-size:0.73rem; font-weight:700; cursor:pointer;" title="Click to enrich using ISBN ${escapeHtml(isbn)}"><i class="fa-solid fa-wand-magic-sparkles"></i> Enrich with ${escapeHtml(isbn)}</button>`
+                            ).join('');
+                    }
+
+                    if (Array.isArray(res.images) && res.images.length > 0) {
+                        renderPeekImagesStrip(res.images);
                     }
 
                     modalPeekPages = Array.isArray(res.pages) ? res.pages : [];
                     if (modalPeekPages.length === 0) {
-                        if (textBody) textBody.textContent = 'No extractable text found in the front matter (scanned image PDF — inspect the page images above or click Open Full File).';
+                        if (textBody) {
+                            textBody.textContent = res.is_video_preview
+                                ? 'Standalone video file — use the inline video player & sampled frames above, or click AI Generate Description / AI Generate Title & Author to analyze video frames with Gemini Vision.'
+                                : 'No extractable text found in the front matter (scanned image PDF — inspect the page images above or click Open Full File).';
+                        }
                     } else {
                         if (tabsEl) {
                             tabsEl.innerHTML = modalPeekPages.map((p, idx) => `
@@ -4146,7 +4247,95 @@ const initCatalogSearch = () => {
         }
     }
 
-    window.generateAiDescriptionForItem = function ({ itemId = '', fileId = '', filePath = '', mode = 'modal', btn = null } = {}) {
+    // Fast client-side HTTP 206 Byte-Range video frame sampler for Peek Inside & Gemini Multimodal AI Vision
+    window.sampleVideoFramesAsObjects = function (streamUrl, fractions = [0.12, 0.42, 0.72]) {
+        return new Promise((resolve) => {
+            if (!streamUrl) { resolve([]); return; }
+            const v = document.createElement('video');
+            v.muted = true;
+            v.playsInline = true;
+            v.preload = 'metadata';
+            v.crossOrigin = 'same-origin';
+            const results = [];
+            let finished = false;
+            const cleanup = () => {
+                if (finished) return;
+                finished = true;
+                try { v.pause(); v.removeAttribute('src'); v.load(); } catch (_) {}
+                resolve(results);
+            };
+            const timer = setTimeout(cleanup, 9000);
+            v.onerror = () => { clearTimeout(timer); cleanup(); };
+            v.onloadedmetadata = async () => {
+                const dur = Number(v.duration || 0);
+                if (!dur || !isFinite(dur) || dur <= 0.2) {
+                    clearTimeout(timer);
+                    cleanup();
+                    return;
+                }
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                for (const frac of fractions) {
+                    const targetSec = Math.max(0.2, Math.min(dur - 0.1, dur * frac));
+                    const ok = await new Promise((resSeek) => {
+                        const t = setTimeout(() => resSeek(false), 2400);
+                        v.onseeked = () => { clearTimeout(t); resSeek(true); };
+                        try { v.currentTime = targetSec; } catch (_) { clearTimeout(t); resSeek(false); }
+                    });
+                    if (ok && v.videoWidth > 0 && v.videoHeight > 0 && ctx) {
+                        const scale = Math.min(1, 680 / Math.max(v.videoWidth, v.videoHeight));
+                        canvas.width = Math.max(16, Math.round(v.videoWidth * scale));
+                        canvas.height = Math.max(16, Math.round(v.videoHeight * scale));
+                        ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+                        const mins = Math.floor(targetSec / 60);
+                        const secs = String(Math.floor(targetSec % 60)).padStart(2, '0');
+                        results.push({
+                            label: `Frame @ ${mins}:${secs}`,
+                            data_uri: canvas.toDataURL('image/jpeg', 0.82),
+                        });
+                    }
+                }
+                clearTimeout(timer);
+                cleanup();
+            };
+            v.src = streamUrl;
+        });
+    };
+
+    window.capturePeekVideoFrameAsCover = function (btnEl) {
+        const vid = document.getElementById('modal-peek-video-el');
+        const active = window._activeModalItem || {};
+        if (!vid || !vid.videoWidth || !active.itemId) return;
+        const canvas = document.createElement('canvas');
+        const scale = Math.min(1, 720 / Math.max(vid.videoWidth, vid.videoHeight));
+        canvas.width = Math.round(vid.videoWidth * scale);
+        canvas.height = Math.round(vid.videoHeight * scale);
+        canvas.getContext('2d').drawImage(vid, 0, 0, canvas.width, canvas.height);
+        const dataUri = canvas.toDataURL('image/jpeg', 0.86);
+        const drawer = document.getElementById('modal-book-peek-drawer');
+        if (drawer) {
+            const imgs = Array.isArray(drawer._previewImages) ? drawer._previewImages : [];
+            imgs.unshift({ label: 'Captured Frame', data_uri: dataUri });
+            drawer._previewImages = imgs;
+            if (typeof window.useModalPeekCover === 'function') {
+                window.useModalPeekCover(0, btnEl);
+            }
+        }
+    };
+
+    async function maybeSampleVideoFramesForAi(targetItemId, targetFilePath, activeType) {
+        const fp = String(targetFilePath || '').toLowerCase();
+        const isVid = String(activeType || '').toUpperCase() === 'VIDEO'
+            || fp.startsWith('/videos/')
+            || fp.includes('/media/videos/')
+            || /\.(mp4|m4v|webm|mov|mkv)$/i.test(fp);
+        if (!isVid || !targetItemId) return [];
+        const streamUrl = `${BASE_PREFIX}/api/video/stream/?item_id=${encodeURIComponent(targetItemId)}&lesson=0`;
+        const objs = await window.sampleVideoFramesAsObjects(streamUrl, [0.12, 0.42, 0.72]);
+        return objs.map(o => o.data_uri);
+    }
+
+    window.generateAiDescriptionForItem = async function ({ itemId = '', fileId = '', filePath = '', mode = 'modal', btn = null } = {}) {
         const isReview = mode === 'review';
         const isCard = mode === 'card';
         const revData = (isReview && activeReviewCtx && activeReviewCtx.data) ? activeReviewCtx.data : null;
@@ -4197,8 +4386,10 @@ const initCatalogSearch = () => {
         if (statusSpan && mode !== 'card') {
             statusSpan.style.display = 'inline';
             statusSpan.style.color = '#d8b4fe';
-            statusSpan.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Analyzing book content with Gemini AI...`;
+            statusSpan.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Analyzing content with Gemini AI...`;
         }
+
+        const sampledFrames = await maybeSampleVideoFramesForAi(targetItemId, targetFilePath, activeModal.type || '');
 
         fetch(`${BASE_PREFIX}/api/ai-description/`, {
             method: 'POST',
@@ -4214,6 +4405,7 @@ const initCatalogSearch = () => {
                 authors: authorsHint,
                 publisher: pubHint,
                 isbn: isbnHint,
+                image_data_uris: sampledFrames,
                 apply_immediately: true,
             })
         })
@@ -4247,6 +4439,17 @@ const initCatalogSearch = () => {
                 updateItemDescriptionInDom(resolvedId, newDesc);
                 if (res.title_updated || res.authors_updated || res.publisher_updated) {
                     updateItemTitleAuthorInDom(resolvedId, res);
+                }
+                if (sampledFrames.length > 0 && window._activeModalItem && !window._activeModalItem.cover) {
+                    const midFrame = sampledFrames[Math.floor(sampledFrames.length / 2)];
+                    const mCov = document.getElementById('modal-cover');
+                    const mFb = document.getElementById('modal-cover-fallback');
+                    if (mCov && midFrame) {
+                        mCov.src = midFrame;
+                        mCov.style.display = 'block';
+                        if (mFb) mFb.style.display = 'none';
+                        window._activeModalItem.cover = midFrame;
+                    }
                 }
 
                 if (isReview) {
@@ -4408,7 +4611,7 @@ const initCatalogSearch = () => {
         }
     }
 
-    window.generateAiTitleAuthorForItem = function ({ itemId = '', fileId = '', filePath = '', mode = 'modal', btn = null } = {}) {
+    window.generateAiTitleAuthorForItem = async function ({ itemId = '', fileId = '', filePath = '', mode = 'modal', btn = null } = {}) {
         const isReview = mode === 'review';
         const revData = (isReview && activeReviewCtx && activeReviewCtx.data) ? activeReviewCtx.data : null;
         const activeModal = (!isReview && window._activeModalItem) ? window._activeModalItem : {};
@@ -4441,6 +4644,8 @@ const initCatalogSearch = () => {
             statusSpan.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Identifying Title &amp; Author with Gemini AI...`;
         }
 
+        const sampledFrames = await maybeSampleVideoFramesForAi(targetItemId, targetFilePath, activeModal.type || '');
+
         fetch(`${BASE_PREFIX}/api/ai-title-author/`, {
             method: 'POST',
             headers: {
@@ -4455,6 +4660,7 @@ const initCatalogSearch = () => {
                 authors: authorsHint,
                 publisher: pubHint,
                 isbn: isbnHint,
+                image_data_uris: sampledFrames,
                 apply_immediately: true,
                 mode: 'title_author',
             })
@@ -7870,7 +8076,8 @@ const initCatalogSearch = () => {
         if (type === 'BOOK') return 'type-book';
         if (type === 'MAGAZINE') return 'type-magazine';
         if (type === 'KINDLE') return 'type-kindle';
-        if (type === 'AUDIBLE') return 'type-audible';
+        if (type === 'AUDIBLE' || type === 'AUDIOBOOK') return 'type-audible';
+        if (type === 'VIDEO') return 'type-video';
         return 'type-book';
     }
 

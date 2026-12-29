@@ -2005,7 +2005,7 @@ def auto_cancel_queued_read_to_me_jobs_with_real_audiobook(
     }
 
 
-_SUPERSEDED_RTM_CACHE: Dict[str, Any] = {'expires_at': 0.0, 'data': {}}
+_SUPERSEDED_RTM_CACHE: Dict[str, Any] = {'expires_at': 0.0, 'data': None, 'refreshing': False}
 
 
 def find_superseded_read_to_me_audiobooks(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
@@ -2015,8 +2015,30 @@ def find_superseded_read_to_me_audiobooks(force_refresh: bool = False) -> Dict[s
     Returns `{rtm_item_id: {'real_audio_id', 'real_audio_title', 'rtm_dir_path', 'rtm_title'}}`.
     """
     now_m = time.monotonic()
-    if not force_refresh and now_m < float(_SUPERSEDED_RTM_CACHE.get('expires_at') or 0.0):
-        return dict(_SUPERSEDED_RTM_CACHE.get('data') or {})
+    exp_at = float(_SUPERSEDED_RTM_CACHE.get('expires_at') or 0.0)
+    cached_data = _SUPERSEDED_RTM_CACHE.get('data')
+    if not force_refresh and cached_data is not None and now_m < exp_at:
+        return dict(cached_data)
+
+    if not force_refresh and cached_data is not None and exp_at > 0.0:
+        if not _SUPERSEDED_RTM_CACHE.get('refreshing'):
+            _SUPERSEDED_RTM_CACHE['refreshing'] = True
+
+            def _bg_sup_rtm():
+                try:
+                    find_superseded_read_to_me_audiobooks(force_refresh=True)
+                except Exception:
+                    pass
+                finally:
+                    _SUPERSEDED_RTM_CACHE['refreshing'] = False
+                    try:
+                        from .pg_scanner_db import close_thread_scanner_db
+                        close_thread_scanner_db()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_bg_sup_rtm, daemon=True).start()
+        return dict(cached_data)
 
     from .models import CatalogItem
     from .opds import _build_local_nas_only_audio_lookup, _match_book_fields_against_audio_dicts
@@ -2027,14 +2049,14 @@ def find_superseded_read_to_me_audiobooks(force_refresh: bool = False) -> Dict[s
     ab_base = nas_lk.get('audio_by_base') or {}
     if not (ab_code or ab_norm or ab_base):
         _SUPERSEDED_RTM_CACHE['data'] = {}
-        _SUPERSEDED_RTM_CACHE['expires_at'] = now_m + 60.0
+        _SUPERSEDED_RTM_CACHE['expires_at'] = now_m + 300.0
         return {}
 
     rtm_items = list(
         CatalogItem.objects.filter(item_type='AUDIOBOOK')
         .filter(
             models.Q(publisher__icontains='Read-to-Me')
-            | models.Q(files__file_path__icontains='[Read-to-Me]')
+            | models.Q(files__file_path__startswith='/audiobooks/', files__file_path__icontains='[Read-to-Me]')
         )
         .distinct()
         .prefetch_related('files')
@@ -2042,7 +2064,7 @@ def find_superseded_read_to_me_audiobooks(force_refresh: bool = False) -> Dict[s
     )
     if not rtm_items:
         _SUPERSEDED_RTM_CACHE['data'] = {}
-        _SUPERSEDED_RTM_CACHE['expires_at'] = now_m + 60.0
+        _SUPERSEDED_RTM_CACHE['expires_at'] = now_m + 300.0
         return {}
 
     matched_map: Dict[str, Dict[str, Any]] = {}
@@ -2082,7 +2104,7 @@ def find_superseded_read_to_me_audiobooks(force_refresh: bool = False) -> Dict[s
             pass
 
     _SUPERSEDED_RTM_CACHE['data'] = matched_map
-    _SUPERSEDED_RTM_CACHE['expires_at'] = now_m + 60.0
+    _SUPERSEDED_RTM_CACHE['expires_at'] = now_m + 300.0
     return dict(matched_map)
 
 

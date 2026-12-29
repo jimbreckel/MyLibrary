@@ -1,5 +1,7 @@
 package com.mylibrary.audiobook.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -12,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -19,6 +22,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mylibrary.audiobook.data.AppSettings
+import com.mylibrary.audiobook.data.HiddenPhoneBook
 
 @Composable
 fun SettingsScreen(
@@ -31,6 +35,8 @@ fun SettingsScreen(
     onTestWebDav: () -> Unit,
     onSyncAllBookmarks: () -> Unit,
     onCheckForUpdates: () -> Unit,
+    onRestoreHiddenBook: (HiddenPhoneBook) -> Unit = {},
+    onRestoreAllHiddenBooks: () -> Unit = {},
 ) {
     var lanServer by remember(settings.myLibraryLanUrl) { mutableStateOf(settings.myLibraryLanUrl) }
     var extServer by remember(settings.myLibraryExternalUrl) { mutableStateOf(settings.myLibraryExternalUrl) }
@@ -61,6 +67,7 @@ fun SettingsScreen(
     var featureCarBedsideMode by remember(settings.featureCarBedsideMode) { mutableStateOf(settings.featureCarBedsideMode) }
     var featureSceneIllustrations by remember(settings.featureSceneIllustrations) { mutableStateOf(settings.featureSceneIllustrations) }
     var showPassword by remember { mutableStateOf(false) }
+    val context = LocalContext.current
 
     fun persistNow() {
         onSaveSettings(
@@ -513,6 +520,55 @@ fun SettingsScreen(
             }
         }
 
+        // Section 4.5: Books Removed / Hidden on This Phone (Server Untouched)
+        SectionCard(title = "Removed from This Phone (${settings.hiddenBooks.size})") {
+            if (settings.hiddenBooks.isEmpty()) {
+                Text(
+                    text = "No books are hidden on this phone. Removing a book from Library, Downloads, or Now Playing hides it locally here without affecting your MyLibrary server.",
+                    color = MyLibColors.TextMuted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                Text(
+                    text = "These books were removed from this phone app only (still safe on your MyLibrary server). Tap Restore to bring any book back.",
+                    color = MyLibColors.TextMuted,
+                    fontSize = 12.sp,
+                )
+                settings.hiddenBooks.forEach { hb ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(hb.title, color = MyLibColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            if (hb.authors.isNotBlank()) {
+                                Text(hb.authors, color = MyLibColors.TextMuted, fontSize = 11.sp, maxLines = 1)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { onRestoreHiddenBook(hb) },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Restore", color = MyLibColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                if (settings.hiddenBooks.size > 1) {
+                    OutlinedButton(
+                        onClick = onRestoreAllHiddenBooks,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.Restore, contentDescription = null, tint = MyLibColors.SkyLight, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Restore All (${settings.hiddenBooks.size})", color = MyLibColors.SkyLight, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // Section 5: Over-the-Air App Updates
         SectionCard(title = "App Updates (LAN / WebDAV)") {
             Row(
@@ -534,6 +590,36 @@ fun SettingsScreen(
                 Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = MyLibColors.SkyAccent, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Check for Updates Now", color = MyLibColors.SkyLight, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        // Section 5b: Companion Apps & Installation Instructions
+        SectionCard(title = "Companion Apps & Install Instructions") {
+            Text(
+                text = "1. MyLibrary Audio and MyLibrary Video install side-by-side on Android with separate icons & settings.\n" +
+                    "2. First-time install: tap below to download MyLibrary Video (or open ${lanServer.trimEnd('/')}/ in Chrome -> 'Install Apps'). If Android prompts 'not allowed to install unknown apps', tap Settings -> toggle ON 'Allow from this source' -> Install.\n" +
+                    "3. Future updates: tap 'Check for Updates Now' above for 1-tap OTA upgrades.\n" +
+                    "4. Moon+ Reader Ebooks & Illustrated EPUBs: Net Library -> Add catalog -> ${lanServer.trimEnd('/')}/opds",
+                color = MyLibColors.TextMuted,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+            OutlinedButton(
+                onClick = {
+                    val base = lanServer.trimEnd('/')
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("$base/api/video/?app_apk=1"))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(Icons.Rounded.OndemandVideo, contentDescription = null, tint = MyLibColors.Emerald, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Download & Install MyLibrary Video (APK)", color = MyLibColors.Emerald, fontWeight = FontWeight.Bold)
             }
         }
 

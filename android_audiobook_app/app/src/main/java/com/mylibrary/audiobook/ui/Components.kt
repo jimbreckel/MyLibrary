@@ -836,6 +836,8 @@ fun BookDetailSheet(
     onAddTag: (String) -> Unit,
     onRemoveTag: (String) -> Unit,
     onOpenBookmarkSync: (() -> Unit)? = null,
+    onDeleteDownloadOnly: (() -> Unit)? = null,
+    onRemoveFromPhone: (() -> Unit)? = null,
 ) {
     var newTagInput by remember { mutableStateOf("") }
 
@@ -1022,8 +1024,114 @@ fun BookDetailSheet(
                     lineHeight = 18.sp,
                 )
             }
+
+            if (onDeleteDownloadOnly != null || onRemoveFromPhone != null) {
+                HorizontalDivider(color = MyLibColors.BorderSubtle)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (onDeleteDownloadOnly != null && book.isDownloaded && book.source != AudiobookSource.LOCAL_DOWNLOADS) {
+                        OutlinedButton(
+                            onClick = { onDismiss(); onDeleteDownloadOnly() },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = MyLibColors.TextSecondary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Delete Download", color = MyLibColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    }
+                    if (onRemoveFromPhone != null) {
+                        OutlinedButton(
+                            onClick = { onDismiss(); onRemoveFromPhone() },
+                            modifier = Modifier.weight(1.25f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, MyLibColors.Rose.copy(alpha = 0.6f)),
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MyLibColors.Rose, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Remove from Phone", color = MyLibColors.Rose, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+@Composable
+fun ConfirmRemoveFromPhoneDialog(
+    book: Audiobook,
+    onDismiss: () -> Unit,
+    onConfirmRemoveEntirely: () -> Unit,
+    onDeleteDownloadOnly: (() -> Unit)? = null,
+) {
+    val hasAppDownload = book.isDownloaded && book.source != AudiobookSource.LOCAL_DOWNLOADS && onDeleteDownloadOnly != null
+    val isLocalFile = book.source == AudiobookSource.LOCAL_DOWNLOADS
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MyLibColors.BgSurface,
+        titleContentColor = MyLibColors.TextPrimary,
+        textContentColor = MyLibColors.TextSecondary,
+        title = {
+            Text(
+                text = "Remove from This Phone?",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 17.sp,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "\"${book.title}\"",
+                    color = MyLibColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                )
+                Text(
+                    text = if (isLocalFile) {
+                        "Removes this audiobook from the phone app (deletes the local phone audio file if permitted and hides it on this device)."
+                    } else {
+                        "Removes this audiobook completely from your phone app (deletes any offline download & local phone state, and hides it on this phone).\n\nYour MyLibrary server copy is NOT affected, and you can restore hidden books anytime in Settings."
+                    },
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                )
+                if (hasAppDownload) {
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onDeleteDownloadOnly?.invoke()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = MyLibColors.SkyLight, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Delete Offline Download Only (Keep in Library)", color = MyLibColors.SkyLight, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onDismiss()
+                    onConfirmRemoveEntirely()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = MyLibColors.Rose),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("Remove from Phone", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = MyLibColors.TextSecondary)
+            }
+        },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

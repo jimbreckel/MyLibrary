@@ -285,6 +285,8 @@ private fun MyLibraryAudioRoot(
                 showReadToMe = settings.featureReadToMe,
                 showCarBedsideMode = settings.featureCarBedsideMode,
                 showSceneIllustrations = settings.featureSceneIllustrations,
+                onDeleteDownloadOnly = { book -> vm.deleteDownload(book) },
+                onRemoveFromPhone = { book -> vm.removeBookFromPhone(book) },
             )
             SnackbarHost(
                 hostState = snackbarHostState,
@@ -411,7 +413,8 @@ private fun MyLibraryAudioRoot(
                     onLoadMore = { vm.loadNextLibraryPage() },
                     onRefresh = { vm.refreshLibrary() },
                     onSyncWebDav = { vm.syncAllBookmarksNow() },
-                    onPlayBook = { book -> vm.playBook(book) { showFullPlayer = true } },
+                    onOpenBook = { book -> vm.playBook(book, autoPlay = false) { showFullPlayer = true } },
+                    onPlayBook = { book -> vm.playBook(book, autoPlay = true) { showFullPlayer = true } },
                     onDownloadBook = { vm.downloadBook(it) },
                     onCancelDownload = { vm.cancelDownload(it) },
                     onToggleInteresting = { vm.toggleBookInteresting(it) },
@@ -419,6 +422,8 @@ private fun MyLibraryAudioRoot(
                     onRemoveTag = { b, t -> vm.removeBookTag(b, t) },
                     onToggleFinished = { vm.toggleBookFinished(it) },
                     onResetProgress = { vm.resetBookProgress(it) },
+                    onDeleteDownloadOnly = { vm.deleteDownload(it) },
+                    onRemoveFromPhone = { vm.removeBookFromPhone(it) },
                     onOpenBookSync = { vm.openBookSyncModal(it) },
                     showMoonSync = settings.featureMoonSync,
                 )
@@ -500,8 +505,10 @@ private fun MyLibraryAudioRoot(
                     onRemoveLocalFolder = { vm.removeLocalDownloadsFolder(it) },
                     onRescan = { vm.refreshDownloads() },
                     onSyncWebDav = { vm.syncAllBookmarksNow() },
-                    onPlayBook = { book -> vm.playBook(book) { showFullPlayer = true } },
+                    onOpenBook = { book -> vm.playBook(book, autoPlay = false) { showFullPlayer = true } },
+                    onPlayBook = { book -> vm.playBook(book, autoPlay = true) { showFullPlayer = true } },
                     onDeleteAppDownload = { vm.deleteDownload(it) },
+                    onRemoveFromPhone = { vm.removeBookFromPhone(it) },
                     onOpenBookSync = { vm.openBookSyncModal(it) },
                     serverChapterCounts = serverChapterCounts,
                     onUpdateDownload = { vm.downloadBook(it) },
@@ -514,7 +521,7 @@ private fun MyLibraryAudioRoot(
                     activeDownloads = activeDownloads,
                     downloadedBookIds = downloadedBooks.mapTo(HashSet()) { it.id },
                     onRefresh = { vm.refreshReadToMeQueue(silent = false) },
-                    onPlayAudiobookId = { abId -> vm.playReadToMeAudiobook(abId) { showFullPlayer = true } },
+                    onPlayAudiobookId = { abId -> vm.playReadToMeAudiobook(abId, autoPlay = true) { showFullPlayer = true } },
                     onDownloadJob = { job -> vm.downloadReadToMeAudiobook(job) },
                     onPrioritizeJob = { jobId -> vm.prioritizeReadToMeJob(jobId) },
                     onCancelJob = { jobId -> vm.cancelReadToMeJob(jobId) },
@@ -536,6 +543,8 @@ private fun MyLibraryAudioRoot(
                     onTestWebDav = { vm.testWebDavConnection() },
                     onSyncAllBookmarks = { vm.syncAllBookmarksNow() },
                     onCheckForUpdates = { vm.checkForUpdates(manual = true) },
+                    onRestoreHiddenBook = { vm.restoreHiddenBook(it) },
+                    onRestoreAllHiddenBooks = { vm.restoreAllHiddenBooks() },
                 )
             }
         }

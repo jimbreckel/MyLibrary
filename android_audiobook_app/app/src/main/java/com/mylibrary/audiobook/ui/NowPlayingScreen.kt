@@ -14,6 +14,7 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +59,8 @@ fun NowPlayingScreen(
     showReadToMe: Boolean = true,
     showCarBedsideMode: Boolean = true,
     showSceneIllustrations: Boolean = true,
+    onDeleteDownloadOnly: ((Audiobook) -> Unit)? = null,
+    onRemoveFromPhone: ((Audiobook) -> Unit)? = null,
 ) {
     val book = playerState.currentBook ?: return
     var showSleepSheet by remember { mutableStateOf(false) }
@@ -66,6 +69,8 @@ fun NowPlayingScreen(
     var showAudioSheet by remember { mutableStateOf(false) }
     var showBookSyncSheet by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
+    var showTopMoreMenu by remember { mutableStateOf(false) }
+    var showConfirmRemoveDialog by remember { mutableStateOf(false) }
     var carBedsideMode by remember { mutableStateOf(false) }
     var preferSceneArt by remember(book.id) { mutableStateOf(true) }
     var showSceneLightbox by remember { mutableStateOf(false) }
@@ -184,6 +189,33 @@ fun NowPlayingScreen(
                 }
                 IconButton(onClick = { showChaptersSheet = true }) {
                     Icon(Icons.Rounded.FormatListNumbered, contentDescription = "Chapters", tint = MyLibColors.TextPrimary)
+                }
+                if (onRemoveFromPhone != null) {
+                    Box {
+                        IconButton(onClick = { showTopMoreMenu = true }) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "More Options", tint = MyLibColors.TextPrimary)
+                        }
+                        DropdownMenu(expanded = showTopMoreMenu, onDismissRequest = { showTopMoreMenu = false }) {
+                            if (book.isDownloaded && book.source != AudiobookSource.LOCAL_DOWNLOADS && onDeleteDownloadOnly != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Delete Offline Download Only") },
+                                    leadingIcon = { Icon(Icons.Rounded.CloudOff, contentDescription = null) },
+                                    onClick = {
+                                        showTopMoreMenu = false
+                                        onDeleteDownloadOnly(book)
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Remove from This Phone", color = MyLibColors.Rose, fontWeight = FontWeight.Bold) },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = MyLibColors.Rose) },
+                                onClick = {
+                                    showTopMoreMenu = false
+                                    showConfirmRemoveDialog = true
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -358,7 +390,7 @@ fun NowPlayingScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
-                        onClick = { controller.restartBook(autoPlay = true) },
+                        onClick = { controller.restartBook(autoPlay = false) },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
@@ -369,7 +401,7 @@ fun NowPlayingScreen(
                         Text("Restart Ch. 1", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                     }
                     OutlinedButton(
-                        onClick = { controller.replayCurrentChapter(autoPlay = true) },
+                        onClick = { controller.replayCurrentChapter(autoPlay = false) },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
@@ -943,16 +975,25 @@ fun NowPlayingScreen(
         val lbList = unlockedScenes.ifEmpty { listOf(activeScene) }
         val curIdx = lbList.indexOfFirst { it.id == lightboxSceneId }.takeIf { it >= 0 } ?: lbList.lastIndex
         val viewedScene = lbList[curIdx]
-        Dialog(onDismissRequest = { showSceneLightbox = false }) {
+        val uiScope = rememberCoroutineScope()
+        var showRedoBox by remember(viewedScene.id) { mutableStateOf(false) }
+        var redoPrompt by remember(viewedScene.id) { mutableStateOf("") }
+        var confirmRemove by remember(viewedScene.id) { mutableStateOf(false) }
+        var editBusy by remember { mutableStateOf(false) }
+        var editStatus by remember(viewedScene.id) { mutableStateOf<String?>(null) }
+
+        Dialog(onDismissRequest = { if (!editBusy) showSceneLightbox = false }) {
             Surface(
                 color = MyLibColors.BgSurface,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
-                    modifier = Modifier.padding(14.dp),
+                    modifier = Modifier
+                        .padding(14.dp)
+                        .verticalScroll(rememberScrollState()),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     AudiobookCover(
                         coverUrl = if (preferSceneArt) viewedScene.imageUrl else book.coverUrl,
@@ -973,6 +1014,133 @@ fun NowPlayingScreen(
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
                     )
+                    if (preferSceneArt) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    showRedoBox = !showRedoBox
+                                    confirmRemove = false
+                                    editStatus = null
+                                },
+                                enabled = !editBusy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(14.dp), tint = MyLibColors.SkyLight)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Redo / Prompt", fontSize = 11.sp, color = MyLibColors.SkyLight)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    confirmRemove = !confirmRemove
+                                    showRedoBox = false
+                                    editStatus = null
+                                },
+                                enabled = !editBusy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFFDA4AF))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Remove", fontSize = 11.sp, color = Color(0xFFFDA4AF))
+                            }
+                        }
+
+                        if (showRedoBox) {
+                            OutlinedTextField(
+                                value = redoPrompt,
+                                onValueChange = { redoPrompt = it },
+                                enabled = !editBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                                placeholder = {
+                                    Text(
+                                        "What should change? (e.g. 'It is Harold in the hospital room, not his daughter') — or leave blank to repaint",
+                                        fontSize = 11.sp,
+                                    )
+                                },
+                                textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = MyLibColors.TextPrimary),
+                                maxLines = 3,
+                            )
+                            Button(
+                                onClick = {
+                                    editBusy = true
+                                    editStatus = if (redoPrompt.isNotBlank()) "Rewriting prompt & painting corrected scene…" else "Repainting scene…"
+                                    uiScope.launch {
+                                        val res = controller.redoSceneIllustration(viewedScene.id, redoPrompt)
+                                        editBusy = false
+                                        res.onSuccess { msg ->
+                                            editStatus = msg
+                                            showRedoBox = false
+                                        }.onFailure { err ->
+                                            editStatus = "Failed: ${err.message}"
+                                        }
+                                    }
+                                },
+                                enabled = !editBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                if (editBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Painting…", fontSize = 12.sp)
+                                } else {
+                                    Text("↻ Redo Illustration", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        if (confirmRemove) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(
+                                    onClick = {
+                                        editBusy = true
+                                        editStatus = "Removing scene & updating EPUB…"
+                                        val removingId = viewedScene.id
+                                        uiScope.launch {
+                                            val res = controller.removeSceneIllustration(removingId)
+                                            editBusy = false
+                                            res.onSuccess { msg ->
+                                                confirmRemove = false
+                                                editStatus = msg
+                                                if (unlockedScenes.size <= 1) showSceneLightbox = false
+                                            }.onFailure { err ->
+                                                editStatus = "Failed: ${err.message}"
+                                            }
+                                        }
+                                    },
+                                    enabled = !editBusy,
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("Confirm Remove", fontSize = 12.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = { confirmRemove = false },
+                                    enabled = !editBusy,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("Cancel", fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        if (!editStatus.isNullOrBlank()) {
+                            Text(
+                                text = editStatus!!,
+                                color = if (editStatus!!.startsWith("Failed")) Color(0xFFFDA4AF) else MyLibColors.Emerald,
+                                fontSize = 11.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -981,20 +1149,20 @@ fun NowPlayingScreen(
                         if (preferSceneArt && lbList.size > 1) {
                             TextButton(
                                 onClick = { lightboxSceneId = lbList[(curIdx - 1).coerceAtLeast(0)].id },
-                                enabled = curIdx > 0,
+                                enabled = curIdx > 0 && !editBusy,
                             ) {
                                 Text("◀ Prev")
                             }
                         } else {
                             Spacer(Modifier.width(48.dp))
                         }
-                        TextButton(onClick = { showSceneLightbox = false }) {
+                        TextButton(onClick = { showSceneLightbox = false }, enabled = !editBusy) {
                             Text("Close", color = MyLibColors.SkyLight)
                         }
                         if (preferSceneArt && lbList.size > 1) {
                             TextButton(
                                 onClick = { lightboxSceneId = lbList[(curIdx + 1).coerceAtMost(lbList.lastIndex)].id },
-                                enabled = curIdx < lbList.lastIndex,
+                                enabled = curIdx < lbList.lastIndex && !editBusy,
                             ) {
                                 Text("Next ▶")
                             }
@@ -1050,6 +1218,21 @@ fun NowPlayingScreen(
         )
     }
 
+    if (showConfirmRemoveDialog && onRemoveFromPhone != null) {
+        ConfirmRemoveFromPhoneDialog(
+            book = book,
+            onDismiss = { showConfirmRemoveDialog = false },
+            onConfirmRemoveEntirely = {
+                showConfirmRemoveDialog = false
+                onCollapse()
+                onRemoveFromPhone(book)
+            },
+            onDeleteDownloadOnly = if (book.isDownloaded && book.source != AudiobookSource.LOCAL_DOWNLOADS && onDeleteDownloadOnly != null) {
+                { onDeleteDownloadOnly(book) }
+            } else null,
+        )
+    }
+
     if (showChaptersSheet) {
         ChaptersSheet(
             chapters = book.chapters,
@@ -1057,7 +1240,7 @@ fun NowPlayingScreen(
             totalDurationSec = playerState.totalDurationSec,
             companionPdfs = book.companionPdfs,
             onDismiss = { showChaptersSheet = false },
-            onSelectChapter = { idx -> controller.jumpToChapter(idx, 0.0, true) },
+            onSelectChapter = { idx -> controller.jumpToChapter(idx, 0.0, autoPlay = playerState.isPlaying) },
             onOpenPdf = onOpenPdf,
         )
     }

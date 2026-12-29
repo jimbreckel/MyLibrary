@@ -43,6 +43,8 @@ _ILLUS_INDEX_CACHE: Dict[str, Any] = {
     'expires_at': 0.0,
     'by_book_id': {},
 }
+_ILLUS_ALL_IDS_CACHE: Dict[bool, Tuple[float, List[str]]] = {}
+_ILLUS_ALL_IDS_REFRESHING: Dict[bool, bool] = {}
 
 ILLUSTRATION_STYLES: List[Dict[str, str]] = [
     {
@@ -164,6 +166,7 @@ def _save_scenes_doc(book_item_id: str, doc: Dict[str, Any]) -> None:
     tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding='utf-8')
     tmp.replace(p)
     _ILLUS_INDEX_CACHE['expires_at'] = 0.0
+    _ILLUS_ALL_IDS_CACHE.clear()
 
 
 def get_illustrated_books_index(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
@@ -313,8 +316,7 @@ def resolve_illustration_badge_for_item(
     return info
 
 
-def get_all_illustrated_item_ids(include_inherited_audiobooks: bool = True) -> List[str]:
-    """Return ordered list of all illustrated book IDs plus their real (physical-file-backed) matching audiobook IDs."""
+def _compute_all_illustrated_item_ids(include_inherited_audiobooks: bool = True) -> List[str]:
     idx = get_illustrated_books_index()
     if not idx:
         return []
@@ -400,6 +402,39 @@ def get_all_illustrated_item_ids(include_inherited_audiobooks: bool = True) -> L
                 seen.add(bid)
                 out.append(bid)
     return out
+
+
+def get_all_illustrated_item_ids(include_inherited_audiobooks: bool = True) -> List[str]:
+    """Return cached ordered list of all illustrated book IDs plus their real (physical-file-backed) matching audiobook IDs."""
+    key = bool(include_inherited_audiobooks)
+    now_m = time.monotonic()
+    cached = _ILLUS_ALL_IDS_CACHE.get(key)
+    if cached is not None and now_m < cached[0]:
+        return list(cached[1])
+    if cached is not None:
+        if not _ILLUS_ALL_IDS_REFRESHING.get(key):
+            _ILLUS_ALL_IDS_REFRESHING[key] = True
+
+            def _bg_illus_ids():
+                try:
+                    ids = _compute_all_illustrated_item_ids(include_inherited_audiobooks=key)
+                    _ILLUS_ALL_IDS_CACHE[key] = (time.monotonic() + 120.0, ids)
+                except Exception:
+                    pass
+                finally:
+                    _ILLUS_ALL_IDS_REFRESHING[key] = False
+                    try:
+                        from .pg_scanner_db import close_thread_scanner_db
+                        close_thread_scanner_db()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_bg_illus_ids, daemon=True).start()
+        return list(cached[1])
+
+    ids = _compute_all_illustrated_item_ids(include_inherited_audiobooks=key)
+    _ILLUS_ALL_IDS_CACHE[key] = (now_m + 120.0, ids)
+    return list(ids)
 
 
 def _safe_epub_filename(title: str) -> str:
@@ -1104,13 +1139,20 @@ def _plan_book_scenes_with_gemini(
     excerpts_lines: List[str] = []
     for sp in sampled:
         txt = re.sub(r'\s+', ' ', str(sp.get('moon_text') or '')).strip()
-        # Take ~1,300 chars slightly past the start so we capture real scene action, not just headings
+        # Include chapter opening context (who is physically present) + main scene slice
+        opening = txt[:360]
         start_at = min(max(0, len(txt) // 5), max(0, len(txt) - 1400))
         excerpt = txt[start_at:start_at + 1300]
         sp_title = str(sp.get('title') or f"Spine {sp['spine_index']}")[:60]
-        excerpts_lines.append(
-            f"[SPINE {sp['spine_index']} | ~{sp['start_pct']:.1f}% | {sp_title}]\n{excerpt}"
-        )
+        if start_at > 380:
+            excerpts_lines.append(
+                f"[SPINE {sp['spine_index']} | ~{sp['start_pct']:.1f}% | {sp_title}]\n"
+                f"[CHAPTER OPENING CONTEXT: {opening} ...]\n{excerpt}"
+            )
+        else:
+            excerpts_lines.append(
+                f"[SPINE {sp['spine_index']} | ~{sp['start_pct']:.1f}% | {sp_title}]\n{txt[:1600]}"
+            )
 
     cover_hint_instructions = (
         "COVER VISUAL REFERENCE HINT: The attached image is this book's official cover art. "
@@ -1127,8 +1169,9 @@ def _plan_book_scenes_with_gemini(
         f"You are an art director illustrating the book \"{book_item.title}\" by {book_item.authors or 'Unknown'}.\n"
         f"Target illustration style: {style_def['label']} ({style_def['prompt_suffix']}).\n"
         + cover_hint_instructions
-        + f"1. Write a concise `visual_bible` (2-4 sentences) locking down main characters' appearance, era, clothing, setting/architecture, and color palette for visual consistency across all plates.\n"
+        + f"1. Write a concise `visual_bible` (2-4 sentences) locking down main characters' appearance, gender, approximate age, era, clothing, setting/architecture, and color palette for visual consistency across all plates.\n"
         f"2. Pick exactly {scene_count} distinct, visually striking moments spread chronologically across the excerpts below.\n"
+        f"CRITICAL SCENE & CHARACTER ACCURACY: Carefully distinguish characters who are physically present in the scene from people merely mentioned in dialogue, memories, or conversation. In every `image_prompt`, NEVER refer to a character generically as 'a visitor', 'a friend', 'a figure', or 'someone' — ALWAYS explicitly describe each physically present character's gender, age, build, hair, and clothing matching your `visual_bible`.\n"
         f"For each scene return:\n"
         f"  - `spine_index`: integer matching the [SPINE N] header it came from\n"
         f"  - `caption`: short 4-8 word spoiler-free illustration caption\n"
@@ -1679,11 +1722,100 @@ def cancel_illustration_job(item_id: str) -> Dict[str, Any]:
     return _build_status_payload(book_item, epub_phys is not None, doc)
 
 
+def _refine_fiction_prompt_with_correction(
+    book_item: Any,
+    epub_align: Optional[Dict[str, Any]],
+    visual_bible: str,
+    target_scene: Dict[str, Any],
+    user_direction: str,
+) -> Tuple[str, str]:
+    """
+    Use Gemini text + the actual surrounding EPUB passage around `target_scene` to turn a user's
+    natural-language correction (e.g. "It is still Harold visiting Earl in the hospital, not his daughter")
+    into a concrete, character-accurate `image_prompt` (and refined `caption` if needed).
+    """
+    from google import genai
+    from google.genai import types
+    from .opds import record_ai_usage_event
+
+    cur_prompt = str(target_scene.get('image_prompt') or '').strip()
+    cur_caption = str(target_scene.get('caption') or '').strip()
+    direction = str(user_direction or '').strip()
+    if not direction:
+        return cur_prompt, cur_caption
+
+    gemini_key, text_model = _get_gemini_key_and_text_model()
+    if not gemini_key:
+        merged = f"{cur_prompt}. IMPORTANT CORRECTION: {direction}" if cur_prompt else direction
+        return merged[:900], cur_caption
+
+    passage_context = ''
+    if epub_align:
+        try:
+            s_idx = int(target_scene.get('spine_index') or 0)
+            c_off = int(target_scene.get('char_offset') or 0)
+            sp = next((x for x in (epub_align.get('spine_items') or []) if int(x.get('spine_index', -1)) == s_idx), None)
+            if sp:
+                full_t = str(sp.get('moon_text') or '')
+                opening = re.sub(r'\s+', ' ', full_t[:360]).strip()
+                lo = max(0, c_off - 650)
+                hi = min(len(full_t), c_off + 650)
+                around = re.sub(r'\s+', ' ', full_t[lo:hi]).strip()
+                passage_context = f"Chapter Opening: {opening}\n...\nScene Passage: {around}"
+        except Exception:
+            passage_context = ''
+
+    try:
+        prompt = (
+            f"You are fixing an inaccurate book scene illustration for \"{book_item.title}\" by {book_item.authors or 'Unknown'}.\n"
+            f"Visual & Character Bible: {visual_bible}\n"
+            + (f"Surrounding Book Text:\n{passage_context}\n" if passage_context else "")
+            + f"Previous Caption: {cur_caption}\n"
+            f"Previous Image Prompt: {cur_prompt}\n"
+            f"USER CORRECTION / DIRECTION (HIGHEST PRIORITY): {direction}\n\n"
+            "Rewrite `image_prompt` (vivid concrete visual description, NO text/letters/speech bubbles, NO generic words like 'a visitor' — explicitly state each physically present person's gender, age, build, hair, and clothing matching the Visual Bible and strictly obeying the user's correction; exclude anyone who is NOT physically in the room). "
+            "Also update `caption` (4-8 words) ONLY if the previous caption was inaccurate, otherwise keep it.\n"
+            "Return STRICT JSON with keys `image_prompt` and `caption`."
+        )
+        client = genai.Client(api_key=gemini_key)
+        resp = client.models.generate_content(
+            model=text_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type='application/json', temperature=0.3),
+        )
+        parsed = json.loads(str(getattr(resp, 'text', '') or '{}'))
+        new_p = re.sub(r'\s+', ' ', str(parsed.get('image_prompt') or '')).strip()[:900]
+        new_c = re.sub(r'\s+', ' ', str(parsed.get('caption') or cur_caption)).strip()[:120]
+        usage = getattr(resp, 'usage_metadata', None)
+        in_tok = int(getattr(usage, 'prompt_token_count', 0) or 0)
+        out_tok = int(getattr(usage, 'candidates_token_count', 0) or 0)
+        record_ai_usage_event(
+            source='scene_illus_refine',
+            trigger_type='manual',
+            model=text_model,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=round((in_tok * 0.0000003) + (out_tok * 0.0000025), 6),
+            status='ok',
+            detail=f"Refine {target_scene.get('id')}: {str(book_item.title or '')[:45]}",
+            also_record_daily=True,
+        )
+        if new_p:
+            return new_p, (new_c or cur_caption)
+    except Exception:
+        pass
+
+    merged = f"{direction}. ({cur_prompt})" if cur_prompt else direction
+    return merged[:900], cur_caption
+
+
 def regenerate_single_scene(
     item_id: str,
     scene_id: str,
     custom_prompt: str = '',
     use_cover_hint: Optional[bool] = None,
+    new_caption: str = '',
+    raw_prompt_override: bool = False,
 ) -> Dict[str, Any]:
     from .app_options import is_feature_enabled
     from .bookmark_sync import _build_epub_alignment
@@ -1705,9 +1837,16 @@ def regenerate_single_scene(
     if not target:
         return {'ok': False, 'error': f'Scene {scene_id} not found.'}
 
+    epub_align = _build_epub_alignment(epub_phys)
     style_def = _STYLE_BY_KEY.get(str(doc.get('style_key') or 'painterly')) or ILLUSTRATION_STYLES[0]
     is_tech_qr = style_def['key'] == 'tech_quickref'
     want_cover = bool(doc.get('use_cover_hint', True)) if use_cover_hint is None else bool(use_cover_hint)
+
+    clean_new_cap = re.sub(r'\s+', ' ', str(new_caption or '')).strip()[:120]
+    if clean_new_cap:
+        target['caption'] = clean_new_cap
+
+    effective_prompt = ''
     if is_tech_qr:
         _, img_bytes = _regenerate_technical_card_with_gemini(
             book_item=book_item,
@@ -1717,6 +1856,20 @@ def regenerate_single_scene(
             custom_prompt=custom_prompt,
         )
     else:
+        if custom_prompt.strip():
+            if raw_prompt_override:
+                effective_prompt = re.sub(r'\s+', ' ', custom_prompt).strip()[:900]
+            else:
+                effective_prompt, refined_cap = _refine_fiction_prompt_with_correction(
+                    book_item=book_item,
+                    epub_align=epub_align,
+                    visual_bible=str(doc.get('visual_bible') or ''),
+                    target_scene=target,
+                    user_direction=custom_prompt,
+                )
+                if not clean_new_cap and refined_cap:
+                    target['caption'] = refined_cap
+            target['last_correction'] = custom_prompt.strip()[:400]
         cov_jpeg = (
             _extract_book_cover_jpeg_bytes(book_item)
             if (want_cover and bool(doc.get('cover_has_visual_reference', True)))
@@ -1727,7 +1880,7 @@ def regenerate_single_scene(
             visual_bible=str(doc.get('visual_bible') or ''),
             scene=target,
             style_def=style_def,
-            custom_prompt=custom_prompt,
+            custom_prompt=effective_prompt,
             cover_jpeg=cov_jpeg,
         )
     if not img_bytes:
@@ -1738,10 +1891,11 @@ def regenerate_single_scene(
     tmp_p = img_p.with_suffix('.jpg.tmp')
     tmp_p.write_bytes(img_bytes)
     tmp_p.replace(img_p)
-    if custom_prompt and not is_tech_qr:
-        target['image_prompt'] = custom_prompt[:900]
+    if effective_prompt and not is_tech_qr:
+        target['image_prompt'] = effective_prompt[:900]
     target['regen_v'] = int(time.time())
     doc['updated_epoch'] = int(time.time())
+    doc['progress_message'] = f'Updated Scene #{target.get("order")}: {target.get("caption", "")}'
     _save_scenes_doc(bid, doc)
 
     if is_tech_qr:
@@ -1752,10 +1906,78 @@ def regenerate_single_scene(
             visual_bible=str(doc.get('visual_bible') or ''),
             cards=scenes,
         )
-    epub_align = _build_epub_alignment(epub_phys)
     if epub_align:
         build_reversible_illustrated_epub(bid, epub_phys, str(book_item.title or 'Book'), epub_align, scenes)
     return _build_status_payload(book_item, True, doc)
+
+
+def delete_single_scene(item_id: str, scene_id: str) -> Dict[str, Any]:
+    """
+    Remove a single inaccurate or unwanted scene illustration, renumber remaining scenes cleanly,
+    and rebuild `[Illustrated].epub` (and `quick_reference.pdf` if technical) so both EPUB and
+    Audiobook playback immediately drop the removed scene.
+    """
+    from .bookmark_sync import _build_epub_alignment
+
+    book_item, _, epub_phys, _ = _resolve_target_book_item(item_id)
+    if not book_item:
+        return {'ok': False, 'error': 'Book not found.'}
+
+    bid = str(book_item.id)
+    doc = _load_scenes_doc(bid)
+    scenes = list(doc.get('scenes') or [])
+    target = next((s for s in scenes if str(s.get('id')) == str(scene_id)), None)
+    if not target:
+        return {'ok': False, 'error': f'Scene {scene_id} not found.'}
+
+    out_dir = get_book_illus_dir(bid, create=False)
+    img_file = str(target.get('image_file') or '')
+    if img_file and (out_dir / img_file).exists():
+        try:
+            (out_dir / img_file).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    remaining = [s for s in scenes if str(s.get('id')) != str(scene_id)]
+    for idx_s, sc in enumerate(remaining, 1):
+        sc['order'] = idx_s
+
+    doc['scenes'] = remaining
+    doc['progress_done'] = len(remaining)
+    doc['progress_total'] = len(remaining)
+    doc['updated_at'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    doc['updated_epoch'] = int(time.time())
+
+    is_tech_qr = str(doc.get('style_key') or '') == 'tech_quickref'
+    if not remaining:
+        for fn in ('illustrated.epub', 'quick_reference.pdf'):
+            fp = out_dir / fn
+            if fp.exists():
+                fp.unlink(missing_ok=True)
+        doc['status'] = 'idle'
+        doc['progress_message'] = 'All scenes removed. Original EPUB was never modified.'
+        _save_scenes_doc(bid, doc)
+    else:
+        doc['progress_message'] = f'Removed scene ({len(remaining)} remaining) and rebuilt [Illustrated].epub.'
+        _save_scenes_doc(bid, doc)
+        if is_tech_qr:
+            build_quick_reference_pdf(
+                book_item_id=bid,
+                book_title=str(book_item.title or 'Book'),
+                book_authors=str(book_item.authors or ''),
+                visual_bible=str(doc.get('visual_bible') or ''),
+                cards=remaining,
+            )
+        if epub_phys and epub_phys.exists():
+            epub_align = _build_epub_alignment(epub_phys)
+            if epub_align:
+                build_reversible_illustrated_epub(bid, epub_phys, str(book_item.title or 'Book'), epub_align, remaining)
+
+    _ILLUS_INDEX_CACHE['expires_at'] = 0.0
+    _ILLUS_ALL_IDS_CACHE.clear()
+    payload = _build_status_payload(book_item, epub_phys is not None, doc)
+    payload['message'] = doc['progress_message']
+    return payload
 
 
 def delete_book_illustrations(item_id: str) -> Dict[str, Any]:
@@ -1771,6 +1993,7 @@ def delete_book_illustrations(item_id: str) -> Dict[str, Any]:
     if d.exists():
         shutil.rmtree(d, ignore_errors=True)
     _ILLUS_INDEX_CACHE['expires_at'] = 0.0
+    _ILLUS_ALL_IDS_CACHE.clear()
     payload = _build_status_payload(book_item, epub_phys is not None, {})
     payload['message'] = 'Removed illustrations & derived EPUB. Original EPUB was never modified.'
     return payload

@@ -4,16 +4,236 @@
   'use strict';
 
   const TARGET_WISHLIST_NAMES = ['books (kindle)', 'print books'];
-  const itemStateByKey = new Map(); // key -> { key, el, asin, isbn, pub_year, title, author, wishlist_name, libResult, annasResult, dpVerified }
+  const DP_META_STORAGE_KEY = 'mylibAmazonDpMetaCache_v2';
+  const DP_META_MAX_ENTRIES = 3000;
+  const itemStateByKey = new Map(); // key -> { key, el, origDomIndex, asin, isbn, pub_year, pubDateInfo, pubDateLoading, pubDateFetched, title, author, wishlist_name, libResult, annasResult, dpVerified }
   const dismissedKeys = new Set();
-  const dpMetaCache = new Map(); // asin -> { isbn, pub_year, full_title }
-  let activeFilter = 'all'; // 'all' | 'in_lib' | 'missing' | 'on_annas'
+  const dpMetaCache = new Map(); // asin -> { isbn, pub_year, pub_date_iso, pub_date_human, pub_date_year_only, edition, full_title, ts }
+  const pubDateFetchQueue = [];
+  const pubDateQueuedKeys = new Set();
+  let activePubDateWorkers = 0;
+  let pubDateBatchTotal = 0;
+  let pubDateBatchDone = 0;
+  let nextOrigDomIndex = 0;
+  let isReorderingDom = false;
+  let saveDpMetaTimer = null;
+  let sortReapplyTimer = null;
+  let activeFilter = 'all'; // 'all' | 'on_sale' | 'in_lib' | 'missing' | 'on_annas'
+  let activeSort = 'default'; // 'default' | 'pub_desc' | 'pub_asc' | 'pub_released_desc' | 'pub_upcoming_asc'
   let mylibraryBaseUrl = 'http://192.168.1.43:8080/mylibrary';
   let annasBaseUrl = '';
   let isAutoScrolling = false;
   let isCheckingAnnasBatch = false;
   let pendingScanTimer = null;
   let wishlistObserver = null;
+
+  const MONTH_LOOKUP = {
+    jan: 1, january: 1, januar: 1, janvier: 1, enero: 1,
+    feb: 2, february: 2, februar: 2, fevrier: 2, 'février': 2, febrero: 2,
+    mar: 3, march: 3, maerz: 3, 'märz': 3, mars: 3, marzo: 3,
+    apr: 4, april: 4, avril: 4, abril: 4,
+    may: 5, mai: 5, mayo: 5,
+    jun: 6, june: 6, juni: 6, juin: 6, junio: 6,
+    jul: 7, july: 7, juli: 7, juillet: 7, julio: 7,
+    aug: 8, august: 8, aout: 8, 'août': 8, agosto: 8,
+    sep: 9, sept: 9, september: 9, septembre: 9, septiembre: 9,
+    oct: 10, october: 10, oktober: 10, octobre: 10, octubre: 10,
+    nov: 11, november: 11, novembre: 11, noviembre: 11,
+    dec: 12, december: 12, dez: 12, dezember: 12, decembre: 12, 'décembre': 12, diciembre: 12
+  };
+  const SHORT_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function pad2(n) {
+    return n < 10 ? `0${n}` : String(n);
+  }
+
+  function todayIsoDate() {
+    const now = new Date();
+    return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+  }
+
+  function isUpcomingPubDate(iso) {
+    if (!iso || iso.length < 10) return false;
+    return iso > todayIsoDate();
+  }
+
+  function buildPubDateObj(year, month, day, yearOnly, monthOnly) {
+    const y = parseInt(year, 10);
+    const m = parseInt(month, 10);
+    const d = parseInt(day, 10);
+    if (!Number.isFinite(y) || y < 1800 || y > 2039) return null;
+    if (!Number.isFinite(m) || m < 1 || m > 12) return null;
+    if (!Number.isFinite(d) || d < 1 || d > 31) return null;
+    const iso = `${y}-${pad2(m)}-${pad2(d)}`;
+    const ts = Date.UTC(y, m - 1, d);
+    let human = `${SHORT_MONTH_NAMES[m - 1]} ${d}, ${y}`;
+    if (yearOnly) human = String(y);
+    else if (monthOnly) human = `${SHORT_MONTH_NAMES[m - 1]} ${y}`;
+    return {
+      iso,
+      ts,
+      year: y,
+      human,
+      yearOnly: Boolean(yearOnly),
+      monthOnly: Boolean(monthOnly)
+    };
+  }
+
+  function parsePublicationDateString(rawText, allowYearOnly) {
+    if (!rawText) return null;
+    const cleaned = String(rawText)
+      .replace(/[\u200e\u200f\u202a-\u202e\u00a0]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) return null;
+
+    // 1. ISO YYYY-MM-DD
+    const mIso = cleaned.match(/\b(1[89]\d{2}|20[0-3]\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/);
+    if (mIso) {
+      return buildPubDateObj(mIso[1], mIso[2], mIso[3], false, false);
+    }
+
+    // 2. Month DD, YYYY (e.g. "December 1, 2026" or "Sept. 13, 2019")
+    const monthPattern = 'Jan(?:uary|uar|vier)?|Feb(?:ruary|ruar|rero)?|F[eé]vr(?:ier)?|Mar(?:ch|s|zo)?|M[aä]rz|Apr(?:il|il)?|Avril|Abril|May|Mai|Mayo|Jun(?:e|i|io)?|Juin|Jul(?:y|i|io)?|Juillet|Aug(?:ust)?|Ao[uû]t|Agosto|Sep(?:t(?:ember|embre)?)?|Septiembre|Oct(?:ober|obre|ubre)?|Okt(?:ober)?|Nov(?:ember|embre|iembre)?|Dec(?:ember|embre)?|D[eé]c(?:embre)?|Dez(?:ember)?|Diciembre';
+    const reMdy = new RegExp(`\\b(${monthPattern})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(1[89]\\d{2}|20[0-3]\\d)\\b`, 'i');
+    const mMdy = cleaned.match(reMdy);
+    if (mMdy) {
+      const mKey = mMdy[1].toLowerCase().replace(/\.$/, '');
+      const mNum = MONTH_LOOKUP[mKey] || MONTH_LOOKUP[mKey.slice(0, 3)];
+      if (mNum) {
+        return buildPubDateObj(mMdy[3], mNum, mMdy[2], false, false);
+      }
+    }
+
+    // 3. DD Month YYYY (e.g. "13 September 2019" or "1. Dezember 2026")
+    const reDmy = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th|\\.)?\\s+(${monthPattern})\\.?,?\\s+(1[89]\\d{2}|20[0-3]\\d)\\b`, 'i');
+    const mDmy = cleaned.match(reDmy);
+    if (mDmy) {
+      const mKey = mDmy[2].toLowerCase().replace(/\.$/, '');
+      const mNum = MONTH_LOOKUP[mKey] || MONTH_LOOKUP[mKey.slice(0, 3)];
+      if (mNum) {
+        return buildPubDateObj(mDmy[3], mNum, mDmy[1], false, false);
+      }
+    }
+
+    // 4. Month YYYY (e.g. "December 2026")
+    const reMy = new RegExp(`\\b(${monthPattern})\\.?,?\\s+(1[89]\\d{2}|20[0-3]\\d)\\b`, 'i');
+    const mMy = cleaned.match(reMy);
+    if (mMy) {
+      const mKey = mMy[1].toLowerCase().replace(/\.$/, '');
+      const mNum = MONTH_LOOKUP[mKey] || MONTH_LOOKUP[mKey.slice(0, 3)];
+      if (mNum) {
+        return buildPubDateObj(mMy[2], mNum, 1, false, true);
+      }
+    }
+
+    // 5. Year-only fallback
+    if (allowYearOnly) {
+      const ym = cleaned.match(/\b(1[89]\d{2}|20[0-3]\d)\b/g);
+      if (ym && ym.length) {
+        const bestYear = Math.max(...ym.map((y) => parseInt(y, 10)));
+        return buildPubDateObj(bestYear, 1, 1, true, false);
+      }
+    }
+    return null;
+  }
+
+  function extractInlinePubDateFromContainer(container) {
+    if (!container) return null;
+    // Check explicit pre-order / release banner on the wishlist item (never match "Item added <date>")
+    const clone = container.cloneNode(true);
+    clone.querySelectorAll('[id^="itemAddedDate"], .dateAddedText, .g-item-comment-row, .mylib-item-panel').forEach((n) => n.remove());
+    const rowText = (clone.textContent || '').replace(/\s+/g, ' ');
+    const mRelease = rowText.match(/\b(?:will\s+be\s+released\s+on|available\s+on|releases?\s+on|publication\s+date\s*:?)\s+([A-Za-z0-9.,\s]{4,30}?(?:1[89]\d{2}|20[0-3]\d))\b/i);
+    if (mRelease) {
+      const parsed = parsePublicationDateString(mRelease[1], false);
+      if (parsed) return parsed;
+    }
+
+    // Check byline edition parenthetical, e.g. "by Author Name (Kindle Edition - Dec 1, 2026)"
+    const bylineEl = container.querySelector('span[id^="item-byline-"]');
+    if (bylineEl && bylineEl.textContent) {
+      const byTxt = bylineEl.textContent.replace(/\s+/g, ' ').trim();
+      if (!/item\s+added/i.test(byTxt)) {
+        const parsed = parsePublicationDateString(byTxt, false);
+        if (parsed) return parsed;
+      }
+    }
+    return null;
+  }
+
+  function applyPubDateToEntry(entry, parsed, source) {
+    if (!entry || !parsed || !parsed.iso) return false;
+    // Prefer exact Amazon dates over year-only or MyLibrary fallback dates
+    if (entry.pubDateInfo) {
+      const cur = entry.pubDateInfo;
+      if (cur.source === 'amazon' && source === 'mylibrary' && !cur.yearOnly) {
+        return false;
+      }
+      if (!cur.yearOnly && parsed.yearOnly) {
+        return false;
+      }
+    }
+    const prevIso = entry.pubDateInfo ? entry.pubDateInfo.iso : '';
+    entry.pubDateInfo = {
+      iso: parsed.iso,
+      ts: parsed.ts,
+      year: parsed.year,
+      human: parsed.human || parsed.iso,
+      yearOnly: Boolean(parsed.yearOnly),
+      monthOnly: Boolean(parsed.monthOnly),
+      source: source || 'amazon'
+    };
+    if (parsed.year && (!entry.pub_year || source === 'amazon')) {
+      entry.pub_year = parsed.year;
+    }
+    return prevIso !== parsed.iso;
+  }
+
+  function loadDpMetaCacheFromStorage() {
+    return new Promise((resolve) => {
+      if (!isExtensionContextValid() || !chrome.storage || !chrome.storage.local) {
+        resolve();
+        return;
+      }
+      try {
+        chrome.storage.local.get({ [DP_META_STORAGE_KEY]: {} }, (res) => {
+          const rawMap = (res && res[DP_META_STORAGE_KEY]) || {};
+          if (rawMap && typeof rawMap === 'object') {
+            Object.keys(rawMap).forEach((asin) => {
+              const v = rawMap[asin];
+              if (v && typeof v === 'object') {
+                dpMetaCache.set(asin, v);
+              }
+            });
+          }
+          resolve();
+        });
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
+  function scheduleSaveDpMetaCache() {
+    if (saveDpMetaTimer) clearTimeout(saveDpMetaTimer);
+    saveDpMetaTimer = setTimeout(() => {
+      saveDpMetaTimer = null;
+      if (!isExtensionContextValid() || !chrome.storage || !chrome.storage.local) return;
+      try {
+        const entries = Array.from(dpMetaCache.entries());
+        // Keep most recent DP_META_MAX_ENTRIES entries
+        const trimmed = entries.length > DP_META_MAX_ENTRIES
+          ? entries.slice(entries.length - DP_META_MAX_ENTRIES)
+          : entries;
+        const obj = {};
+        trimmed.forEach(([k, v]) => {
+          obj[k] = v;
+        });
+        chrome.storage.local.set({ [DP_META_STORAGE_KEY]: obj });
+      } catch (_) {}
+    }, 1200);
+  }
 
   function normalizeAnnasUrl(raw) {
     const s = String(raw || '').trim().replace(/\/+$/, '');
@@ -62,9 +282,19 @@
 
   function teardownInvalidatedContext() {
     isAutoScrolling = false;
+    pubDateFetchQueue.length = 0;
+    pubDateQueuedKeys.clear();
     if (pendingScanTimer) {
       clearTimeout(pendingScanTimer);
       pendingScanTimer = null;
+    }
+    if (saveDpMetaTimer) {
+      clearTimeout(saveDpMetaTimer);
+      saveDpMetaTimer = null;
+    }
+    if (sortReapplyTimer) {
+      clearTimeout(sortReapplyTimer);
+      sortReapplyTimer = null;
     }
     if (wishlistObserver) {
       try {
@@ -386,12 +616,20 @@
 
       if (!itemStateByKey.has(key)) {
         const detectedIsbn = extractIsbnFromContainer(container, asin);
+        const inlinePub = extractInlinePubDateFromContainer(container);
+        const cachedMeta = asin ? dpMetaCache.get(asin) : null;
         const entry = {
           key,
           el: container,
+          origDomIndex: nextOrigDomIndex++,
           titleAnchor,
           asin,
-          isbn: detectedIsbn,
+          isbn: (cachedMeta && cachedMeta.isbn) || detectedIsbn,
+          pub_year: (cachedMeta && cachedMeta.pub_year) || (inlinePub && inlinePub.year) || null,
+          edition: (cachedMeta && cachedMeta.edition) || '',
+          pubDateInfo: null,
+          pubDateLoading: false,
+          pubDateFetched: false,
           title: rawTitle,
           author: rawAuthor,
           wishlist_name: wishlistName,
@@ -399,6 +637,18 @@
           libResult: null,
           annasResult: null
         };
+        if (cachedMeta && cachedMeta.pub_date_iso) {
+          const parsedCached = parsePublicationDateString(cachedMeta.pub_date_iso, true);
+          if (parsedCached) {
+            parsedCached.yearOnly = Boolean(cachedMeta.pub_date_year_only);
+            parsedCached.monthOnly = Boolean(cachedMeta.pub_date_month_only);
+            if (cachedMeta.pub_date_human) parsedCached.human = cachedMeta.pub_date_human;
+            applyPubDateToEntry(entry, parsedCached, 'amazon');
+            entry.pubDateFetched = true;
+          }
+        } else if (inlinePub) {
+          applyPubDateToEntry(entry, inlinePub, 'amazon_inline');
+        }
         applySaleHighlightToRow(entry);
         itemStateByKey.set(key, entry);
         renderItemPanel(entry);
@@ -406,6 +656,7 @@
       } else {
         const existingEntry = itemStateByKey.get(key);
         if (existingEntry) {
+          existingEntry.el = container;
           applySaleHighlightToRow(existingEntry);
         }
       }
@@ -413,6 +664,10 @@
 
     if (newlyFound.length > 0) {
       updateToolbarCounts();
+      enqueuePubDateFetches(newlyFound);
+      if (activeSort !== 'default' && !isAutoScrolling) {
+        scheduleApplyWishlistSort();
+      }
     }
     return newlyFound;
   }
@@ -454,6 +709,16 @@
         </button>
       </div>
       <div class="mylib-bar-actions">
+        <div class="mylib-sort-wrap">
+          <select id="mylib-sort-select" class="mylib-sort-select" title="Sort loaded Amazon Wishlist books by Publication Date (Amazon doesn't natively provide this sort)">
+            <option value="default">↕ Sort: Amazon Default</option>
+            <option value="pub_desc">📅 Pub Date: Newest → Oldest</option>
+            <option value="pub_asc">📅 Pub Date: Oldest → Newest</option>
+            <option value="pub_released_desc">📖 Released Now: Newest → Oldest</option>
+            <option value="pub_upcoming_asc">🚀 Upcoming Pre-Orders First</option>
+          </select>
+          <span id="mylib-pubdate-status" class="mylib-pubdate-status" style="display:none;"></span>
+        </div>
         <button type="button" class="mylib-action-btn" id="mylib-btn-rescan" title="Re-check visible wishlist items against MyLibrary">
           🔄 Check Library
         </button>
@@ -480,9 +745,24 @@
       });
     });
 
+    const sortSelect = bar.querySelector('#mylib-sort-select');
+    if (sortSelect) {
+      sortSelect.value = activeSort;
+      sortSelect.addEventListener('change', () => {
+        activeSort = sortSelect.value || 'default';
+        sortSelect.classList.toggle('mylib-sort-active', activeSort !== 'default');
+        applyWishlistSort();
+        if (activeSort !== 'default') {
+          enqueuePubDateFetches(Array.from(itemStateByKey.values()));
+        }
+      });
+    }
+
     bar.querySelector('#mylib-btn-rescan').addEventListener('click', () => {
       extractWishlistItemsFromDom();
-      checkPendingItemsInMyLibrary(Array.from(itemStateByKey.values()));
+      const allEntries = Array.from(itemStateByKey.values());
+      checkPendingItemsInMyLibrary(allEntries);
+      enqueuePubDateFetches(allEntries);
     });
 
     bar.querySelector('#mylib-btn-autoscroll').addEventListener('click', () => {
@@ -629,6 +909,21 @@
       ? `<span class="mylib-badge mylib-badge-sale" title="${escapeHtml(sale.dropText || sale.summary || 'Reduced price on Amazon')}">🔥 ON SALE: ${escapeHtml(sale.summary || 'Reduced Price')}</span>`
       : '';
 
+    let pubDateBadgeHtml = '';
+    if (entry.pubDateInfo && entry.pubDateInfo.iso) {
+      const p = entry.pubDateInfo;
+      const upcoming = isUpcomingPubDate(p.iso);
+      const disp = p.yearOnly ? String(p.year) : p.iso;
+      const srcHint = p.source === 'mylibrary' ? ' (from MyLibrary)' : '';
+      if (upcoming) {
+        pubDateBadgeHtml = `<span class="mylib-badge mylib-badge-preorder" title="Upcoming release: ${escapeHtml(p.human || p.iso)}${escapeHtml(srcHint)}">🚀 Releases: ${escapeHtml(disp)}</span>`;
+      } else {
+        pubDateBadgeHtml = `<span class="mylib-badge mylib-badge-pubdate" title="Publication Date: ${escapeHtml(p.human || p.iso)}${escapeHtml(srcHint)}">📅 Pub: ${escapeHtml(disp)}</span>`;
+      }
+    } else if (entry.pubDateLoading) {
+      pubDateBadgeHtml = `<span class="mylib-badge mylib-badge-pubdate-loading" title="Fetching publication date from Amazon product page…">⏳ Pub date…</span>`;
+    }
+
     let libBadgeHtml = `<span class="mylib-badge" style="background:rgba(148,163,184,0.2); color:#cbd5e1;">⏳ Checking MyLibrary...</span>`;
     let detailsHtml = '';
 
@@ -747,6 +1042,7 @@
     panel.innerHTML = `
       <div class="mylib-badges-row">
         ${saleBadgeHtml}
+        ${pubDateBadgeHtml}
         ${libBadgeHtml}
         ${annasBadgeHtml}
       </div>
@@ -835,17 +1131,62 @@
         }
       }
 
-      let pub_year = null;
-      const pubDateEl =
+      let parsedPubDate = null;
+      // 1. Rich Product Information carousel cell (cleanest exact date on Kindle, Print & Audible pages)
+      const rpiPubEl =
         doc.querySelector('#rpi-attribute-book_details-publication_date .rpi-attribute-value') ||
-        doc.getElementById('detailBullets_feature_div') ||
-        doc.getElementById('bylineInfo');
-      if (pubDateEl && pubDateEl.textContent) {
-        const ym = pubDateEl.textContent.match(/\b(19[7-9]\d|20[0-2]\d)\b/g);
-        if (ym && ym.length) {
-          pub_year = Math.max(...ym.map((y) => parseInt(y, 10)));
+        doc.querySelector('#rpi-attribute-audiobook_details-release-date .rpi-attribute-value');
+      if (rpiPubEl && rpiPubEl.textContent) {
+        parsedPubDate = parsePublicationDateString(rpiPubEl.textContent, true);
+      }
+
+      // 2. Detail bullets / product details tables (look for explicit Publication/Release Date row first, then Publisher row)
+      if (!parsedPubDate) {
+        const detailRows = Array.from(
+          doc.querySelectorAll(
+            '#detailBullets_feature_div li, #productDetails_detailBullets_sections1 tr, #productDetails_techSpec_section_1 tr, #audibleproductdetails_feature_div tr, table.a-keyvalue tr'
+          )
+        );
+        for (const row of detailRows) {
+          const txt = (row.textContent || '').replace(/\s+/g, ' ').trim();
+          if (/(?:publication|release)\s+date/i.test(txt)) {
+            parsedPubDate = parsePublicationDateString(txt, true);
+            if (parsedPubDate) break;
+          }
+        }
+        if (!parsedPubDate) {
+          for (const row of detailRows) {
+            const txt = (row.textContent || '').replace(/\s+/g, ' ').trim();
+            if (/\bpublisher\b/i.test(txt)) {
+              parsedPubDate = parsePublicationDateString(txt, true);
+              if (parsedPubDate) break;
+            }
+          }
         }
       }
+
+      // 3. Pre-order availability notice ("This title will be released on Month DD, YYYY")
+      if (!parsedPubDate) {
+        const availText = [
+          doc.getElementById('availability') && doc.getElementById('availability').textContent,
+          doc.getElementById('mir-layout-DELIVERY_BLOCK') && doc.getElementById('mir-layout-DELIVERY_BLOCK').textContent
+        ].filter(Boolean).join(' ');
+        const mRel = availText.match(/(?:will\s+be\s+released\s+on|available\s+on)\s+([A-Za-z]+\.?\s+\d{1,2},?\s+\d{4})/i);
+        if (mRel) {
+          parsedPubDate = parsePublicationDateString(mRel[1], false);
+        }
+      }
+
+      // 4. Subtitle / Byline date (e.g. "Hardcover – December 1, 2026" or "Kindle Edition – Oct 15, 2025")
+      if (!parsedPubDate) {
+        const subByText = [
+          doc.getElementById('productSubtitle') && doc.getElementById('productSubtitle').textContent,
+          doc.getElementById('bylineInfo') && doc.getElementById('bylineInfo').textContent
+        ].filter(Boolean).join(' ');
+        parsedPubDate = parsePublicationDateString(subByText, true);
+      }
+
+      const pub_year = parsedPubDate ? parsedPubDate.year : null;
 
       let edition = '';
       const edEl = doc.querySelector('#rpi-attribute-book_details-edition .rpi-attribute-value');
@@ -874,12 +1215,286 @@
         }
       }
 
-      const meta = { isbn, pub_year, edition, full_title };
+      const meta = {
+        isbn,
+        pub_year,
+        pub_date_iso: parsedPubDate ? parsedPubDate.iso : '',
+        pub_date_human: parsedPubDate ? parsedPubDate.human : '',
+        pub_date_year_only: Boolean(parsedPubDate && parsedPubDate.yearOnly),
+        pub_date_month_only: Boolean(parsedPubDate && parsedPubDate.monthOnly),
+        edition,
+        full_title,
+        ts: Date.now()
+      };
       dpMetaCache.set(asin, meta);
+      scheduleSaveDpMetaCache();
       return meta;
     } catch (_) {
       return null;
     }
+  }
+
+  function updatePubDateStatusPill() {
+    const pill = document.getElementById('mylib-pubdate-status');
+    if (!pill) return;
+    const pending = pubDateFetchQueue.length + activePubDateWorkers;
+    if (pending > 0 && pubDateBatchTotal > 0) {
+      const done = Math.min(pubDateBatchDone, pubDateBatchTotal);
+      pill.style.display = '';
+      pill.textContent = `⏳ Dates: ${done}/${pubDateBatchTotal}`;
+      pill.title = `Fetching exact publication dates from Amazon (${done} of ${pubDateBatchTotal})…`;
+    } else if (activeSort !== 'default') {
+      let withDates = 0;
+      itemStateByKey.forEach((e) => {
+        if (e.pubDateInfo && e.pubDateInfo.iso) withDates += 1;
+      });
+      pill.style.display = '';
+      pill.textContent = `📅 ${withDates}/${itemStateByKey.size} dated`;
+      pill.title = `${withDates} of ${itemStateByKey.size} loaded wishlist items have publication dates (cached locally for instant sorting)`;
+    } else {
+      pill.style.display = 'none';
+    }
+  }
+
+  function scheduleApplyWishlistSort() {
+    if (sortReapplyTimer) clearTimeout(sortReapplyTimer);
+    sortReapplyTimer = setTimeout(() => {
+      sortReapplyTimer = null;
+      if (!isAutoScrolling) {
+        applyWishlistSort();
+      }
+    }, 220);
+  }
+
+  function compareEntriesForSort(a, b, mode) {
+    if (mode === 'default') {
+      return (a.origDomIndex || 0) - (b.origDomIndex || 0);
+    }
+    const aHas = Boolean(a.pubDateInfo && a.pubDateInfo.iso);
+    const bHas = Boolean(b.pubDateInfo && b.pubDateInfo.iso);
+    if (aHas !== bHas) {
+      return aHas ? -1 : 1; // Always keep items missing a date at the bottom
+    }
+    if (!aHas && !bHas) {
+      return (a.origDomIndex || 0) - (b.origDomIndex || 0);
+    }
+
+    const aIso = a.pubDateInfo.iso;
+    const bIso = b.pubDateInfo.iso;
+    const aUpcoming = isUpcomingPubDate(aIso);
+    const bUpcoming = isUpcomingPubDate(bIso);
+
+    if (mode === 'pub_released_desc') {
+      // Put already-released books first (Newest -> Oldest), followed by upcoming pre-orders (Soonest -> Furthest)
+      if (aUpcoming !== bUpcoming) {
+        return aUpcoming ? 1 : -1;
+      }
+      if (!aUpcoming) {
+        if (aIso !== bIso) return bIso.localeCompare(aIso);
+      } else if (aIso !== bIso) {
+        return aIso.localeCompare(bIso);
+      }
+      return (a.origDomIndex || 0) - (b.origDomIndex || 0);
+    }
+
+    if (mode === 'pub_upcoming_asc') {
+      // Put upcoming pre-orders first (Soonest -> Furthest), followed by already-released books (Newest -> Oldest)
+      if (aUpcoming !== bUpcoming) {
+        return aUpcoming ? -1 : 1;
+      }
+      if (aUpcoming) {
+        if (aIso !== bIso) return aIso.localeCompare(bIso);
+      } else if (aIso !== bIso) {
+        return bIso.localeCompare(aIso);
+      }
+      return (a.origDomIndex || 0) - (b.origDomIndex || 0);
+    }
+
+    if (mode === 'pub_asc') {
+      if (aIso !== bIso) return aIso.localeCompare(bIso);
+      return (a.origDomIndex || 0) - (b.origDomIndex || 0);
+    }
+
+    // Default pub_desc: Newest -> Oldest
+    if (aIso !== bIso) return bIso.localeCompare(aIso);
+    return (a.origDomIndex || 0) - (b.origDomIndex || 0);
+  }
+
+  function applyWishlistSort() {
+    updatePubDateStatusPill();
+    // Group tracked wishlist DOM items by their actual parentElement (typically ul#g-items)
+    const byParent = new Map();
+    itemStateByKey.forEach((entry) => {
+      if (!entry.el || !entry.el.parentElement || entry.key === 'product_page') return;
+      const parent = entry.el.parentElement;
+      if (!byParent.has(parent)) byParent.set(parent, []);
+      byParent.get(parent).push(entry);
+    });
+
+    isReorderingDom = true;
+    try {
+      byParent.forEach((entries, parent) => {
+        if (entries.length < 2) return;
+        const sorted = entries.slice().sort((a, b) => compareEntriesForSort(a, b, activeSort));
+
+        // Check if already in exact desired DOM order to avoid unnecessary DOM mutations
+        const itemElSet = new Set(entries.map((e) => e.el));
+        const currentOrderEls = [];
+        for (let c = parent.firstElementChild; c; c = c.nextElementSibling) {
+          if (itemElSet.has(c)) currentOrderEls.push(c);
+        }
+        let alreadySorted = currentOrderEls.length === sorted.length;
+        if (alreadySorted) {
+          for (let i = 0; i < sorted.length; i++) {
+            if (currentOrderEls[i] !== sorted[i].el) {
+              alreadySorted = false;
+              break;
+            }
+          }
+        }
+        if (alreadySorted) return;
+
+        // Preserve any non-item header nodes above the first item AND any infinite-scroll sentinels below the items!
+        const firstCurrentEl = currentOrderEls[0];
+        if (!firstCurrentEl) return;
+        const anchor = document.createComment('mylib-wishlist-sort-anchor');
+        parent.insertBefore(anchor, firstCurrentEl);
+        const frag = document.createDocumentFragment();
+        sorted.forEach((entry) => {
+          frag.appendChild(entry.el);
+        });
+        parent.insertBefore(frag, anchor);
+        anchor.remove();
+      });
+    } finally {
+      setTimeout(() => {
+        isReorderingDom = false;
+      }, 60);
+    }
+  }
+
+  function applyMetaToEntry(entry, meta) {
+    if (!entry || !meta) return false;
+    let changedForLibrary = false;
+    let changedPubDate = false;
+    if (meta.isbn && !entry.isbn) {
+      entry.isbn = meta.isbn;
+      changedForLibrary = true;
+    }
+    if (meta.pub_date_iso) {
+      const parsed = parsePublicationDateString(meta.pub_date_iso, true);
+      if (parsed) {
+        parsed.yearOnly = Boolean(meta.pub_date_year_only);
+        parsed.monthOnly = Boolean(meta.pub_date_month_only);
+        if (meta.pub_date_human) parsed.human = meta.pub_date_human;
+        if (applyPubDateToEntry(entry, parsed, 'amazon')) {
+          changedPubDate = true;
+        }
+      }
+    }
+    if (meta.pub_year && entry.pub_year !== meta.pub_year) {
+      entry.pub_year = meta.pub_year;
+      changedForLibrary = true;
+    }
+    if (meta.edition && entry.edition !== meta.edition) {
+      entry.edition = meta.edition;
+      changedForLibrary = true;
+    }
+    if (meta.full_title && meta.full_title.length > (entry.title || '').length + 3) {
+      entry.title = meta.full_title;
+      changedForLibrary = true;
+    }
+    return { changedForLibrary, changedPubDate };
+  }
+
+  function enqueuePubDateFetches(entries) {
+    if (!entries || !entries.length) return;
+    let addedCount = 0;
+    entries.forEach((entry) => {
+      if (!entry || !entry.asin || entry.pubDateFetched || pubDateQueuedKeys.has(entry.key)) return;
+      // Check in-memory cache synchronously first
+      if (dpMetaCache.has(entry.asin)) {
+        const cached = dpMetaCache.get(entry.asin);
+        entry.pubDateFetched = true;
+        applyMetaToEntry(entry, cached);
+        renderItemPanel(entry);
+        return;
+      }
+      pubDateQueuedKeys.add(entry.key);
+      pubDateFetchQueue.push(entry);
+      addedCount += 1;
+    });
+
+    if (addedCount > 0) {
+      if (activePubDateWorkers === 0) {
+        pubDateBatchTotal = pubDateFetchQueue.length;
+        pubDateBatchDone = 0;
+      } else {
+        pubDateBatchTotal += addedCount;
+      }
+      updatePubDateStatusPill();
+      pumpPubDateWorkers();
+    } else {
+      updatePubDateStatusPill();
+    }
+  }
+
+  function pumpPubDateWorkers() {
+    const desiredConcurrency = activeSort !== 'default' ? 4 : 2;
+    while (activePubDateWorkers < desiredConcurrency && pubDateFetchQueue.length > 0) {
+      const entry = pubDateFetchQueue.shift();
+      if (!entry) break;
+      activePubDateWorkers += 1;
+      runPubDateWorkerForEntry(entry).finally(() => {
+        activePubDateWorkers -= 1;
+        pubDateBatchDone += 1;
+        pubDateQueuedKeys.delete(entry.key);
+        updatePubDateStatusPill();
+        if (pubDateFetchQueue.length > 0 && isExtensionContextValid()) {
+          pumpPubDateWorkers();
+        } else if (activePubDateWorkers === 0) {
+          pubDateBatchTotal = 0;
+          pubDateBatchDone = 0;
+          updatePubDateStatusPill();
+          if (activeSort !== 'default' && !isAutoScrolling) {
+            applyWishlistSort();
+          }
+        }
+      });
+    }
+  }
+
+  async function runPubDateWorkerForEntry(entry) {
+    if (!entry || !entry.asin || !isExtensionContextValid()) return;
+    if (!entry.pubDateInfo) {
+      entry.pubDateLoading = true;
+      renderItemPanel(entry);
+    }
+    const meta = await fetchAmazonProductPageMeta(entry.asin);
+    entry.pubDateLoading = false;
+    entry.pubDateFetched = true;
+    if (meta) {
+      const { changedForLibrary, changedPubDate } = applyMetaToEntry(entry, meta);
+      renderItemPanel(entry);
+      if (changedPubDate && activeSort !== 'default' && !isAutoScrolling) {
+        scheduleApplyWishlistSort();
+      }
+      // If this item previously matched MyLibrary only by title/author, re-verify now that we have exact pub_year/ISBN
+      if (
+        changedForLibrary &&
+        entry.libResult &&
+        entry.libResult.in_library &&
+        (entry.libResult.match_type === 'title' || entry.libResult.match_type === 'title_author') &&
+        !entry.dpVerified
+      ) {
+        entry.dpVerified = true;
+        checkPendingItemsInMyLibrary([entry]);
+      }
+    } else {
+      renderItemPanel(entry);
+    }
+    // Gentle pause so same-origin requests stay polite
+    await new Promise((r) => setTimeout(r, activeSort !== 'default' ? 140 : 260));
   }
 
   /**
@@ -893,24 +1508,13 @@
     const meta = await fetchAmazonProductPageMeta(entry.asin);
     if (!meta) return;
 
-    let changed = false;
-    if (meta.isbn && !entry.isbn) {
-      entry.isbn = meta.isbn;
-      changed = true;
+    entry.pubDateFetched = true;
+    const { changedForLibrary, changedPubDate } = applyMetaToEntry(entry, meta);
+    renderItemPanel(entry);
+    if (changedPubDate && activeSort !== 'default' && !isAutoScrolling) {
+      scheduleApplyWishlistSort();
     }
-    if (meta.pub_year && entry.pub_year !== meta.pub_year) {
-      entry.pub_year = meta.pub_year;
-      changed = true;
-    }
-    if (meta.edition && entry.edition !== meta.edition) {
-      entry.edition = meta.edition;
-      changed = true;
-    }
-    if (meta.full_title && meta.full_title.length > (entry.title || '').length + 3) {
-      entry.title = meta.full_title;
-      changed = true;
-    }
-    if (changed) {
+    if (changedForLibrary) {
       checkPendingItemsInMyLibrary([entry]);
     }
   }
@@ -1025,6 +1629,20 @@
           const entry = itemStateByKey.get(String(r.key));
           if (entry) {
             entry.libResult = r;
+            // Fallback publication date from exact ISBN/ASIN MyLibrary match if Amazon hasn't supplied one yet
+            if (
+              !entry.pubDateInfo &&
+              r.in_library &&
+              (r.match_type === 'isbn' || r.match_type === 'asin') &&
+              Array.isArray(r.matches) &&
+              r.matches[0] &&
+              r.matches[0].pub_date
+            ) {
+              const parsedLibPub = parsePublicationDateString(r.matches[0].pub_date, true);
+              if (parsedLibPub) {
+                applyPubDateToEntry(entry, parsedLibPub, 'mylibrary');
+              }
+            }
             renderItemPanel(entry);
             // If matched only by title/author (not exact ISBN/ASIN) and not yet verified via /dp/<ASIN>,
             // verify the product page's publication year & ISBN in the background to prevent same-title false positives!
@@ -1035,6 +1653,9 @@
         });
         updateToolbarCounts();
         applyWishlistFilter();
+        if (activeSort !== 'default' && !isAutoScrolling) {
+          scheduleApplyWishlistSort();
+        }
       });
     }
   }
@@ -1044,6 +1665,9 @@
     if (isAutoScrolling) {
       isAutoScrolling = false;
       if (btn) btn.textContent = '⏬ Auto-Scroll Entire Wishlist';
+      if (activeSort !== 'default') {
+        applyWishlistSort();
+      }
       return;
     }
     isAutoScrolling = true;
@@ -1072,6 +1696,9 @@
       if (unchangedCount >= 4 || (endOfListMarker && atBottom && unchangedCount >= 2)) {
         isAutoScrolling = false;
         if (btn) btn.textContent = '✅ Entire Wishlist Scanned';
+        if (activeSort !== 'default') {
+          applyWishlistSort();
+        }
         window.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
@@ -1082,20 +1709,23 @@
 
   function exportWishlistCsv() {
     const includeAnnas = Boolean(annasBaseUrl);
-    const baseCols = ['Wishlist', 'Title', 'Author', 'ASIN', 'ISBNs', 'On Sale', 'Current Price', 'Sale Details', 'In MyLibrary', 'MyLibrary Formats'];
+    const baseCols = ['Wishlist', 'Title', 'Author', 'Publication Date', 'ASIN', 'ISBNs', 'On Sale', 'Current Price', 'Sale Details', 'In MyLibrary', 'MyLibrary Formats'];
     const rows = [
       includeAnnas ? [...baseCols, 'On Annas Archive', 'Annas Matches', 'Annas Search URL'] : baseCols
     ];
-    itemStateByKey.forEach((e) => {
+    const exportEntries = Array.from(itemStateByKey.values()).sort((a, b) => compareEntriesForSort(a, b, activeSort));
+    exportEntries.forEach((e) => {
       const lib = e.libResult || {};
       const annas = e.annasResult || {};
       const sale = e.saleInfo || {};
+      const pubStr = (e.pubDateInfo && (e.pubDateInfo.yearOnly ? String(e.pubDateInfo.year) : e.pubDateInfo.iso)) || '';
       const row = [
         e.wishlist_name || '',
         lib.cleaned_title || e.title || '',
         lib.cleaned_author || e.author || '',
+        pubStr,
         e.asin || '',
-        (lib.isbns || []).join(' '),
+        (lib.isbns || (e.isbn ? [e.isbn] : [])).join(' '),
         sale.onSale ? 'YES' : 'NO',
         sale.currentPrice || '',
         sale.summary || '',
@@ -1127,7 +1757,7 @@
 
   async function init() {
     if (!isExtensionContextValid()) return;
-    await Promise.all([loadSettings(), loadDismissedKeys()]);
+    await Promise.all([loadSettings(), loadDismissedKeys(), loadDpMetaCacheFromStorage()]);
     ensureTopToolbar();
     syncAnnasToolbarVisibility();
     highlightTargetWishlistsInSidebar();
@@ -1155,6 +1785,7 @@
     } catch (_) {}
 
     wishlistObserver = new MutationObserver(() => {
+      if (isReorderingDom) return;
       if (!isExtensionContextValid()) {
         teardownInvalidatedContext();
         return;

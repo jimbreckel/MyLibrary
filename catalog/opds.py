@@ -811,6 +811,12 @@ def _rebuild_tags_shelf_cache() -> Dict[str, Any]:
                 continue
     except Exception:
         pass
+    finally:
+        try:
+            from .pg_scanner_db import close_thread_scanner_db
+            close_thread_scanner_db()
+        except Exception:
+            pass
     return _TAGS_SHELF_CACHE
 
 
@@ -875,7 +881,7 @@ def _get_bookmarked_cache_disk_paths() -> List[Path]:
     return paths
 
 
-def _try_load_bookmarked_disk_cache(now: float, dir_mtime: float) -> bool:
+def _try_load_bookmarked_disk_cache(now: float, dir_mtime: float, allow_stale: bool = False) -> bool:
     import uuid as _uuid
     from types import SimpleNamespace as _NS
     for p in _get_bookmarked_cache_disk_paths():
@@ -883,7 +889,8 @@ def _try_load_bookmarked_disk_cache(now: float, dir_mtime: float) -> bool:
             if not p.exists():
                 continue
             data = json.loads(p.read_text(encoding='utf-8'))
-            if float(data.get('dir_mtime') or -1.0) != dir_mtime:
+            disk_dir_mtime = float(data.get('dir_mtime') or -1.0)
+            if not allow_stale and disk_dir_mtime != dir_mtime:
                 continue
             raw_ids = data.get('item_ids') or []
             moon_meta_by_id = data.get('moon_meta_by_id') or {}
@@ -891,13 +898,14 @@ def _try_load_bookmarked_disk_cache(now: float, dir_mtime: float) -> bool:
                 continue
             item_ids = [_uuid.UUID(str(x)) for x in raw_ids]
             items_with_meta = [(_NS(id=cid), moon_meta_by_id.get(str(cid), {})) for cid in item_ids]
-            _BOOKMARKED_SHELF_CACHE['expires_at'] = now + 1800.0
-            _BOOKMARKED_SHELF_CACHE['dir_mtime'] = dir_mtime
+            is_exact = (disk_dir_mtime == dir_mtime)
+            _BOOKMARKED_SHELF_CACHE['expires_at'] = (now + 1800.0) if is_exact else 0.0
+            _BOOKMARKED_SHELF_CACHE['dir_mtime'] = dir_mtime if is_exact else disk_dir_mtime
             _BOOKMARKED_SHELF_CACHE['items_with_meta'] = items_with_meta
             _BOOKMARKED_SHELF_CACHE['item_ids'] = item_ids
             _BOOKMARKED_SHELF_CACHE['moon_meta_by_id'] = moon_meta_by_id
             _BOOKMARKED_SHELF_CACHE['total_moon_stems'] = int(data.get('total_moon_stems') or len(item_ids))
-            return True
+            return is_exact
         except Exception:
             continue
     return False
@@ -934,8 +942,12 @@ def get_dynamic_bookmarked_shelf(_force_sync: bool = False) -> Dict[str, Any]:
         return _BOOKMARKED_SHELF_CACHE
 
     if not _force_sync:
-        if _try_load_bookmarked_disk_cache(now, dir_mtime):
+        if _BOOKMARKED_SHELF_CACHE.get('_refreshing') and _BOOKMARKED_SHELF_CACHE['item_ids']:
             return _BOOKMARKED_SHELF_CACHE
+        if _try_load_bookmarked_disk_cache(now, dir_mtime, allow_stale=False):
+            return _BOOKMARKED_SHELF_CACHE
+        if not _BOOKMARKED_SHELF_CACHE['item_ids']:
+            _try_load_bookmarked_disk_cache(now, dir_mtime, allow_stale=True)
         if _BOOKMARKED_SHELF_CACHE['item_ids']:
             if not _BOOKMARKED_SHELF_CACHE.get('_refreshing'):
                 _BOOKMARKED_SHELF_CACHE['_refreshing'] = True
@@ -947,6 +959,11 @@ def get_dynamic_bookmarked_shelf(_force_sync: bool = False) -> Dict[str, Any]:
                         pass
                     finally:
                         _BOOKMARKED_SHELF_CACHE['_refreshing'] = False
+                        try:
+                            from .pg_scanner_db import close_thread_scanner_db
+                            close_thread_scanner_db()
+                        except Exception:
+                            pass
 
                 import threading
                 threading.Thread(target=_bg_refresh_bm, daemon=True).start()
@@ -1087,24 +1104,43 @@ def get_dynamic_bookmarked_shelf(_force_sync: bool = False) -> Dict[str, Any]:
     by_norm_title: Dict[str, List[CatalogItem]] = {}
 
     try:
-        if cand_paths or cand_fnames:
-            loc_qs = (
-                FileLocation.objects.filter(Q(file_path__in=list(cand_paths)) | Q(file_name__in=list(cand_fnames)))
+        # Query `file_path__in` and `file_name__in` separately so PostgreSQL uses
+        # `idx_filelocation_file_path` and `idx_filelocation_file_name` (<10ms total)
+        # instead of a 1.76M-row sequential scan caused by `OR`!
+        if cand_paths:
+            loc_path_qs = (
+                FileLocation.objects.filter(file_path__in=list(cand_paths))
                 .select_related('catalog_item')
-                .defer('catalog_item__cover_thumbnail', 'catalog_item__description')
-                .prefetch_related('catalog_item__files')[:2000]
+                .only(
+                    'id', 'file_path', 'file_name', 'catalog_item_id',
+                    'catalog_item__id', 'catalog_item__title', 'catalog_item__authors', 'catalog_item__item_type',
+                )[:2000]
             )
-            for loc in loc_qs:
+            for loc in loc_path_qs:
                 if loc.catalog_item:
                     by_path[loc.file_path] = loc.catalog_item
+                    by_fname_lower[loc.file_name.lower()] = loc.catalog_item
+                    by_fname_lower[_moon_sanitize_stem(loc.file_name).lower()] = loc.catalog_item
+
+        if cand_fnames:
+            loc_fn_qs = (
+                FileLocation.objects.filter(file_name__in=list(cand_fnames))
+                .select_related('catalog_item')
+                .only(
+                    'id', 'file_path', 'file_name', 'catalog_item_id',
+                    'catalog_item__id', 'catalog_item__title', 'catalog_item__authors', 'catalog_item__item_type',
+                )[:2000]
+            )
+            for loc in loc_fn_qs:
+                if loc.catalog_item:
+                    by_path.setdefault(loc.file_path, loc.catalog_item)
                     by_fname_lower[loc.file_name.lower()] = loc.catalog_item
                     by_fname_lower[_moon_sanitize_stem(loc.file_name).lower()] = loc.catalog_item
 
         if cand_titles_ordered:
             ci_qs = (
                 CatalogItem.objects.filter(title__in=cand_titles_ordered[:2500])
-                .defer('cover_thumbnail', 'description')
-                .prefetch_related('files')[:3000]
+                .only('id', 'title', 'authors', 'item_type')[:3000]
             )
             for ci in ci_qs:
                 nt = _norm_lookup_str(ci.title)
@@ -1948,10 +1984,192 @@ def _flush_enriched_cache_to_disk() -> None:
             except Exception:
                 continue
         _ENRICHED_PATHS_CACHE['last_disk_save_at'] = now_m
+        _persist_fast_enriched_summary_counts()
     except Exception:
         pass
     finally:
         _ENRICHED_PATHS_CACHE['_disk_saving'] = False
+        try:
+            from .pg_scanner_db import close_thread_scanner_db
+            close_thread_scanner_db()
+        except Exception:
+            pass
+
+
+def _get_enriched_summary_counts_paths() -> List[Path]:
+    paths: List[Path] = [Path('/tmp/mylibrary_summary_counts.json')]
+    for d in (Path('/books_bad'), Path('/volume1/common/Media/Books_bad'), Path(r'U:\Media\Books_bad')):
+        try:
+            if d.exists() and d.is_dir():
+                paths.append(d / '.enriched_summary_counts.json')
+                break
+        except Exception:
+            continue
+    return paths
+
+
+def _persist_fast_enriched_summary_counts() -> None:
+    try:
+        enr_ids = _ENRICHED_PATHS_CACHE.get('enriched_item_ids')
+        if enr_ids is None:
+            return
+        counts_patch = {
+            'enriched_count': len(enr_ids),
+            'needs_review_count': len(_ENRICHED_PATHS_CACHE.get('needs_review_item_ids') or ()),
+            'strict_in_review_count': len(_ENRICHED_PATHS_CACHE.get('strict_in_review_ids') or ()),
+            'no_match_count': len(_ENRICHED_PATHS_CACHE.get('no_match_item_ids') or ()),
+            'excluded_count': len(_ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids') or enr_ids),
+            'saved_at': time.time(),
+        }
+        for sp in _get_enriched_summary_counts_paths():
+            try:
+                existing: Dict[str, Any] = {}
+                if sp.exists():
+                    try:
+                        existing = json.loads(sp.read_text(encoding='utf-8')) or {}
+                    except Exception:
+                        existing = {}
+                existing.update(counts_patch)
+                tmp_sp = sp.with_name(f'.{sp.name}.{os.getpid()}.tmp')
+                tmp_sp.write_text(json.dumps(existing), encoding='utf-8')
+                os.replace(tmp_sp, sp)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def get_fast_enriched_sidebar_counts() -> Dict[str, Any]:
+    """
+    Non-blocking (< 0.5ms) enriched/review/no-match sidebar counts for `DashboardView`:
+      - If `_ENRICHED_PATHS_CACHE` is already warm in this worker's RAM, returns exact live counts
+        and `cache_warm=True`.
+      - If `_ENRICHED_PATHS_CACHE` is still cold-loading on a newly started/recycled worker, triggers
+        `_cold_populate_enriched_cache_worker` asynchronously (0ms wait!) and immediately returns
+        the persisted summary counts from `/tmp/mylibrary_summary_counts.json` or `/books_bad/.enriched_summary_counts.json`.
+    """
+    if (
+        len(_ENRICHED_PATHS_CACHE.get('paths_set') or ()) >= 100
+        and _ENRICHED_PATHS_CACHE.get('enriched_item_ids') is not None
+    ):
+        _trigger_incremental_enriched_sync()
+        _reconcile_live_review_and_nomatch_cache(force=False)
+        enr_ids = _ENRICHED_PATHS_CACHE.get('enriched_item_ids') or []
+        rev_ids = _ENRICHED_PATHS_CACHE.get('needs_review_item_ids') or []
+        strict_ids = _ENRICHED_PATHS_CACHE.get('strict_in_review_ids') or []
+        nm_ids = _ENRICHED_PATHS_CACHE.get('no_match_item_ids')
+        if nm_ids is None:
+            s_set = _ENRICHED_PATHS_CACHE.get('strict_in_review_ids_set') or set(strict_ids)
+            nm_ids = [cid for cid in rev_ids if cid not in s_set]
+        excl_ids = _ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids') or enr_ids
+        return {
+            'cache_warm': True,
+            'enriched_count': len(enr_ids),
+            'needs_review_count': len(rev_ids),
+            'strict_in_review_count': len(strict_ids),
+            'no_match_count': len(nm_ids),
+            'excluded_count': len(excl_ids),
+            'excluded_set': _ENRICHED_PATHS_CACHE.get('excluded_from_needs_enriching_ids_set') or set(),
+        }
+
+    if not _ENRICHED_COLD_LOAD_STATE.get('loading'):
+        _ENRICHED_COLD_LOAD_STATE['event'].clear()
+        _ENRICHED_COLD_LOAD_STATE['loading'] = True
+        threading.Thread(target=_cold_populate_enriched_cache_worker, daemon=True).start()
+
+    for sp in _get_enriched_summary_counts_paths():
+        try:
+            if sp.exists():
+                d = json.loads(sp.read_text(encoding='utf-8')) or {}
+                if int(d.get('enriched_count') or 0) > 0:
+                    enr_c = int(d.get('enriched_count') or 0)
+                    rev_c = int(d.get('needs_review_count') or 0)
+                    strict_c = int(d.get('strict_in_review_count') or 0)
+                    nm_c = int(d.get('no_match_count') or max(0, rev_c - strict_c))
+                    excl_c = int(d.get('excluded_count') or (enr_c + rev_c))
+                    return {
+                        'cache_warm': False,
+                        'enriched_count': enr_c,
+                        'needs_review_count': rev_c,
+                        'strict_in_review_count': strict_c,
+                        'no_match_count': nm_c,
+                        'excluded_count': excl_c,
+                        'excluded_set': set(),
+                    }
+        except Exception:
+            continue
+
+    # Ultra-fast fallback SQL count if no summary JSON exists yet on disk
+    try:
+        db_path = _get_scanner_db_path()
+        conn = connect_scanner_db(db_path, timeout=2.0)
+        enr_c = int((conn.execute("SELECT COUNT(*) FROM processed_files WHERE status = 'SUCCESS'").fetchone() or [0])[0] or 0)
+        return {
+            'cache_warm': False,
+            'enriched_count': enr_c,
+            'needs_review_count': 0,
+            'strict_in_review_count': 0,
+            'no_match_count': 0,
+            'excluded_count': enr_c,
+            'excluded_set': set(),
+        }
+    except Exception:
+        return {
+            'cache_warm': False,
+            'enriched_count': 0,
+            'needs_review_count': 0,
+            'strict_in_review_count': 0,
+            'no_match_count': 0,
+            'excluded_count': 0,
+            'excluded_set': set(),
+        }
+
+
+def batch_lookup_processed_status_for_paths(file_paths: List[str]) -> Dict[str, str]:
+    """
+    Fast (< 2ms) indexed batch lookup of `processed_files.status` for up to ~50 file paths
+    on a single page when `_ENRICHED_PATHS_CACHE` is still cold-loading in the background.
+    """
+    cands: List[str] = []
+    seen: set = set()
+    for raw_p in (file_paths or ()):
+        if not raw_p:
+            continue
+        np = str(raw_p).strip().replace('\\', '/')
+        if not np:
+            continue
+        for v in (
+            [np, '/volume1/common/Media/Books/' + np[7:]]
+            if np.startswith('/books/')
+            else ([np, '/books/' + np[28:]] if np.startswith('/volume1/common/Media/Books/') else [np])
+        ):
+            if v not in seen:
+                seen.add(v)
+                cands.append(v)
+    if not cands:
+        return {}
+    out: Dict[str, str] = {}
+    try:
+        db_path = _get_scanner_db_path()
+        conn = connect_scanner_db(db_path, timeout=2.5)
+        ph = ','.join(['?'] * len(cands))
+        rows = conn.execute(
+            f"SELECT file_path, status FROM processed_files WHERE file_path IN ({ph})",
+            cands,
+        ).fetchall()
+        for r in rows:
+            if not r or not r[0]:
+                continue
+            fp_s = str(r[0])
+            st_s = str(r[1] or '').strip().upper()
+            out[fp_s] = st_s
+            if fp_s.startswith('/volume1/common/Media/Books/'):
+                out['/books/' + fp_s[28:]] = st_s
+            elif fp_s.startswith('/books/'):
+                out['/volume1/common/Media/Books/' + fp_s[7:]] = st_s
+    except Exception:
+        pass
+    return out
 
 
 def _save_enriched_cache_to_disk(force: bool = False) -> None:
@@ -1970,9 +2188,10 @@ def _save_enriched_cache_to_disk(force: bool = False) -> None:
     threading.Thread(target=_delayed_save, daemon=True).start()
 
 
-def _load_enriched_cache_from_disk(skip_sync: bool = False) -> bool:
+def _load_enriched_cache_from_disk(skip_sync: bool = False, skip_db_index_check: bool = False) -> bool:
     import uuid as _uuid
-    _ensure_filelocation_path_index()
+    if not skip_db_index_check:
+        _ensure_filelocation_path_index()
     cand_paths = [p for p in _get_enriched_cache_disk_paths() if p.exists()]
     # Prefer fast RAM `/tmp/` tmpfs snapshot unless NAS backup is >30 min newer (e.g. fresh container start)
     best_mt = max((p.stat().st_mtime for p in cand_paths), default=0.0)
@@ -2049,6 +2268,7 @@ def _load_enriched_cache_from_disk(skip_sync: bool = False) -> bool:
                 default=p.stat().st_mtime,
             )
             _ENRICHED_PATHS_CACHE['_refreshing'] = False
+            _persist_fast_enriched_summary_counts()
             if not skip_sync:
                 threading.Thread(target=_sync_incremental_enriched_changes, kwargs={'force_check': True}, daemon=True).start()
             return True
@@ -2064,6 +2284,24 @@ def _ensure_search_trigram_indexes_bg() -> None:
     try:
         from django.db import connection
         with connection.cursor() as cur:
+            if connection.vendor == 'postgresql':
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM pg_indexes
+                    WHERE schemaname = 'public'
+                      AND indexname IN (
+                          'idx_catalogitem_title_trgm',
+                          'idx_catalogitem_authors_trgm',
+                          'idx_filelocation_filename_trgm',
+                          'idx_processed_files_file_path',
+                          'idx_processed_files_updated_at',
+                          'idx_processed_files_status'
+                      )
+                    """
+                )
+                row = cur.fetchone()
+                if row and int(row[0] or 0) >= 6:
+                    return
             cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_catalogitem_title_trgm ON catalog_catalogitem USING gin (title gin_trgm_ops)"
@@ -2085,6 +2323,12 @@ def _ensure_search_trigram_indexes_bg() -> None:
             )
     except Exception:
         pass
+    finally:
+        try:
+            from .pg_scanner_db import close_thread_scanner_db
+            close_thread_scanner_db()
+        except Exception:
+            pass
 
 
 def _ensure_filelocation_path_index() -> None:
@@ -2094,10 +2338,17 @@ def _ensure_filelocation_path_index() -> None:
     _FILELOCATION_PATH_INDEX_READY = True
     try:
         from django.db import connection
+        has_path_idx = False
         with connection.cursor() as cur:
-            cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_catalog_filelocation_file_path ON catalog_filelocation (file_path)"
-            )
+            if connection.vendor == 'postgresql':
+                cur.execute(
+                    "SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_catalog_filelocation_file_path' LIMIT 1"
+                )
+                has_path_idx = cur.fetchone() is not None
+            if not has_path_idx:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_catalog_filelocation_file_path ON catalog_filelocation (file_path)"
+                )
         import threading
         threading.Thread(target=_ensure_search_trigram_indexes_bg, daemon=True).start()
     except Exception:
@@ -2112,6 +2363,12 @@ _ENRICHED_COLD_LOAD_STATE: Dict[str, Any] = {
 
 def _cold_populate_enriched_cache_worker() -> None:
     try:
+        try:
+            w_age = int(os.environ.get('MYLIBRARY_GUNICORN_WORKER_AGE') or 0)
+            if w_age > 1:
+                time.sleep(((w_age - 1) % 3) * 8.0)
+        except Exception:
+            pass
         with _ENRICHED_CACHE_LOAD_LOCK:
             if len(_ENRICHED_PATHS_CACHE.get('paths_set') or ()) >= 100:
                 return
@@ -2121,6 +2378,11 @@ def _cold_populate_enriched_cache_worker() -> None:
     finally:
         _ENRICHED_COLD_LOAD_STATE['loading'] = False
         _ENRICHED_COLD_LOAD_STATE['event'].set()
+        try:
+            from .pg_scanner_db import close_thread_scanner_db
+            close_thread_scanner_db()
+        except Exception:
+            pass
 
 
 def get_enriched_paths_set() -> set:
@@ -2392,11 +2654,15 @@ def _reconcile_live_review_and_nomatch_cache(force: bool = False) -> None:
     against `processed_files`. Runs asynchronously in the background when warm (`force=False`) so
     HTTP requests never block during NAS disk I/O contention.
     """
+    if not force and _ENRICHED_PATHS_CACHE.get('enriched_item_ids') is None:
+        # Cold worker is still hydrating `.enriched_paths_cache.json` in background;
+        # never block foreground HTTP requests or reconcile against an empty `enr_set`.
+        return
     now_m = time.monotonic()
     min_gap = 60.0 if _ENRICHED_PATHS_CACHE.get('last_rev_reconcile_slow') else 20.0
     if not force and (now_m - float(_ENRICHED_PATHS_CACHE.get('last_review_reconcile_at') or 0.0)) < min_gap:
         return
-    if not force and _ENRICHED_PATHS_CACHE.get('needs_review_item_ids') is not None:
+    if not force:
         if not _ENRICHED_PATHS_CACHE.get('_rev_reconcile_bg'):
             _ENRICHED_PATHS_CACHE['_rev_reconcile_bg'] = True
             _ENRICHED_PATHS_CACHE['last_review_reconcile_at'] = now_m
@@ -2406,6 +2672,11 @@ def _reconcile_live_review_and_nomatch_cache(force: bool = False) -> None:
                     _reconcile_live_review_and_nomatch_cache_sync()
                 finally:
                     _ENRICHED_PATHS_CACHE['_rev_reconcile_bg'] = False
+                    try:
+                        from .pg_scanner_db import close_thread_scanner_db
+                        close_thread_scanner_db()
+                    except Exception:
+                        pass
 
             threading.Thread(target=_bg_rev, daemon=True).start()
         return
@@ -2476,15 +2747,27 @@ def _reconcile_live_review_and_nomatch_cache_locked() -> None:
 
         cid_by_path: Dict[str, Any] = {}
         if all_paths:
-            for p_val, cid_val in FileLocation.objects.filter(file_path__in=list(all_paths)).order_by().values_list('file_path', 'catalog_item_id'):
-                if p_val and cid_val:
-                    cid_by_path[p_val] = cid_val
+            paths_list = list(all_paths)
+            for _off in range(0, len(paths_list), 1000):
+                for p_val, cid_val in FileLocation.objects.filter(file_path__in=paths_list[_off:_off + 1000]).order_by().values_list('file_path', 'catalog_item_id'):
+                    if p_val and cid_val:
+                        cid_by_path[p_val] = cid_val
+
+        unmatched_shas = set()
+        for _st_u, fp, alt_fp, s1, s2 in parsed_rows:
+            if fp not in cid_by_path and alt_fp not in cid_by_path:
+                if s1:
+                    unmatched_shas.add(s1)
+                if s2:
+                    unmatched_shas.add(s2)
 
         cid_by_sha: Dict[str, Any] = {}
-        if all_shas:
-            for h_val, cid_val in FileLocation.objects.filter(file_hash__in=list(all_shas)).order_by().values_list('file_hash', 'catalog_item_id'):
-                if h_val and cid_val and h_val not in cid_by_sha:
-                    cid_by_sha[h_val] = cid_val
+        if unmatched_shas:
+            shas_list = list(unmatched_shas)
+            for _off in range(0, len(shas_list), 500):
+                for h_val, cid_val in FileLocation.objects.filter(file_hash__in=shas_list[_off:_off + 500]).order_by().values_list('file_hash', 'catalog_item_id'):
+                    if h_val and cid_val and h_val not in cid_by_sha:
+                        cid_by_sha[h_val] = cid_val
 
         strict_list = []
         strict_set = set()
@@ -7078,6 +7361,9 @@ def sync_tobooks_drop_folder(run_async: bool = False) -> Dict[str, Any]:
     if _TOBOOKS_SYNC_STATE.get('running'):
         return {'ok': True, 'processed': 0, 'status': 'already_running'}
 
+    if cur_mtime and cur_mtime == float(_TOBOOKS_SYNC_STATE.get('last_mtime') or 0.0):
+        return {'ok': True, 'processed': 0}
+
     # Quick check if any files exist in /toBooks
     has_files = False
     try:
@@ -7381,6 +7667,11 @@ def sync_tobooks_drop_folder(run_async: bool = False) -> Dict[str, Any]:
                     pass
         finally:
             _TOBOOKS_SYNC_STATE['running'] = False
+            try:
+                from .pg_scanner_db import close_thread_scanner_db
+                close_thread_scanner_db()
+            except Exception:
+                pass
         return {'ok': True, 'processed': processed_count}
 
     if run_async:
@@ -13160,6 +13451,7 @@ def generate_ai_description_from_content(
     mode: str = 'description',
     allow_prose_fallback: bool = True,
     bypass_daily_budget: bool = True,
+    extra_image_data_uris: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     On-demand AI Content-Based Metadata & Description Generator
@@ -13261,6 +13553,54 @@ def generate_ai_description_from_content(
     emb_authors = ''
     emb_pub = ''
     emb_subjects: List[str] = []
+
+    if extra_image_data_uris:
+        for d_uri in extra_image_data_uris[:4]:
+            if isinstance(d_uri, str) and d_uri.startswith('data:image') and ',' in d_uri:
+                try:
+                    raw_b = base64.b64decode(d_uri.split(',', 1)[1])
+                    if raw_b and len(raw_b) > 500:
+                        page_images_bytes.append(raw_b)
+                except Exception:
+                    pass
+
+    is_video_target = (
+        phys_path.suffix.lower() in ('.mp4', '.m4v', '.mkv', '.webm', '.mov')
+        or '/videos/' in (raw_path or str(phys_path)).replace('\\', '/').lower()
+        or '/media/videos/' in (raw_path or str(phys_path)).replace('\\', '/').lower()
+        or (item is not None and getattr(item, 'item_type', '') == 'VIDEO')
+    )
+    if is_video_target:
+        try:
+            from .video_courses import inspect_video_item
+            v_info = inspect_video_item(str(phys_path))
+            if v_info.get('ok'):
+                if v_info.get('title') and not emb_title:
+                    emb_title = str(v_info['title']).strip()
+                if v_info.get('authors') and v_info['authors'] != 'Unknown Author' and not emb_authors:
+                    emb_authors = str(v_info['authors']).strip()
+                v_lines = [
+                    f"[Video Media Metadata]",
+                    f"Course / Video Title: {v_info.get('title') or phys_path.stem}",
+                    f"Instructor / Creator: {v_info.get('authors') or 'Unknown'}",
+                    f"Format: {v_info.get('container_kind', '').upper()} ({v_info.get('lessons_count', 1)} lesson(s), {v_info.get('sections_count', 1)} section(s), Duration: {v_info.get('formatted_duration') or 'unknown'})",
+                ]
+                m_ts = re.match(r'^(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_-](\d{2})(\d{2})(\d{2})', phys_path.stem)
+                if m_ts:
+                    v_lines.append(
+                        f"Filename Recording Timestamp: {m_ts.group(1)}-{m_ts.group(2)}-{m_ts.group(3)} at {m_ts.group(4)}:{m_ts.group(5)}:{m_ts.group(6)}"
+                    )
+                if v_info.get('description'):
+                    v_lines.append(f"\n[Course Overview]\n{v_info['description']}")
+                v_lessons = v_info.get('lessons') or []
+                if len(v_lessons) > 1 or (v_lessons and v_lessons[0].get('summary')):
+                    v_lines.append("\n[Video Sections & Lessons]")
+                    for vl in v_lessons[:60]:
+                        s_part = f" — {vl['summary']}" if vl.get('summary') else ''
+                        v_lines.append(f"- [{vl.get('section_title', 'Video')}] {vl.get('title', '')}{s_part}")
+                content_chunks.append('\n'.join(v_lines))
+        except Exception:
+            pass
 
     cur_item_title = (title or (item.title if item else '') or '').strip()
     cur_item_authors = (authors or (item.authors if item else '') or '').strip()
@@ -14328,6 +14668,13 @@ def generate_ai_description_from_content(
                             cover_upgraded = True
                 except Exception:
                     pass
+        elif is_video_target and extra_image_data_uris and not item.cover_thumbnail and not item.cover_image_url:
+            # Auto-populate a real video frame as the thumbnail for coverless standalone MP4 videos!
+            mid_uri = extra_image_data_uris[len(extra_image_data_uris) // 2]
+            if isinstance(mid_uri, str) and mid_uri.startswith('data:image/jpeg;base64,'):
+                item.cover_thumbnail = mid_uri
+                upd_fields.append('cover_thumbnail')
+                cover_upgraded = True
 
         if upd_fields:
             upd_fields.append('updated_at')
@@ -16715,6 +17062,20 @@ def _ensure_periodical_toc_table() -> None:
     try:
         from django.db import connection
         is_pg = (connection.vendor == 'postgresql')
+        if is_pg:
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT 1 FROM pg_indexes
+                    WHERE schemaname = 'public'
+                      AND tablename = 'catalog_periodical_toc'
+                      AND indexname = 'idx_periodical_toc_authors_trgm'
+                    LIMIT 1
+                    """
+                )
+                if cur.fetchone() is not None:
+                    _PERIODICAL_TOC_TABLE_READY = True
+                    return
         id_col = "id SERIAL PRIMARY KEY" if is_pg else "id INTEGER PRIMARY KEY AUTOINCREMENT"
         uuid_type = "UUID" if is_pg else "VARCHAR(64)"
         ts_type = "TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP" if is_pg else "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
@@ -19853,6 +20214,11 @@ def get_needs_cover_enriched_shelf() -> Dict[str, Any]:
                     pass
                 finally:
                     _NEEDS_COVER_SHELF_CACHE['_refreshing'] = False
+                    try:
+                        from .pg_scanner_db import close_thread_scanner_db
+                        close_thread_scanner_db()
+                    except Exception:
+                        pass
 
             import threading
             threading.Thread(target=_bg_refresh_nc, daemon=True).start()
@@ -20110,6 +20476,11 @@ def _rebuild_removed_protection_cache() -> List[Any]:
         return _REMOVED_PROTECTION_CACHE['ids']
     finally:
         _REMOVED_PROTECTION_CACHE['_refreshing'] = False
+        try:
+            from .pg_scanner_db import close_thread_scanner_db
+            close_thread_scanner_db()
+        except Exception:
+            pass
 
 
 def get_removed_protection_item_ids() -> List[Any]:
@@ -21401,15 +21772,23 @@ def get_dynamic_amazon_shelf(_force_sync: bool = False) -> Dict[str, Any]:
     ):
         return _AMAZON_SHELF_CACHE
 
+    if not _force_sync and _AMAZON_SHELF_CACHE.get('_refreshing') and _AMAZON_SHELF_CACHE['expires_at'] > 0.0:
+        return _AMAZON_SHELF_CACHE
+
     # Fast cross-worker disk cache load (<5ms on Gunicorn worker restart or refresh by peer worker)
     if not _force_sync and _AMAZON_SHELF_DISK_CACHE_FILE.exists():
         try:
-            if time.time() - _AMAZON_SHELF_DISK_CACHE_FILE.stat().st_mtime < 1800.0:
+            disk_age = time.time() - _AMAZON_SHELF_DISK_CACHE_FILE.stat().st_mtime
+            if disk_age < 1800.0 or _AMAZON_SHELF_CACHE['expires_at'] <= 0.0:
                 disk_amz = json.loads(_AMAZON_SHELF_DISK_CACHE_FILE.read_text(encoding='utf-8'))
-                if isinstance(disk_amz, dict) and float(disk_amz.get('file_mtime') or 0.0) == file_mtime and disk_amz.get('by_item_id'):
-                    disk_amz['expires_at'] = now + 1800.0
-                    _AMAZON_SHELF_CACHE.update(disk_amz)
-                    return _AMAZON_SHELF_CACHE
+                if isinstance(disk_amz, dict) and disk_amz.get('by_item_id'):
+                    if disk_age < 1800.0 and float(disk_amz.get('file_mtime') or 0.0) == file_mtime:
+                        disk_amz['expires_at'] = now + 1800.0
+                        _AMAZON_SHELF_CACHE.update(disk_amz)
+                        return _AMAZON_SHELF_CACHE
+                    if _AMAZON_SHELF_CACHE['expires_at'] <= 0.0:
+                        disk_amz['expires_at'] = 0.01
+                        _AMAZON_SHELF_CACHE.update(disk_amz)
         except Exception:
             pass
 
@@ -21424,6 +21803,11 @@ def get_dynamic_amazon_shelf(_force_sync: bool = False) -> Dict[str, Any]:
                     pass
                 finally:
                     _AMAZON_SHELF_CACHE['_refreshing'] = False
+                    try:
+                        from .pg_scanner_db import close_thread_scanner_db
+                        close_thread_scanner_db()
+                    except Exception:
+                        pass
 
             import threading
             threading.Thread(target=_bg_refresh_amz, daemon=True).start()
@@ -22332,7 +22716,7 @@ def save_and_link_publisher_owned_items(
                 authors=authors[:512],
                 publisher=publisher[:256],
                 isbn=isbn_clean[:32] if isbn_clean else None,
-                item_type='BOOK',
+                item_type='VIDEO' if is_video else 'BOOK',
                 cover_image_url=cover_url[:1024] if cover_url else None,
             )
             to_create_list.append(ci)
@@ -22415,19 +22799,23 @@ def get_dynamic_publisher_owned_shelf(_force_sync: bool = False) -> Dict[str, An
     ):
         return _PUBLISHER_OWNED_SHELF_CACHE
 
+    if not _force_sync and _PUBLISHER_OWNED_SHELF_CACHE.get('_refreshing') and _PUBLISHER_OWNED_SHELF_CACHE['expires_at'] > 0.0:
+        return _PUBLISHER_OWNED_SHELF_CACHE
+
     # Fast cross-worker disk cache load (<2ms on Gunicorn worker restart or peer refresh)
     if not _force_sync and _PUBLISHER_OWNED_DISK_CACHE_FILE.exists():
         try:
-            if time.time() - _PUBLISHER_OWNED_DISK_CACHE_FILE.stat().st_mtime < 1800.0:
+            disk_age = time.time() - _PUBLISHER_OWNED_DISK_CACHE_FILE.stat().st_mtime
+            if disk_age < 1800.0 or _PUBLISHER_OWNED_SHELF_CACHE['expires_at'] <= 0.0:
                 disk_pub = json.loads(_PUBLISHER_OWNED_DISK_CACHE_FILE.read_text(encoding='utf-8'))
-                if (
-                    isinstance(disk_pub, dict)
-                    and float(disk_pub.get('file_mtime') or -1.0) == file_mtime
-                    and isinstance(disk_pub.get('counts'), dict)
-                ):
-                    disk_pub['expires_at'] = now + 1800.0
-                    _PUBLISHER_OWNED_SHELF_CACHE.update(disk_pub)
-                    return _PUBLISHER_OWNED_SHELF_CACHE
+                if isinstance(disk_pub, dict) and isinstance(disk_pub.get('counts'), dict):
+                    if disk_age < 1800.0 and float(disk_pub.get('file_mtime') or -1.0) == file_mtime:
+                        disk_pub['expires_at'] = now + 1800.0
+                        _PUBLISHER_OWNED_SHELF_CACHE.update(disk_pub)
+                        return _PUBLISHER_OWNED_SHELF_CACHE
+                    if _PUBLISHER_OWNED_SHELF_CACHE['expires_at'] <= 0.0:
+                        disk_pub['expires_at'] = 0.01
+                        _PUBLISHER_OWNED_SHELF_CACHE.update(disk_pub)
         except Exception:
             pass
 
@@ -22443,6 +22831,11 @@ def get_dynamic_publisher_owned_shelf(_force_sync: bool = False) -> Dict[str, An
                     pass
                 finally:
                     _PUBLISHER_OWNED_SHELF_CACHE['_refreshing'] = False
+                    try:
+                        from .pg_scanner_db import close_thread_scanner_db
+                        close_thread_scanner_db()
+                    except Exception:
+                        pass
 
             import threading
             threading.Thread(target=_bg_refresh_pub, daemon=True).start()
@@ -22575,7 +22968,7 @@ def _compute_dynamic_publisher_owned_shelf_locked(state_file: Path, file_mtime: 
                         authors=str(r.get('authors') or 'Unknown Author')[:512],
                         publisher=('Springer' if 'SPRINGER' in src_r else 'Packt Publishing')[:256],
                         isbn=isbn_r[:32] if isbn_r else None,
-                        item_type='BOOK',
+                        item_type='VIDEO' if bool(r.get('is_video')) else 'BOOK',
                         cover_image_url=str(r.get('cover_image_url') or '')[:1024] or None,
                     )
                     to_create_missing.append(new_ci)
@@ -25748,6 +26141,96 @@ def extract_book_preview_data(
                 })
         except Exception as txt_err:
             return {'ok': False, 'error': f'Error reading {ext.upper()} for preview: {txt_err}'}
+
+    elif ext in ('.mp4', '.m4v', '.mkv', '.webm', '.mov') or (
+        ext == '.zip'
+        and (
+            '/videos/' in (raw_path or str(phys_path)).replace('\\', '/').lower()
+            or '/media/videos/' in (raw_path or str(phys_path)).replace('\\', '/').lower()
+            or (resolved_loc is not None and resolved_loc.library_name == 'Videos')
+        )
+    ):
+        from .video_courses import inspect_video_item
+        v_info = inspect_video_item(str(phys_path))
+        if not v_info.get('ok'):
+            return {'ok': False, 'error': v_info.get('error') or f'Could not preview video {phys_path.name}.'}
+
+        eff_item_id = str(item_id or (resolved_loc.catalog_item_id if resolved_loc else '') or '').strip()
+        if not eff_item_id:
+            fl_v = FileLocation.objects.filter(file_path=v_info.get('canonical_path') or raw_path).first()
+            if fl_v and fl_v.catalog_item_id:
+                eff_item_id = str(fl_v.catalog_item_id)
+
+        if v_info.get('isbn') and v_info['isbn'] not in detected_isbns:
+            detected_isbns.append(v_info['isbn'])
+
+        # Extract any poster/splash images inside a Packt Video .zip
+        if ext == '.zip':
+            try:
+                import zipfile as _vzf
+                with _vzf.ZipFile(phys_path, 'r') as zf:
+                    img_cands = [
+                        n for n in zf.namelist()
+                        if n.lower().endswith(('videoimage.jpg', 'image.jpg', 'intro.jpg'))
+                    ]
+                    for img_n in img_cands[:3]:
+                        raw_im = zf.read(img_n)
+                        if raw_im and len(raw_im) > 800:
+                            b64 = base64.b64encode(raw_im).decode('ascii')
+                            images.append({
+                                'label': os.path.basename(img_n),
+                                'data_uri': f'data:image/jpeg;base64,{b64}',
+                            })
+            except Exception:
+                pass
+
+        if v_info.get('description'):
+            pages.append({
+                'label': 'Course Overview',
+                'text': v_info['description'],
+            })
+        v_lessons = v_info.get('lessons') or []
+        total_pages = len(v_lessons)
+        if v_lessons:
+            lines_l = []
+            last_s = ''
+            for l in v_lessons:
+                sec = l.get('section_title') or 'Video'
+                if sec != last_s:
+                    last_s = sec
+                    lines_l.append(f"\n=== {sec} ===")
+                dur_part = f" ({l['formatted_duration']})" if l.get('formatted_duration') else ''
+                sum_part = f"\n    {l['summary']}" if l.get('summary') else ''
+                lines_l.append(f"• {l.get('title')}{dur_part}{sum_part}")
+            pages.append({
+                'label': f"Lessons ({len(v_lessons)})",
+                'text': '\n'.join(lines_l).strip(),
+            })
+
+        script_prefix = getattr(settings, 'FORCE_SCRIPT_NAME', '') or ''
+        video_stream_url = (
+            f"{script_prefix.rstrip('/')}/api/video/stream/?item_id={urllib.parse.quote(eff_item_id)}&lesson=0"
+            if eff_item_id
+            else ''
+        )
+        return {
+            'ok': True,
+            'is_video_preview': True,
+            'item_id': eff_item_id,
+            'video_stream_url': video_stream_url,
+            'lessons_count': len(v_lessons),
+            'sections_count': v_info.get('sections_count') or 1,
+            'formatted_duration': v_info.get('formatted_duration') or '',
+            'file_name': phys_path.name,
+            'file_path': str(phys_path),
+            'file_ext': ext.upper().lstrip('.'),
+            'file_size_mb': round(phys_path.stat().st_size / (1024 * 1024), 2),
+            'total_sections': total_pages,
+            'images': images,
+            'pages': pages,
+            'detected_isbns': detected_isbns,
+            'raw_stream_url': video_stream_url,
+        }
 
     else:
         # Universal PyMuPDF fallback for any other ebook/document format (.djvu, .docx, .xps, etc.)
@@ -31018,25 +31501,57 @@ def enrich_audiobook_item_on_demand(
 
 
 _AUDIOBOOK_DIR_LAST_MTIME: float = 0.0
+_AUDIOBOOK_SYNC_RUNNING: bool = False
+_AUDIOBOOK_MTIME_STATE_FILE = (
+    Path('/books_bad/.audiobooks_dir_mtime.txt')
+    if Path('/books_bad').exists()
+    else Path('/tmp/mylibrary_audiobooks_dir_mtime.txt')
+)
+_AUDIOBOOK_SYNC_LOCK_FILE = Path('/tmp/mylibrary_audiobooks_sync.lock')
 
 
 def auto_sync_nas_audiobooks_if_changed(audiobooks_root: str = '/audiobooks', run_async: bool = False) -> Optional[Dict[str, Any]]:
     """
     Fast O(1) check of `/audiobooks` directory mtime (`os.stat('/audiobooks').st_mtime`).
-    If new audiobook folders were added or removed in `U:\\Media\\Audiobooks`, automatically runs
-    `sync_nas_audiobooks_to_bookdb()` so new audiobooks appear immediately without waiting for the 4h scan.
+    Persists seen `st_mtime` across workers in `/tmp/mylibrary_audiobooks_dir_mtime.txt` and guards
+    background sync with a cross-worker lock so Gunicorn worker restarts never trigger overlapping
+    1,076-folder scans.
     """
-    global _AUDIOBOOK_DIR_LAST_MTIME
+    global _AUDIOBOOK_DIR_LAST_MTIME, _AUDIOBOOK_SYNC_RUNNING
     try:
+        if _AUDIOBOOK_SYNC_RUNNING:
+            return None
         root_p = _resolve_audiobook_physical_dir(audiobooks_root)
         if not root_p or not root_p.exists():
             return None
         cur_mtime = float(root_p.stat().st_mtime)
+        if _AUDIOBOOK_DIR_LAST_MTIME == 0.0 and _AUDIOBOOK_MTIME_STATE_FILE.exists():
+            try:
+                _AUDIOBOOK_DIR_LAST_MTIME = float(_AUDIOBOOK_MTIME_STATE_FILE.read_text(encoding='utf-8').strip() or 0.0)
+            except Exception:
+                _AUDIOBOOK_DIR_LAST_MTIME = 0.0
         if cur_mtime != _AUDIOBOOK_DIR_LAST_MTIME:
             _AUDIOBOOK_DIR_LAST_MTIME = cur_mtime
+            try:
+                _AUDIOBOOK_MTIME_STATE_FILE.write_text(f"{cur_mtime:.6f}", encoding='utf-8')
+            except Exception:
+                pass
             if run_async:
+                if _AUDIOBOOK_SYNC_RUNNING:
+                    return {'ok': True, 'async': True, 'already_running': True}
+                _AUDIOBOOK_SYNC_RUNNING = True
+
                 def _bg_ab_sync():
+                    global _AUDIOBOOK_SYNC_RUNNING
+                    lock_fh = None
                     try:
+                        if os.name != 'nt':
+                            import fcntl
+                            lock_fh = open(_AUDIOBOOK_SYNC_LOCK_FILE, 'w')
+                            try:
+                                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except OSError:
+                                return
                         from django.db import close_old_connections
                         close_old_connections()
                         res = sync_nas_audiobooks_to_bookdb(audiobooks_root=audiobooks_root, force_refresh=False)
@@ -31046,9 +31561,22 @@ def auto_sync_nas_audiobooks_if_changed(audiobooks_root: str = '/audiobooks', ru
                                 _MAIN_DASHBOARD_CACHE['expires_at'] = 0.0
                             except Exception:
                                 pass
-                            get_book_audiobook_crossref_index(force_refresh=True, allow_blocking=True)
+                            get_book_audiobook_crossref_index(force_refresh=True, allow_blocking=False)
                     except Exception:
                         pass
+                    finally:
+                        _AUDIOBOOK_SYNC_RUNNING = False
+                        if lock_fh is not None:
+                            try:
+                                lock_fh.close()
+                            except Exception:
+                                pass
+                        try:
+                            from .pg_scanner_db import close_thread_scanner_db
+                            close_thread_scanner_db()
+                        except Exception:
+                            pass
+
                 threading.Thread(target=_bg_ab_sync, name='auto-sync-audiobooks', daemon=True).start()
                 return {'ok': True, 'async': True}
             res = sync_nas_audiobooks_to_bookdb(audiobooks_root=audiobooks_root, force_refresh=False)
@@ -31238,8 +31766,15 @@ def sync_nas_audiobooks_to_bookdb(audiobooks_root: str = '/audiobooks', force_re
         except Exception:
             pass
 
-    dirs = sorted([d for d in os.listdir(str(root_p)) if os.path.isdir(os.path.join(str(root_p), d))])
-    dirs, auto_pruned_dups = _prune_exact_duplicate_numbered_audiobook_dirs(root_p, dirs, existing_locs)
+    dirs = sorted([
+        d for d in os.listdir(str(root_p))
+        if not d.startswith(('.', '@', '$')) and os.path.isdir(os.path.join(str(root_p), d))
+    ])
+    has_unseen_dirs = any(f"/audiobooks/{d}" not in existing_locs for d in dirs)
+    if force_refresh or has_unseen_dirs:
+        dirs, auto_pruned_dups = _prune_exact_duplicate_numbered_audiobook_dirs(root_p, dirs, existing_locs)
+    else:
+        auto_pruned_dups = 0
     created_cnt = 0
     updated_cnt = 0
     skipped_cnt = 0
@@ -33702,12 +34237,27 @@ def _match_book_fields_against_audio_dicts(
     return list(dict.fromkeys(matched_aids))
 
 
+_BOOK_AUDIO_CROSSREF_LOCK_FILE = Path('/tmp/mylibrary_book_audio_crossref.lock')
+
+
 def _compute_full_book_audio_crossref() -> None:
     """Compute bidirectional Book <==> Audiobook map via PostgreSQL expression indexes and persist to disk cache."""
     import django
     from django.db import connection
 
+    lock_fh = None
     try:
+        if os.name != 'nt':
+            import fcntl
+            lock_fh = open(_BOOK_AUDIO_CROSSREF_LOCK_FILE, 'w')
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                with _BOOK_AUDIO_CROSSREF_LOCK:
+                    _BOOK_AUDIO_CROSSREF_CACHE['refreshing'] = False
+                    _BOOK_AUDIO_CROSSREF_CACHE['expires_at'] = time.monotonic() + 300.0
+                return
+
         mem = _refresh_in_memory_audio_lookup()
         audio_items = mem['audio_items']
         audio_by_code = mem['audio_by_code']
@@ -33718,44 +34268,54 @@ def _compute_full_book_audio_crossref() -> None:
         with connection.cursor() as cur:
             if mem['codes_set']:
                 cl = list(mem['codes_set'])
-                cur.execute(
-                    "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
-                    "WHERE asin = ANY(%s) OR isbn = ANY(%s)",
-                    [cl, cl],
-                )
-                for r in cur.fetchall():
-                    if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
-                        cand_books[str(r[0])] = r
+                for i in range(0, len(cl), 250):
+                    chk = cl[i:i + 250]
+                    cur.execute(
+                        "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
+                        "WHERE asin = ANY(%s) OR isbn = ANY(%s)",
+                        [chk, chk],
+                    )
+                    for r in cur.fetchall():
+                        if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
+                            cand_books[str(r[0])] = r
 
             if mem['alnum_full']:
-                cur.execute(
-                    "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
-                    "WHERE TRIM(BOTH FROM regexp_replace(lower((title)::text), '[^a-z0-9]+'::text, ' '::text, 'g'::text)) = ANY(%s)",
-                    [list(mem['alnum_full'])],
-                )
-                for r in cur.fetchall():
-                    if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
-                        cand_books[str(r[0])] = r
+                af_list = list(mem['alnum_full'])
+                for i in range(0, len(af_list), 250):
+                    cur.execute(
+                        "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
+                        "WHERE TRIM(BOTH FROM regexp_replace(lower((title)::text), '[^a-z0-9]+'::text, ' '::text, 'g'::text)) = ANY(%s)",
+                        [af_list[i:i + 250]],
+                    )
+                    for r in cur.fetchall():
+                        if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
+                            cand_books[str(r[0])] = r
 
             if mem['alnum_base']:
-                cur.execute(
-                    "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
-                    "WHERE TRIM(BOTH FROM regexp_replace(lower(split_part(split_part((title)::text, ':'::text, 1), ' ('::text, 1)), '[^a-z0-9]+'::text, ' '::text, 'g'::text)) = ANY(%s)",
-                    [list(mem['alnum_base'])],
-                )
-                for r in cur.fetchall():
-                    if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
-                        cand_books[str(r[0])] = r
+                ab_list = list(mem['alnum_base'])
+                # Matches idx_catalogitem_alnum_basetitle_btree expression exactly so PostgreSQL uses B-tree index probes (<15ms) instead of 1.21M-row Seq Scan!
+                for i in range(0, len(ab_list), 250):
+                    cur.execute(
+                        "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
+                        "WHERE TRIM(BOTH FROM regexp_replace(lower(split_part((title)::text, ':'::text, 1)), '[^a-z0-9]+'::text, ' '::text, 'g'::text)) = ANY(%s)",
+                        [ab_list[i:i + 250]],
+                    )
+                    for r in cur.fetchall():
+                        if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
+                            cand_books[str(r[0])] = r
 
             if mem['upper_base']:
-                cur.execute(
-                    "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
-                    "WHERE upper(TRIM(BOTH FROM split_part(split_part((title)::text, ':'::text, 1), ' ('::text, 1))) = ANY(%s)",
-                    [list(mem['upper_base'])],
-                )
-                for r in cur.fetchall():
-                    if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
-                        cand_books[str(r[0])] = r
+                ub_list = list(mem['upper_base'])
+                # Matches idx_catalogitem_upper_basetitle_btree expression exactly
+                for i in range(0, len(ub_list), 250):
+                    cur.execute(
+                        "SELECT id, item_type, title, authors, asin, isbn FROM catalog_catalogitem "
+                        "WHERE upper(TRIM(BOTH FROM split_part(split_part((title)::text, ':'::text, 1), ' ('::text, 1))) = ANY(%s)",
+                        [ub_list[i:i + 250]],
+                    )
+                    for r in cur.fetchall():
+                        if r[1] in ('BOOK', 'KINDLE') and str(r[0]) not in audio_items:
+                            cand_books[str(r[0])] = r
 
         b2a: Dict[str, List[Dict[str, Any]]] = {}
         a2b: Dict[str, List[Dict[str, Any]]] = {}
@@ -33807,8 +34367,8 @@ def _compute_full_book_audio_crossref() -> None:
             _BOOK_AUDIO_CROSSREF_CACHE['matched_real_audio_book_ids'] = matched_real_audio_book_ids
             _BOOK_AUDIO_CROSSREF_CACHE['matched_rtm_book_ids'] = matched_rtm_book_ids
             _BOOK_AUDIO_CROSSREF_CACHE['matched_audio_ids'] = list(a2b.keys())
-            _BOOK_AUDIO_CROSSREF_CACHE['audio_expires_at'] = now_m + 300.0
-            _BOOK_AUDIO_CROSSREF_CACHE['expires_at'] = now_m + 600.0
+            _BOOK_AUDIO_CROSSREF_CACHE['audio_expires_at'] = now_m + 600.0
+            _BOOK_AUDIO_CROSSREF_CACHE['expires_at'] = now_m + 21600.0
             _BOOK_AUDIO_CROSSREF_CACHE['refreshing'] = False
 
         try:
@@ -33832,13 +34392,26 @@ def _compute_full_book_audio_crossref() -> None:
         with _BOOK_AUDIO_CROSSREF_LOCK:
             _BOOK_AUDIO_CROSSREF_CACHE['refreshing'] = False
     finally:
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except Exception:
+                pass
         try:
-            django.db.close_old_connections()
+            from .pg_scanner_db import close_thread_scanner_db
+            close_thread_scanner_db()
         except Exception:
-            pass
+            try:
+                django.db.close_old_connections()
+            except Exception:
+                pass
 
 
-def get_book_audiobook_crossref_index(force_refresh: bool = False, allow_blocking: bool = False) -> Dict[str, Any]:
+def get_book_audiobook_crossref_index(
+    force_refresh: bool = False,
+    allow_blocking: bool = False,
+    disk_only: bool = False,
+) -> Dict[str, Any]:
     """
     Return the bidirectional Book <==> Audiobook cross-reference index.
     Loads in <5ms from memory/disk cache and refreshes asynchronously in the background.
@@ -33875,9 +34448,12 @@ def get_book_audiobook_crossref_index(force_refresh: bool = False, allow_blockin
                             ]
                         )
                         _BOOK_AUDIO_CROSSREF_CACHE['matched_audio_ids'] = raw_d.get('matched_audio_ids') or list(_BOOK_AUDIO_CROSSREF_CACHE['audio_to_books'].keys())
-                        _BOOK_AUDIO_CROSSREF_CACHE['expires_at'] = now_m + max(0.0, 600.0 - age_s)
+                        _BOOK_AUDIO_CROSSREF_CACHE['expires_at'] = now_m + max(60.0, 21600.0 - age_s)
             except Exception:
                 pass
+
+    if disk_only:
+        return _BOOK_AUDIO_CROSSREF_CACHE
 
     # Ensure lightweight in-memory 773-audiobook dictionary is always warm (~15ms)
     if force_refresh or not _BOOK_AUDIO_CROSSREF_CACHE['audio_items'] or now_m >= _BOOK_AUDIO_CROSSREF_CACHE['audio_expires_at']:

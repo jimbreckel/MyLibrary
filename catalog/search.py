@@ -197,22 +197,32 @@ def build_periodical_toc_q_filter(term: str, field_scope: str = 'all') -> Q:
     )
 
 
+_TOC_LOOKUP_CACHE: Dict[Tuple[str, str, int], Tuple[float, List[Any]]] = {}
+
+
 def lookup_periodical_toc_item_ids(term: str, field_scope: str = 'all', limit: int = 500) -> List[Any]:
     """
     Execute a fast GIN-indexed query on `catalog_periodical_toc` and return matching
     `catalog_item_id` values so `perform_search()` can OR them with `id__in=[...]`
     instead of an unmaterialized subquery that defeats GIN BitmapOr on `catalog_catalogitem`.
     """
+    import time as _toc_time
     clean_t = str(term or '').strip()
     if len(clean_t) < 3:
         return []
+    lim = max(1, int(limit or 500))
+    cache_key = (clean_t.lower(), str(field_scope or 'all'), lim)
+    now_m = _toc_time.monotonic()
+    cached = _TOC_LOOKUP_CACHE.get(cache_key)
+    if cached is not None and now_m < cached[0]:
+        return list(cached[1])
+
     try:
         from .opds import _ensure_periodical_toc_table
         _ensure_periodical_toc_table()
     except Exception:
         pass
     like_pat = f"%{clean_t}%"
-    lim = max(1, int(limit or 500))
     try:
         from django.db import connection
         with connection.cursor() as cur:
@@ -248,7 +258,11 @@ def lookup_periodical_toc_item_ids(term: str, field_scope: str = 'all', limit: i
                     """,
                     [like_pat, like_pat, like_pat, like_pat, lim],
                 )
-            return [row[0] for row in cur.fetchall() if row and row[0] is not None]
+            out_ids = [row[0] for row in cur.fetchall() if row and row[0] is not None]
+        if len(_TOC_LOOKUP_CACHE) >= 256:
+            _TOC_LOOKUP_CACHE.clear()
+        _TOC_LOOKUP_CACHE[cache_key] = (now_m + 180.0, out_ids)
+        return list(out_ids)
     except Exception:
         return []
 
@@ -467,13 +481,13 @@ SEARCH_KEYWORDS_SPEC: List[Dict[str, Any]] = [
     },
     {
         'keyword': 'type:book',
-        'aliases': ['type:magazine', 'type:mag', 'type:kindle', 'type:audible', 'type:audiobook'],
+        'aliases': ['type:magazine', 'type:mag', 'type:kindle', 'type:audible', 'type:audiobook', 'type:video'],
         'category': 'Format & Date',
         'insert': 'type:book',
         'is_prefix': False,
         'example': 'type:book',
         'label': 'Media Type',
-        'desc': 'Limit by catalog item type (book, magazine, kindle, audible, audiobook)',
+        'desc': 'Limit by catalog item type (book, magazine, kindle, audible, audiobook, video)',
     },
     {
         'keyword': 'yyyy..zzzz',
@@ -1714,6 +1728,10 @@ def perform_search(query_string, filters=None):
                 'audible': 'AUDIBLE',
                 'audiobook': 'AUDIOBOOK',
                 'audiobooks': 'AUDIOBOOK',
+                'video': 'VIDEO',
+                'videos': 'VIDEO',
+                'course': 'VIDEO',
+                'courses': 'VIDEO',
             }
             mapped_t = t_map.get(val.lower(), val.upper())
             if negated:

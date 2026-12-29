@@ -34,13 +34,16 @@ fun DownloadsScreen(
     onRescan: () -> Unit,
     onSyncWebDav: () -> Unit,
     onPlayBook: (Audiobook) -> Unit,
+    onOpenBook: (Audiobook) -> Unit = onPlayBook,
     onDeleteAppDownload: (Audiobook) -> Unit,
+    onRemoveFromPhone: (Audiobook) -> Unit = {},
     onOpenBookSync: (Audiobook) -> Unit = {},
     serverChapterCounts: Map<String, Int> = emptyMap(),
     onUpdateDownload: (Audiobook) -> Unit = {},
     showMoonSync: Boolean = true,
     showOfflineChapterBadges: Boolean = true,
 ) {
+    var confirmRemoveBook by remember { mutableStateOf<Audiobook?>(null) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -163,8 +166,9 @@ fun DownloadsScreen(
                 items(appDownloadedBooks, key = { "dl_${it.id}" }) { book ->
                     DownloadBookCard(
                         book = book,
+                        onOpen = { onOpenBook(book) },
                         onPlay = { onPlayBook(book) },
-                        onDelete = { onDeleteAppDownload(book) },
+                        onDelete = { confirmRemoveBook = book },
                         onOpenBookSync = { onOpenBookSync(book) },
                         knownServerChapters = maxOf(book.serverChapterCount, serverChapterCounts[book.id] ?: 0, book.chapters.size),
                         onUpdateDownload = { onUpdateDownload(book) },
@@ -187,18 +191,30 @@ fun DownloadsScreen(
                 items(localFolderBooks, key = { "loc_${it.id}" }) { book ->
                     DownloadBookCard(
                         book = book,
+                        onOpen = { onOpenBook(book) },
                         onPlay = { onPlayBook(book) },
-                        onDelete = null,
+                        onDelete = { confirmRemoveBook = book },
                     )
                 }
             }
         }
+    }
+
+    val pendingRemove = confirmRemoveBook
+    if (pendingRemove != null) {
+        ConfirmRemoveFromPhoneDialog(
+            book = pendingRemove,
+            onDismiss = { confirmRemoveBook = null },
+            onConfirmRemoveEntirely = { onRemoveFromPhone(pendingRemove) },
+            onDeleteDownloadOnly = if (pendingRemove.source != AudiobookSource.LOCAL_DOWNLOADS) ({ onDeleteAppDownload(pendingRemove) }) else null,
+        )
     }
 }
 
 @Composable
 private fun DownloadBookCard(
     book: Audiobook,
+    onOpen: () -> Unit,
     onPlay: () -> Unit,
     onDelete: (() -> Unit)?,
     onOpenBookSync: (() -> Unit)? = null,
@@ -221,7 +237,7 @@ private fun DownloadBookCard(
                 if (isLocal) MyLibColors.PurpleLight.copy(alpha = 0.3f) else MyLibColors.Emerald.copy(alpha = 0.3f),
                 RoundedCornerShape(12.dp),
             )
-            .clickable { onPlay() }
+            .clickable { onOpen() }
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
