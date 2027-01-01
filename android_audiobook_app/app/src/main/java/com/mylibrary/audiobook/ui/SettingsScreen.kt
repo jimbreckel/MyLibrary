@@ -51,6 +51,7 @@ fun SettingsScreen(
     var shakeMins by remember(settings.shakeExtendMinutes) { mutableIntStateOf(settings.shakeExtendMinutes) }
     var smartAutoRewind by remember(settings.smartAutoRewind) { mutableStateOf(settings.smartAutoRewind) }
     var autoBookmarkBeforeJump by remember(settings.autoBookmarkBeforeJump) { mutableStateOf(settings.autoBookmarkBeforeJump) }
+    var chapterPauseSecs by remember(settings.chapterPauseSeconds) { mutableIntStateOf(settings.chapterPauseSeconds) }
     var volumeBoostDb by remember(settings.volumeBoostDb) { mutableIntStateOf(settings.volumeBoostDb) }
     var skipSilence by remember(settings.skipSilence) { mutableStateOf(settings.skipSilence) }
     var btSkipSeeks by remember(settings.bluetoothSkipSeeksInsteadOfChapter) { mutableStateOf(settings.bluetoothSkipSeeksInsteadOfChapter) }
@@ -85,6 +86,7 @@ fun SettingsScreen(
                 shakeExtendMinutes = shakeMins,
                 smartAutoRewind = smartAutoRewind,
                 autoBookmarkBeforeJump = autoBookmarkBeforeJump,
+                chapterPauseSeconds = chapterPauseSecs,
                 volumeBoostDb = volumeBoostDb,
                 skipSilence = skipSilence,
                 bluetoothSkipSeeksInsteadOfChapter = btSkipSeeks,
@@ -312,6 +314,43 @@ fun SettingsScreen(
 
         // Section 3: Playback, Audio & Driving
         SectionCard(title = "Playback, Audio & Driving") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Pause between chapters", color = MyLibColors.TextPrimary, fontSize = 14.sp)
+                    Text(
+                        if (chapterPauseSecs > 0) "Pauses ${chapterPauseSecs}s before starting the next chapter"
+                        else "Off (immediate chapter transitions)",
+                        color = MyLibColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                Switch(
+                    checked = chapterPauseSecs > 0,
+                    onCheckedChange = { on ->
+                        chapterPauseSecs = if (on) 5 else 0
+                        persistNow()
+                    },
+                )
+            }
+            if (chapterPauseSecs > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(3, 5, 8, 10, 15).forEach { sec ->
+                        FilterChip(
+                            selected = chapterPauseSecs == sec,
+                            onClick = { chapterPauseSecs = sec; persistNow() },
+                            label = { Text("${sec}s", fontSize = 11.sp) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -620,6 +659,23 @@ fun SettingsScreen(
                 Icon(Icons.Rounded.OndemandVideo, contentDescription = null, tint = MyLibColors.Emerald, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Download & Install MyLibrary Video (APK)", color = MyLibColors.Emerald, fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = {
+                    val base = lanServer.trimEnd('/')
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("$base/api/music/?app_apk=1"))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = MyLibColors.PurpleLight, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Download & Install MyLibrary Music (APK)", color = MyLibColors.PurpleSoft, fontWeight = FontWeight.Bold)
             }
         }
 

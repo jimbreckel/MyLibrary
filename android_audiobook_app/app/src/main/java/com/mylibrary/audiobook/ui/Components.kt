@@ -738,10 +738,13 @@ fun formatBytes(bytes: Long): String {
 fun AudioEnhancementSheet(
     volumeBoostDb: Int,
     skipSilence: Boolean,
+    chapterPauseSeconds: Int = 5,
     onDismiss: () -> Unit,
     onApply: (volumeBoostDb: Int, skipSilence: Boolean) -> Unit,
+    onSetChapterPause: (Int) -> Unit = {},
 ) {
     val boostLevels = listOf(0, 3, 6, 9, 12)
+    val pauseOptions = listOf(0, 3, 5, 8, 10, 15)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -760,7 +763,36 @@ fun AudioEnhancementSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = MyLibColors.SkyAccent)
-                Text("Audio Boost & Silence Trim", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = MyLibColors.TextPrimary)
+                Text("Audio, Chapter Pause & Silence Trim", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = MyLibColors.TextPrimary)
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Pause Between Chapters (breathing room at chapter transitions)",
+                    color = MyLibColors.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    pauseOptions.forEach { sec ->
+                        val selected = chapterPauseSeconds == sec
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSetChapterPause(sec) },
+                            label = {
+                                Text(
+                                    text = if (sec == 0) "Off" else "${sec}s",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

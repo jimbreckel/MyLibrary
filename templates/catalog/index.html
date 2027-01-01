@@ -4286,6 +4286,15 @@
                 <option value="1.75">1.75x</option>
                 <option value="2">2.0x</option>
             </select>
+            <select id="ab-chapter-pause-select" onchange="window.abSetChapterPause(this.value)" title="Pause between chapters (default 5 seconds)"
+                style="background:#1e293b; border:1px solid rgba(56,189,248,0.35); color:#e0f2fe; border-radius:7px; padding:0.28rem 0.45rem; font-size:0.75rem; font-weight:700; cursor:pointer;">
+                <option value="0">Ch Pause: Off</option>
+                <option value="3">Ch Pause: 3s</option>
+                <option value="5" selected>Ch Pause: 5s</option>
+                <option value="8">Ch Pause: 8s</option>
+                <option value="10">Ch Pause: 10s</option>
+                <option value="15">Ch Pause: 15s</option>
+            </select>
             <button type="button" id="ab-bar-sleep-btn" onclick="window.abToggleDrawer('sleep')"
                 title="Play for X Minutes Sleep Timer (click to configure or view countdown)"
                 style="background:rgba(168,85,247,0.22); border:1px solid rgba(192,132,252,0.58); color:#e9d5ff; border-radius:7px; padding:0.3rem 0.62rem; font-size:0.75rem; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:0.32rem;">
@@ -6603,6 +6612,16 @@
             companionPdfs: [],
             chapterIndex: 0,
             playbackRate: 1.0,
+            chapterPauseSec: (() => {
+                try {
+                    const v = localStorage.getItem('mylibrary_ab_chapter_pause_sec');
+                    return v !== null ? Math.max(0, Math.min(30, Number(v))) : 5;
+                } catch (_) {
+                    return 5;
+                }
+            })(),
+            chapterPauseTimerId: null,
+            chapterPauseRemSec: 0,
             sleepTimerMinutes: 30,
             bookmarks: [],
             isScrubbing: false,
@@ -6758,7 +6777,32 @@
             }).join('');
         }
 
+        function cancelAbChapterPause() {
+            if (abState.chapterPauseTimerId) {
+                clearInterval(abState.chapterPauseTimerId);
+                abState.chapterPauseTimerId = null;
+            }
+            abState.chapterPauseRemSec = 0;
+            const ch = abState.chapters[abState.chapterIndex];
+            const chEl = document.getElementById('ab-player-chapter');
+            if (ch && chEl) {
+                chEl.textContent = `Ch. ${abState.chapterIndex + 1}/${abState.chapters.length}: ${ch.title || ch.file_name}`;
+            }
+        }
+
+        window.abSetChapterPause = function (secVal) {
+            const s = Math.max(0, Math.min(30, Number(secVal || 0)));
+            abState.chapterPauseSec = s;
+            try { localStorage.setItem('mylibrary_ab_chapter_pause_sec', String(s)); } catch (_) { }
+            if (s === 0 && abState.chapterPauseTimerId) {
+                cancelAbChapterPause();
+                const audio = getAbAudio();
+                if (audio && audio.paused) audio.play().catch(() => { });
+            }
+        };
+
         window.abLoadChapter = function (chIdx, startSec = 0, autoPlay = true) {
+            cancelAbChapterPause();
             const audio = getAbAudio();
             if (!audio || !abState.chapters.length) return;
             const targetIdx = Math.max(0, Math.min(Number(chIdx || 0), abState.chapters.length - 1));
@@ -6823,6 +6867,8 @@
 
                 const spdEl = document.getElementById('ab-speed-select');
                 if (spdEl) spdEl.value = String(abState.playbackRate);
+                const pauseSel = document.getElementById('ab-chapter-pause-select');
+                if (pauseSel) pauseSel.value = String(abState.chapterPauseSec);
                 const slpInp = document.getElementById('ab-custom-sleep-mins');
                 if (slpInp) slpInp.value = String(abState.sleepTimerMinutes);
 
@@ -6865,6 +6911,12 @@
         window.abTogglePlayPause = function () {
             const audio = getAbAudio();
             if (!audio || !abState.itemId) return;
+            if (abState.chapterPauseTimerId) {
+                cancelAbChapterPause();
+                audio.volume = 1.0;
+                audio.play().catch(() => { });
+                return;
+            }
             if (audio.paused) {
                 audio.volume = 1.0;
                 audio.play().catch(() => { });
@@ -6942,6 +6994,7 @@
         };
 
         window.abClosePlayer = function () {
+            cancelAbChapterPause();
             const audio = getAbAudio();
             if (audio && !audio.paused) {
                 audio.pause();
@@ -8021,8 +8074,34 @@
                     return;
                 }
                 if (abState.chapterIndex + 1 < abState.chapters.length) {
-                    window.abLoadChapter(abState.chapterIndex + 1, 0, true);
-                    saveAbPositionToServer();
+                    const pauseSec = Number(abState.chapterPauseSec || 0);
+                    const nextIdx = abState.chapterIndex + 1;
+                    if (pauseSec > 0) {
+                        window.abLoadChapter(nextIdx, 0, false);
+                        saveAbPositionToServer();
+                        abState.chapterPauseRemSec = pauseSec;
+                        const ch = abState.chapters[nextIdx] || {};
+                        const chEl = document.getElementById('ab-player-chapter');
+                        const renderGap = () => {
+                            if (chEl) {
+                                chEl.textContent = `⏸ Chapter pause (${abState.chapterPauseRemSec}s) — Ch. ${nextIdx + 1}/${abState.chapters.length}: ${ch.title || ch.file_name || ''}`;
+                            }
+                        };
+                        renderGap();
+                        abState.chapterPauseTimerId = setInterval(() => {
+                            abState.chapterPauseRemSec -= 1;
+                            if (abState.chapterPauseRemSec <= 0) {
+                                cancelAbChapterPause();
+                                audio.volume = 1.0;
+                                audio.play().catch(() => { });
+                            } else {
+                                renderGap();
+                            }
+                        }, 1000);
+                    } else {
+                        window.abLoadChapter(nextIdx, 0, true);
+                        saveAbPositionToServer();
+                    }
                 } else {
                     saveAbPositionToServer();
                 }

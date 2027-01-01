@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -63,6 +64,8 @@ data class PlayerUiState(
     val playbackRate: Float = 1.0f,
     val volumeBoostDb: Int = 0,
     val skipSilence: Boolean = false,
+    val chapterPauseSeconds: Int = 5,
+    val chapterPauseRemainingSec: Int = 0,
     val bookmarks: List<BookmarkPin> = emptyList(),
     val sleepTimer: SleepTimerState = SleepTimerState(),
     val undoJump: JumpUndoSnapshot? = null,
@@ -96,6 +99,9 @@ class AudiobookPlayerController(
     private var sleepTimerJob: Job? = null
     private var postSleepGraceJob: Job? = null
     private var undoClearJob: Job? = null
+    private var chapterPauseJob: Job? = null
+    private var chapterPauseWakeLock: PowerManager.WakeLock? = null
+    private var suppressPauseTimestampUntilMs: Long = 0L
     private var postSleepGraceUntilMs: Long = 0L
     private var lastAutoSaveMs: Long = 0L
     private var lastPausedAtMs: Long = 0L
@@ -112,10 +118,30 @@ class AudiobookPlayerController(
         }
     }
 
-    private val _state = MutableStateFlow(PlayerUiState())
+    private val _state = MutableStateFlow(
+        PlayerUiState(
+            volumeBoostDb = settingsStore.current.volumeBoostDb,
+            skipSilence = settingsStore.current.skipSilence,
+            chapterPauseSeconds = settingsStore.current.chapterPauseSeconds,
+        )
+    )
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     val supportedSpeeds = listOf(0.75f, 0.9f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f, 2.0f)
+
+    init {
+        scope.launch {
+            settingsStore.settings.collect { s ->
+                _state.update {
+                    it.copy(
+                        volumeBoostDb = s.volumeBoostDb,
+                        skipSilence = s.skipSilence,
+                        chapterPauseSeconds = s.chapterPauseSeconds,
+                    )
+                }
+            }
+        }
+    }
 
     private fun isSingleFileVirtualBook(book: Audiobook): Boolean {
         if (book.chapters.size < 2) return false
@@ -154,6 +180,111 @@ class AudiobookPlayerController(
         settingsStore.update { it.copy(volumeBoostDb = clamped, skipSilence = skipSilence) }
         _state.update { it.copy(volumeBoostDb = clamped, skipSilence = skipSilence) }
         controller?.let { sendAudioEnhancementsToService(it, clamped, skipSilence) }
+    }
+
+    fun setChapterPauseSeconds(seconds: Int) {
+        val clamped = seconds.coerceIn(0, 30)
+        settingsStore.update { it.copy(chapterPauseSeconds = clamped) }
+        _state.update { it.copy(chapterPauseSeconds = clamped) }
+        if (clamped == 0 && _state.value.chapterPauseRemainingSec > 0) {
+            cancelChapterTransitionPause()
+            controller?.play()
+        }
+    }
+
+    private fun releaseChapterPauseWakeLock() {
+        runCatching {
+            chapterPauseWakeLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+            }
+        }
+        chapterPauseWakeLock = null
+    }
+
+    fun cancelChapterTransitionPause() {
+        chapterPauseJob?.cancel()
+        chapterPauseJob = null
+        releaseChapterPauseWakeLock()
+        if (_state.value.chapterPauseRemainingSec > 0) {
+            _state.update { it.copy(chapterPauseRemainingSec = 0) }
+        }
+    }
+
+    fun stayPausedDuringChapterGap() {
+        cancelChapterTransitionPause()
+        lastPausedAtMs = System.currentTimeMillis()
+        controller?.pause()
+        val chNum = _state.value.chapterIndex + 1
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                chapterPauseRemainingSec = 0,
+                saveStatusText = "Paused at start of Ch. $chNum",
+            )
+        }
+        persistPosition()
+        pushWidgetUpdate(force = true)
+    }
+
+    private fun startChapterTransitionPause(pauseSecs: Int, nextChapterIdx: Int) {
+        val secs = pauseSecs.coerceIn(1, 30)
+        val mc = controller ?: return
+        cancelChapterTransitionPause()
+
+        // Hold a bounded partial wake lock so screen-off Doze never stalls the 5s pause timer
+        runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            chapterPauseWakeLock = pm?.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "MyLibraryAudio:ChapterPause",
+            )?.apply {
+                setReferenceCounted(false)
+                acquire((secs + 4) * 1000L)
+            }
+        }
+
+        suppressPauseTimestampUntilMs = System.currentTimeMillis() + 1500L
+        mc.pause()
+        lastPausedAtMs = 0L
+        val chNum = nextChapterIdx + 1
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                chapterPauseRemainingSec = secs,
+                saveStatusText = "⏸ Chapter pause (${secs}s) — Ch. $chNum up next",
+            )
+        }
+        persistPosition()
+        pushWidgetUpdate(force = true)
+
+        chapterPauseJob = scope.launch {
+            try {
+                for (rem in secs downTo 1) {
+                    _state.update {
+                        it.copy(
+                            chapterPauseRemainingSec = rem,
+                            saveStatusText = "⏸ Chapter pause (${rem}s) — Ch. $chNum up next",
+                        )
+                    }
+                    delay(1000L)
+                }
+                _state.update {
+                    it.copy(
+                        chapterPauseRemainingSec = 0,
+                        saveStatusText = "Playing Ch. $chNum",
+                    )
+                }
+                lastPausedAtMs = 0L
+                controller?.let { c ->
+                    c.volume = 1.0f
+                    c.play()
+                }
+                pushWidgetUpdate(force = true)
+            } finally {
+                releaseChapterPauseWakeLock()
+                chapterPauseJob = null
+            }
+        }
     }
 
     private fun pushWidgetUpdate(force: Boolean = false) {
@@ -236,8 +367,12 @@ class AudiobookPlayerController(
                 )
             }
             if (!isPlaying && _state.value.currentBook != null) {
-                lastPausedAtMs = System.currentTimeMillis()
-                persistPosition()
+                val suppressed = System.currentTimeMillis() < suppressPauseTimestampUntilMs ||
+                    _state.value.chapterPauseRemainingSec > 0
+                if (!suppressed) {
+                    lastPausedAtMs = System.currentTimeMillis()
+                    persistPosition()
+                }
             }
             pushWidgetUpdate(force = true)
         }
@@ -319,12 +454,27 @@ class AudiobookPlayerController(
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
                 st.sleepTimer.mode == SleepTimerMode.END_OF_CHAPTER
             ) {
+                cancelChapterTransitionPause()
                 mc.pause()
                 cancelSleepTimer(note = "💤 Stopped at End of Chapter (Position & Bookmark Saved)")
                 persistPosition("💤 Sleep Timer Stopped (End of Chapter)")
                 startPostSleepShakeGraceWindow()
                 syncPositionFromPlayer()
                 return
+            }
+            if (!singleFileVirtualMode && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                syncPositionFromPlayer()
+                val pauseSecs = settingsStore.current.chapterPauseSeconds
+                if (pauseSecs > 0) {
+                    val book = _state.value.currentBook
+                    val nextIdx = if (book != null && book.chapters.isNotEmpty()) {
+                        mc.currentMediaItemIndex.coerceIn(0, book.chapters.lastIndex)
+                    } else {
+                        mc.currentMediaItemIndex.coerceAtLeast(0)
+                    }
+                    startChapterTransitionPause(pauseSecs, nextIdx)
+                    return
+                }
             }
             if (System.currentTimeMillis() < pendingSeekUntilMs && pendingSeekChapterIdx >= 0) {
                 return
@@ -336,6 +486,7 @@ class AudiobookPlayerController(
 
     fun openAudiobook(book: Audiobook, autoPlay: Boolean = false, preferBookBookmarkState: Boolean = false) {
         if (book.chapters.isEmpty()) return
+        cancelChapterTransitionPause()
         val preserveFeedback = if (_state.value.currentBook?.id == book.id) _state.value.bookmarkSyncFeedback else null
         val preserveFeedbackErr = if (_state.value.currentBook?.id == book.id) _state.value.bookmarkSyncFeedbackIsError else false
         openBookJob?.cancel()
@@ -455,6 +606,7 @@ class AudiobookPlayerController(
                 playbackRate = rate,
                 volumeBoostDb = settingsStore.current.volumeBoostDb,
                 skipSilence = settingsStore.current.skipSilence,
+                chapterPauseSeconds = settingsStore.current.chapterPauseSeconds,
                 bookmarks = mergedBm?.bookmarks ?: emptyList(),
                 sleepTimer = SleepTimerState(startedMinutes = mergedBm?.sleepTimerMinutes ?: 30),
                 bookmarkSync = book.bookmarkSync,
@@ -619,6 +771,15 @@ class AudiobookPlayerController(
     fun togglePlayPause() {
         val mc = controller ?: return
         if (_state.value.currentBook == null) return
+        if (_state.value.chapterPauseRemainingSec > 0) {
+            cancelChapterTransitionPause()
+            lastPausedAtMs = 0L
+            mc.volume = 1.0f
+            mc.play()
+            _state.update { it.copy(saveStatusText = "Playing Ch. ${it.chapterIndex + 1}") }
+            pushWidgetUpdate(force = true)
+            return
+        }
         if (mc.isPlaying) {
             lastPausedAtMs = System.currentTimeMillis()
             mc.pause()
@@ -722,6 +883,7 @@ class AudiobookPlayerController(
     }
 
     fun seekRelative(deltaSec: Int) {
+        cancelChapterTransitionPause()
         val mc = controller ?: return
         val book = _state.value.currentBook ?: return
         if (singleFileVirtualMode) {
@@ -768,6 +930,7 @@ class AudiobookPlayerController(
     }
 
     fun seekToSec(targetSecInChapter: Double) {
+        cancelChapterTransitionPause()
         val mc = controller ?: return
         val book = _state.value.currentBook ?: return
         val chIdx = _state.value.chapterIndex.coerceIn(0, book.chapters.lastIndex)
@@ -862,6 +1025,7 @@ class AudiobookPlayerController(
         autoPlay: Boolean = false,
         recordUndo: Boolean = true,
     ) {
+        cancelChapterTransitionPause()
         val mc = controller ?: return
         val book = _state.value.currentBook ?: return
         val clamped = chapterIndex.coerceIn(0, book.chapters.lastIndex)
@@ -1200,6 +1364,32 @@ class AudiobookPlayerController(
             val totDurSec = (totalFileMs / 1000.0).coerceAtLeast(chDurSec)
             val pct = ((totElSec / totDurSec) * 100.0).coerceIn(0.0, 100.0)
 
+            val naturalSingleFileAdvance = !inPendingSeek &&
+                mc.isPlaying &&
+                idx == prevIdx + 1 &&
+                rawPosInChSec < 3.5 &&
+                curSt.sleepTimer.mode != SleepTimerMode.END_OF_CHAPTER
+            val singleFilePauseSecs = if (naturalSingleFileAdvance) settingsStore.current.chapterPauseSeconds else 0
+            if (singleFilePauseSecs > 0) {
+                mc.seekTo(ch.startMs)
+                val startTotEl = (ch.startMs / 1000.0).coerceAtLeast(0.0)
+                val startPct = ((startTotEl / totDurSec) * 100.0).coerceIn(0.0, 100.0)
+                _state.update {
+                    it.copy(
+                        chapterIndex = idx,
+                        chapterTitle = ch.title,
+                        positionSec = 0.0,
+                        chapterDurationSec = chDurSec,
+                        totalElapsedSec = startTotEl,
+                        totalDurationSec = totDurSec,
+                        overallProgressPct = startPct,
+                        isAtEndOfBook = false,
+                    )
+                }
+                startChapterTransitionPause(singleFilePauseSecs, idx)
+                return
+            }
+
             _state.update {
                 it.copy(
                     chapterIndex = idx,
@@ -1341,6 +1531,7 @@ class AudiobookPlayerController(
         if (!matches) return
         openBookJob?.cancel()
         sceneSyncJob?.cancel()
+        cancelChapterTransitionPause()
         cancelSleepTimer()
         controller?.let { mc ->
             mc.playWhenReady = false
@@ -1351,10 +1542,12 @@ class AudiobookPlayerController(
         _state.value = PlayerUiState(
             volumeBoostDb = settingsStore.current.volumeBoostDb,
             skipSilence = settingsStore.current.skipSilence,
+            chapterPauseSeconds = settingsStore.current.chapterPauseSeconds,
         )
     }
 
     fun release() {
+        cancelChapterTransitionPause()
         sceneSyncJob?.cancel()
         progressTickJob?.cancel()
         sleepTimerJob?.cancel()

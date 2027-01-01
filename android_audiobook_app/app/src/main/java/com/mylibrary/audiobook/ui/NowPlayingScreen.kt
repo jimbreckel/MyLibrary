@@ -505,6 +505,41 @@ fun NowPlayingScreen(
             }
         }
 
+        // Active Chapter Transition Pause Countdown Banner
+        if (playerState.chapterPauseRemainingSec > 0) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MyLibColors.SkyAccent.copy(alpha = 0.18f))
+                    .border(1.dp, MyLibColors.SkyAccent.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "⏸ Next chapter in ${playerState.chapterPauseRemainingSec}s",
+                    color = MyLibColors.SkyLight,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = { controller.togglePlayPause() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text("Play Now", color = MyLibColors.Emerald, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                }
+                TextButton(
+                    onClick = { controller.stayPausedDuringChapterGap() },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text("Stay Paused", color = MyLibColors.TextSecondary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+            }
+        }
+
         // Active Sleep Timer Countdown Banner
         if (playerState.sleepTimer.mode != SleepTimerMode.OFF || playerState.sleepTimer.statusNote.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
@@ -771,6 +806,7 @@ fun NowPlayingScreen(
                 val audioLabel = when {
                     playerState.volumeBoostDb > 0 -> "+${playerState.volumeBoostDb}dB"
                     playerState.skipSilence -> "Trim"
+                    playerState.chapterPauseSeconds > 0 -> "Audio • ${playerState.chapterPauseSeconds}s"
                     else -> "Audio"
                 }
                 Text(audioLabel, color = MyLibColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -1179,8 +1215,10 @@ fun NowPlayingScreen(
         AudioEnhancementSheet(
             volumeBoostDb = playerState.volumeBoostDb,
             skipSilence = playerState.skipSilence,
+            chapterPauseSeconds = playerState.chapterPauseSeconds,
             onDismiss = { showAudioSheet = false },
             onApply = { db, skip -> controller.setAudioEnhancements(db, skip) },
+            onSetChapterPause = { sec -> controller.setChapterPauseSeconds(sec) },
         )
     }
 

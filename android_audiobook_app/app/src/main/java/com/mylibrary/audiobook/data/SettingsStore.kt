@@ -22,6 +22,7 @@ data class AppSettings(
     val shakeExtendMinutes: Int = 10,
     val smartAutoRewind: Boolean = true,
     val autoBookmarkBeforeJump: Boolean = true,
+    val chapterPauseSeconds: Int = 5,
     val volumeBoostDb: Int = 0,
     val skipSilence: Boolean = false,
     val bluetoothSkipSeeksInsteadOfChapter: Boolean = true,
@@ -114,6 +115,7 @@ class SettingsStore(context: Context) {
             shakeExtendMinutes = prefs.getInt("shake_extend_mins", 10).coerceIn(1, 60),
             smartAutoRewind = prefs.getBoolean("smart_auto_rewind", true),
             autoBookmarkBeforeJump = prefs.getBoolean("auto_bookmark_before_jump", true),
+            chapterPauseSeconds = prefs.getInt("chapter_pause_secs", 5).coerceIn(0, 30),
             volumeBoostDb = prefs.getInt("volume_boost_db", 0).coerceIn(0, 12),
             skipSilence = prefs.getBoolean("skip_silence", false),
             bluetoothSkipSeeksInsteadOfChapter = prefs.getBoolean("bt_skip_seeks", true),
@@ -165,6 +167,7 @@ class SettingsStore(context: Context) {
             .putInt("shake_extend_mins", next.shakeExtendMinutes.coerceIn(1, 60))
             .putBoolean("smart_auto_rewind", next.smartAutoRewind)
             .putBoolean("auto_bookmark_before_jump", next.autoBookmarkBeforeJump)
+            .putInt("chapter_pause_secs", next.chapterPauseSeconds.coerceIn(0, 30))
             .putInt("volume_boost_db", next.volumeBoostDb.coerceIn(0, 12))
             .putBoolean("skip_silence", next.skipSilence)
             .putBoolean("bt_skip_seeks", next.bluetoothSkipSeeksInsteadOfChapter)
